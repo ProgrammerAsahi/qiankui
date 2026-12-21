@@ -1,18 +1,30 @@
-use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use thiserror::Error;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
 
-use crate::Target;
+use crate::{Destination, Target, limits::DialAdmission};
+
+/// Upper bound on resolved addresses tried for a single dial.
+const MAX_CANDIDATES: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
     allowed_ports: Arc<HashSet<u16>>,
     allow_private: bool,
     connect_timeout: Duration,
+    admission: Option<DialAdmission>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Eq, PartialEq)]
 pub enum PolicyError {
     #[error("target port is not allowed")]
     PortDenied,
@@ -22,6 +34,10 @@ pub enum PolicyError {
     ResolveFailed,
     #[error("target connection failed")]
     ConnectFailed,
+    #[error("target connection deadline elapsed")]
+    TimedOut,
+    #[error("relay is overloaded: {0}")]
+    Overloaded(&'static str),
 }
 
 impl Policy {
@@ -30,43 +46,135 @@ impl Policy {
         allow_private: bool,
         connect_timeout: Duration,
     ) -> Result<Self, PolicyError> {
-        if allowed_ports.is_empty() {
+        if allowed_ports.is_empty() || allowed_ports.contains(&0) {
             return Err(PolicyError::PortDenied);
         }
         Ok(Self {
             allowed_ports: Arc::new(allowed_ports),
             allow_private,
             connect_timeout,
+            admission: None,
         })
     }
 
-    pub async fn dial(&self, target: &Target) -> Result<TcpStream, PolicyError> {
-        if !self.allowed_ports.contains(&target.port) {
-            return Err(PolicyError::PortDenied);
+    /// Bounds concurrent dials and DNS lookups with shared admission gates.
+    pub fn with_admission(mut self, admission: DialAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    pub fn authorize_port(&self, port: u16) -> Result<(), PolicyError> {
+        if self.allowed_ports.contains(&port) {
+            Ok(())
+        } else {
+            Err(PolicyError::PortDenied)
+        }
+    }
+
+    pub fn authorize_address(&self, address: IpAddr) -> bool {
+        self.allow_private || is_public_address(address)
+    }
+
+    /// Checks the port, resolves the target before `deadline`, and returns only the socket
+    /// addresses the policy permits. The caller must connect to these exact addresses and
+    /// never re-resolve the name.
+    pub async fn resolve_and_authorize(
+        &self,
+        target: &Target,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, PolicyError> {
+        self.authorize_port(target.port())?;
+        let port = target.port();
+
+        let resolved: Vec<SocketAddr> = match target.destination() {
+            Destination::Ip(ip) => vec![SocketAddr::new(*ip, port)],
+            Destination::Domain(domain) => {
+                let _permit = match &self.admission {
+                    Some(admission) => Some(
+                        admission
+                            .dns_lookups
+                            .try_acquire()
+                            .map_err(|overloaded| PolicyError::Overloaded(overloaded.0))?,
+                    ),
+                    None => None,
+                };
+                timeout_at(deadline, tokio::net::lookup_host((domain.as_str(), port)))
+                    .await
+                    .map_err(|_| PolicyError::TimedOut)?
+                    .map_err(|_| PolicyError::ResolveFailed)?
+                    .collect()
+            }
+        };
+        if resolved.is_empty() {
+            return Err(PolicyError::ResolveFailed);
         }
 
-        let addresses = tokio::net::lookup_host((target.host.as_str(), target.port))
-            .await
-            .map_err(|_| PolicyError::ResolveFailed)?;
-        let mut permitted = false;
-
-        for address in addresses {
-            if !self.allow_private && !is_public_address(address.ip()) {
-                continue;
+        let mut permitted = Vec::new();
+        for address in resolved {
+            if self.authorize_address(address.ip()) && !permitted.contains(&address) {
+                permitted.push(address);
+                if permitted.len() == MAX_CANDIDATES {
+                    break;
+                }
             }
-            permitted = true;
-            if let Ok(Ok(stream)) = timeout(self.connect_timeout, TcpStream::connect(address)).await
+        }
+        if permitted.is_empty() {
+            return Err(PolicyError::AddressDenied);
+        }
+        Ok(permitted)
+    }
+
+    /// Dials the target, bounding resolution and every connect attempt by `deadline`.
+    ///
+    /// Each candidate gets an equal share of the remaining time (the last one gets all
+    /// of it), so one unresponsive address cannot starve the others and the total never
+    /// exceeds the deadline.
+    pub async fn dial_with_deadline(
+        &self,
+        target: &Target,
+        deadline: Instant,
+    ) -> Result<TcpStream, PolicyError> {
+        self.authorize_port(target.port())?;
+        let _permit = match &self.admission {
+            Some(admission) => Some(
+                admission
+                    .pending_dials
+                    .try_acquire()
+                    .map_err(|overloaded| PolicyError::Overloaded(overloaded.0))?,
+            ),
+            None => None,
+        };
+
+        let candidates = self.resolve_and_authorize(target, deadline).await?;
+        let count = candidates.len();
+        for (index, address) in candidates.into_iter().enumerate() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PolicyError::TimedOut);
+            }
+            let left = u32::try_from(count - index).unwrap_or(u32::MAX);
+            let attempt_deadline = now + (deadline - now) / left;
+            if let Ok(Ok(stream)) = timeout_at(attempt_deadline, TcpStream::connect(address)).await
             {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
         }
 
-        if permitted {
-            Err(PolicyError::ConnectFailed)
+        if Instant::now() >= deadline {
+            Err(PolicyError::TimedOut)
         } else {
-            Err(PolicyError::AddressDenied)
+            Err(PolicyError::ConnectFailed)
         }
+    }
+
+    pub async fn dial(&self, target: &Target) -> Result<TcpStream, PolicyError> {
+        self.dial_with_deadline(target, Instant::now() + self.connect_timeout)
+            .await
     }
 }
 
@@ -89,70 +197,87 @@ pub fn parse_allowed_ports(value: &str) -> Result<HashSet<u16>, PolicyError> {
     Ok(ports)
 }
 
+const fn v4_net(address: Ipv4Addr, prefix: u32) -> (u32, u32) {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (address.to_bits() & mask, mask)
+}
+
+const fn v6_net(address: Ipv6Addr, prefix: u32) -> (u128, u128) {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    (address.to_bits() & mask, mask)
+}
+
+/// Non-public IPv4 ranges as `(network, mask)` pairs.
+const BLOCKED_V4: [(u32, u32); 15] = [
+    v4_net(Ipv4Addr::new(0, 0, 0, 0), 8),
+    v4_net(Ipv4Addr::new(10, 0, 0, 0), 8),
+    v4_net(Ipv4Addr::new(100, 64, 0, 0), 10),
+    v4_net(Ipv4Addr::new(127, 0, 0, 0), 8),
+    v4_net(Ipv4Addr::new(169, 254, 0, 0), 16),
+    v4_net(Ipv4Addr::new(172, 16, 0, 0), 12),
+    v4_net(Ipv4Addr::new(192, 0, 0, 0), 24),
+    v4_net(Ipv4Addr::new(192, 0, 2, 0), 24),
+    v4_net(Ipv4Addr::new(192, 88, 99, 0), 24),
+    v4_net(Ipv4Addr::new(192, 168, 0, 0), 16),
+    v4_net(Ipv4Addr::new(198, 18, 0, 0), 15),
+    v4_net(Ipv4Addr::new(198, 51, 100, 0), 24),
+    v4_net(Ipv4Addr::new(203, 0, 113, 0), 24),
+    v4_net(Ipv4Addr::new(224, 0, 0, 0), 4),
+    v4_net(Ipv4Addr::new(240, 0, 0, 0), 4),
+];
+
+/// Non-public IPv6 ranges as `(network, mask)` pairs. IPv4-mapped and IPv4-compatible
+/// addresses are checked against [`BLOCKED_V4`] instead.
+const BLOCKED_V6: [(u128, u128); 11] = [
+    v6_net(Ipv6Addr::UNSPECIFIED, 128),
+    v6_net(Ipv6Addr::LOCALHOST, 128),
+    v6_net(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+    v6_net(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+    v6_net(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
+    v6_net(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64),
+    v6_net(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+    v6_net(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
+    v6_net(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    v6_net(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+    v6_net(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+];
+
 pub fn is_public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
-            let value = u32::from(address);
-            ![
-                ("0.0.0.0", 8),
-                ("10.0.0.0", 8),
-                ("100.64.0.0", 10),
-                ("127.0.0.0", 8),
-                ("169.254.0.0", 16),
-                ("172.16.0.0", 12),
-                ("192.0.0.0", 24),
-                ("192.0.2.0", 24),
-                ("192.88.99.0", 24),
-                ("192.168.0.0", 16),
-                ("198.18.0.0", 15),
-                ("198.51.100.0", 24),
-                ("203.0.113.0", 24),
-                ("224.0.0.0", 4),
-                ("240.0.0.0", 4),
-            ]
-            .into_iter()
-            .any(|(network, prefix)| {
-                let network = u32::from(network.parse::<std::net::Ipv4Addr>().unwrap());
-                let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-                value & mask == network & mask
-            })
+            let value = address.to_bits();
+            !BLOCKED_V4
+                .iter()
+                .any(|(network, mask)| value & mask == *network)
         }
         IpAddr::V6(address) => {
             if let Some(mapped) = address.to_ipv4_mapped() {
                 return is_public_address(IpAddr::V4(mapped));
             }
-            let octets = address.octets();
-            if octets[..12].iter().all(|byte| *byte == 0) {
-                return is_public_address(IpAddr::V4(std::net::Ipv4Addr::new(
-                    octets[12], octets[13], octets[14], octets[15],
-                )));
+            let value = address.to_bits();
+            if value >> 32 == 0 {
+                // IPv4-compatible (deprecated), including :: and ::1.
+                return is_public_address(IpAddr::V4(Ipv4Addr::from_bits(value as u32)));
             }
-            let segments = address.segments();
-            !(address.is_unspecified()
-                || address.is_loopback()
-                || address.is_multicast()
-                || ipv6_in_prefix(address, "64:ff9b::", 96)
-                || ipv6_in_prefix(address, "64:ff9b:1::", 48)
-                || ipv6_in_prefix(address, "100::", 64)
-                || ipv6_in_prefix(address, "2001::", 23)
-                || ipv6_in_prefix(address, "2002::", 16)
-                || (segments[0] & 0xfe00 == 0xfc00)
-                || (segments[0] & 0xffc0 == 0xfe80)
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+            !BLOCKED_V6
+                .iter()
+                .any(|(network, mask)| value & mask == *network)
         }
     }
-}
-
-fn ipv6_in_prefix(address: std::net::Ipv6Addr, network: &str, prefix: u32) -> bool {
-    let address = u128::from(address);
-    let network = u128::from(network.parse::<std::net::Ipv6Addr>().unwrap());
-    let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
-    address & mask == network & mask
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{Admission, RelayLimits};
 
     #[test]
     fn parses_allowed_ports_strictly() {
@@ -173,25 +298,64 @@ mod tests {
             "127.0.0.1",
             "169.254.1.1",
             "172.16.0.1",
+            "172.31.255.255",
             "192.168.1.1",
+            "192.0.0.8",
             "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.255",
             "198.51.100.1",
             "203.0.113.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
             "::1",
+            "ff02::1",
             "fc00::1",
+            "fd12:3456::1",
             "fe80::1",
+            "febf::1",
             "2001:db8::1",
             "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
             "::192.168.1.1",
             "64:ff9b::c0a8:101",
+            "64:ff9b:1::1",
             "100::1",
             "2001::1",
+            "2001:1ff::1",
             "2002:c0a8:101::",
         ] {
             assert!(!is_public_address(address.parse().unwrap()), "{address}");
         }
-        assert!(is_public_address("1.1.1.1".parse().unwrap()));
-        assert!(is_public_address("2606:4700:4700::1111".parse().unwrap()));
+        for address in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "198.20.0.1",
+            "2606:4700:4700::1111",
+            "2001:200::1",
+            "::ffff:1.1.1.1",
+            "fec0::1",
+        ] {
+            assert!(is_public_address(address.parse().unwrap()), "{address}");
+        }
+    }
+
+    #[test]
+    fn precomputed_masks_match_prefixes() {
+        assert_eq!(
+            v4_net(Ipv4Addr::new(172, 16, 9, 9), 12),
+            (0xac10_0000, 0xfff0_0000)
+        );
+        assert_eq!(v4_net(Ipv4Addr::new(1, 2, 3, 4), 0), (0, 0));
+        assert_eq!(v6_net(Ipv6Addr::LOCALHOST, 128), (1, u128::MAX));
+        assert_eq!(
+            v6_net(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 10).1 >> 118,
+            0x3ff
+        );
     }
 
     #[tokio::test]
@@ -202,13 +366,96 @@ mod tests {
             Duration::from_millis(100),
         )
         .unwrap();
+        assert_eq!(
+            policy
+                .dial(&Target::new("127.0.0.1", 80).unwrap())
+                .await
+                .unwrap_err(),
+            PolicyError::PortDenied
+        );
+        assert_eq!(
+            policy
+                .dial(&Target::new("127.0.0.1", 443).unwrap())
+                .await
+                .unwrap_err(),
+            PolicyError::AddressDenied
+        );
+        assert_eq!(
+            policy
+                .dial(&Target::new("localhost", 443).unwrap())
+                .await
+                .unwrap_err(),
+            PolicyError::AddressDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn resolves_ip_targets_without_dns_and_dials_validated_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let policy = Policy::new([port].into_iter().collect(), true, Duration::from_secs(2))
+            .unwrap()
+            .with_admission(DialAdmission {
+                pending_dials: Admission::new("pending dials", 1),
+                // No DNS capacity is needed for IP literals.
+                dns_lookups: Admission::new("DNS lookups", 1),
+            });
+        let target = Target::new("127.0.0.1", port).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            policy
+                .resolve_and_authorize(&target, deadline)
+                .await
+                .unwrap(),
+            vec![SocketAddr::from(([127, 0, 0, 1], port))]
+        );
+        let stream = policy.dial_with_deadline(&target, deadline).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn overloaded_dial_and_dns_gates_reject_immediately() {
+        let admission = DialAdmission::new(&RelayLimits {
+            max_pending_dials: 1,
+            max_dns_lookups: 1,
+            ..RelayLimits::default()
+        });
+        let policy = Policy::new([443].into_iter().collect(), true, Duration::from_secs(1))
+            .unwrap()
+            .with_admission(admission.clone());
+        let target = Target::new("localhost", 443).unwrap();
+
+        let held = admission.pending_dials.try_acquire().unwrap();
+        assert_eq!(
+            policy.dial(&target).await.unwrap_err(),
+            PolicyError::Overloaded("pending dials")
+        );
+        drop(held);
+
+        let _held = admission.dns_lookups.try_acquire().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            policy
+                .resolve_and_authorize(&target, deadline)
+                .await
+                .unwrap_err(),
+            PolicyError::Overloaded("DNS lookups")
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_bounds_the_whole_dial() {
+        let policy =
+            Policy::new([443].into_iter().collect(), true, Duration::from_secs(10)).unwrap();
+        let target = Target::new("192.0.2.1", 443).unwrap();
+        let started = std::time::Instant::now();
+        let result = policy
+            .dial_with_deadline(&target, Instant::now() + Duration::from_millis(50))
+            .await;
         assert!(matches!(
-            policy.dial(&Target::new("127.0.0.1", 80).unwrap()).await,
-            Err(PolicyError::PortDenied)
+            result,
+            Err(PolicyError::TimedOut | PolicyError::ConnectFailed)
         ));
-        assert!(matches!(
-            policy.dial(&Target::new("127.0.0.1", 443).unwrap()).await,
-            Err(PolicyError::AddressDenied)
-        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

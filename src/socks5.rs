@@ -1,4 +1,9 @@
-use std::{net::Ipv6Addr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU16,
+    sync::Arc,
+    time::Duration,
+};
 
 use thiserror::Error;
 use tokio::{
@@ -7,7 +12,14 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Target, TargetError, bridge::bridge, transport::Transport};
+use crate::{
+    Target, TargetError,
+    bridge::bridge_with_idle_timeout,
+    limits::{AcceptBackoff, Admission, ClientLimits, accept_resilient},
+    transport::Transport,
+};
+
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 enum SocksError {
@@ -21,25 +33,52 @@ enum SocksError {
     Io(#[from] std::io::Error),
 }
 
+/// Serves SOCKS5 with [`ClientLimits::default`].
 pub async fn serve<T>(listener: TcpListener, transport: Arc<T>) -> std::io::Result<()>
 where
     T: Transport,
 {
+    serve_with_limits(listener, transport, ClientLimits::default()).await
+}
+
+/// Accepts SOCKS5 clients until a non-transient listener error occurs.
+///
+/// Connections beyond `max_inbound_connections` are closed immediately; transient
+/// accept failures are retried with bounded backoff.
+pub async fn serve_with_limits<T>(
+    listener: TcpListener,
+    transport: Arc<T>,
+    limits: ClientLimits,
+) -> std::io::Result<()>
+where
+    T: Transport,
+{
+    limits
+        .validate()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let inbound = Admission::new("inbound connections", limits.max_inbound_connections);
+    let idle_timeout = limits.bridge_idle_timeout;
+    let mut backoff = AcceptBackoff::new();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = accept_resilient(&listener, &mut backoff).await?;
+        let Ok(permit) = inbound.try_acquire() else {
+            drop(stream);
+            continue;
+        };
         let transport = transport.clone();
         tokio::spawn(async move {
-            handle_client(stream, transport).await;
+            let _permit = permit;
+            handle_client(stream, transport, idle_timeout).await;
         });
     }
 }
 
-async fn handle_client<T>(mut stream: TcpStream, transport: Arc<T>)
+async fn handle_client<T>(mut stream: TcpStream, transport: Arc<T>, idle_timeout: Duration)
 where
     T: Transport,
 {
     let _ = stream.set_nodelay(true);
-    let target = match timeout(Duration::from_secs(10), negotiate(&mut stream)).await {
+    let target = match timeout(NEGOTIATION_TIMEOUT, negotiate(&mut stream)).await {
         Ok(Ok(target)) => target,
         Ok(Err(SocksError::Answered)) => return,
         _ => {
@@ -61,7 +100,7 @@ where
     if send_reply(&mut stream, 0x00).await.is_err() {
         return;
     }
-    let _ = bridge(&mut stream, upstream.as_mut()).await;
+    let _ = bridge_with_idle_timeout(&mut stream, upstream.as_mut(), idle_timeout).await;
 }
 
 async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
@@ -91,11 +130,15 @@ async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
         return Err(SocksError::Answered);
     }
 
+    enum Host {
+        Ip(IpAddr),
+        Name(String),
+    }
     let host = match request[3] {
         0x01 => {
             let mut address = [0_u8; 4];
             stream.read_exact(&mut address).await?;
-            std::net::Ipv4Addr::from(address).to_string()
+            Host::Ip(IpAddr::V4(Ipv4Addr::from(address)))
         }
         0x03 => {
             let length = stream.read_u8().await? as usize;
@@ -107,12 +150,12 @@ async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
             if !domain.iter().all(u8::is_ascii) {
                 return Err(SocksError::Protocol);
             }
-            String::from_utf8(domain).map_err(|_| SocksError::Protocol)?
+            Host::Name(String::from_utf8(domain).map_err(|_| SocksError::Protocol)?)
         }
         0x04 => {
             let mut address = [0_u8; 16];
             stream.read_exact(&mut address).await?;
-            Ipv6Addr::from(address).to_string()
+            Host::Ip(IpAddr::V6(Ipv6Addr::from(address)))
         }
         _ => {
             send_reply(stream, 0x08).await?;
@@ -121,12 +164,82 @@ async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
         }
     };
 
-    let port = stream.read_u16().await?;
-    Target::new(host, port).map_err(Into::into)
+    let port = NonZeroU16::new(stream.read_u16().await?).ok_or(TargetError::InvalidPort)?;
+    match host {
+        Host::Ip(ip) => Ok(Target::from_ip(ip, port)),
+        // Some clients send IP literals as names; `Target::new` classifies them.
+        Host::Name(name) => Target::new(name, port.get()).map_err(Into::into),
+    }
 }
 
 async fn send_reply(stream: &mut TcpStream, code: u8) -> std::io::Result<()> {
     stream
         .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::transport::BoxedStream;
+
+    use super::*;
+
+    struct RefusingTransport;
+
+    impl Transport for RefusingTransport {
+        async fn open(&self, _target: Target) -> anyhow::Result<BoxedStream> {
+            anyhow::bail!("refused")
+        }
+    }
+
+    #[tokio::test]
+    async fn closes_connections_beyond_the_inbound_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_with_limits(
+            listener,
+            Arc::new(RefusingTransport),
+            ClientLimits {
+                max_inbound_connections: 1,
+                ..ClientLimits::default()
+            },
+        ));
+
+        // The first client holds the only slot while negotiation is pending.
+        let first = TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut second = TcpStream::connect(address).await.unwrap();
+        let _ = second.write_all(&[0x05, 0x01, 0x00]).await;
+        let mut buffer = [0_u8; 2];
+        let read = timeout(Duration::from_secs(2), second.read(&mut buffer))
+            .await
+            .expect("overloaded connection must be closed promptly");
+        assert!(matches!(read, Ok(0) | Err(_)));
+        assert!(!server.is_finished());
+
+        // Releasing the slot lets new clients in again.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut third = TcpStream::connect(address).await.unwrap();
+        third.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        third.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(buffer, [0x05, 0x00]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let result = serve_with_limits(
+            listener,
+            Arc::new(RefusingTransport),
+            ClientLimits {
+                max_inbound_connections: 0,
+                ..ClientLimits::default()
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

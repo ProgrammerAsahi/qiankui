@@ -9,13 +9,14 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand};
+#[cfg(feature = "client-update")]
+use qiankui::update::{self, UpdateStatus};
 use qiankui::{
     auth::Token,
-    config::{self, ClientConfig},
+    config::{self, CURRENT_SCHEMA_VERSION, ClientConfig},
     runtime::shutdown_signal,
     socks5,
     transport::HttpConnectTransport,
-    update::{self, UpdateStatus},
 };
 use tokio::net::TcpListener;
 
@@ -53,6 +54,7 @@ struct ProxyOptions {
 
     /// Disable TLS certificate verification (local testing only)
     #[arg(long, global = true)]
+    #[cfg_attr(feature = "router", arg(hide = true))]
     insecure: bool,
 
     /// Connection timeout in milliseconds
@@ -70,6 +72,7 @@ enum Command {
         command: ConfigCommand,
     },
     /// Check for and install signed client updates
+    #[cfg(feature = "client-update")]
     Update {
         /// Check for an available update without installing it
         #[arg(long)]
@@ -98,7 +101,10 @@ enum ConfigCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    #[cfg(feature = "client-update")]
     let updating = matches!(&args.command, Some(Command::Update { .. }));
+    #[cfg(not(feature = "client-update"))]
+    let updating = false;
     match dispatch(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -118,19 +124,24 @@ async fn dispatch(args: Args) -> anyhow::Result<()> {
         proxy,
         command,
     } = args;
+    if cfg!(feature = "router") && proxy.insecure {
+        bail!("--insecure is not supported in router builds");
+    }
     match command {
+        #[cfg(feature = "client-update")]
         Some(Command::Update { check }) => handle_update(check),
-        command => {
+        Some(Command::Config { command }) => {
             let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
-            match command {
-                Some(Command::Config { command }) => handle_config(command, &config_path, proxy),
-                Some(Command::Run) | None => run_proxy(&config_path, proxy).await,
-                Some(Command::Update { .. }) => unreachable!(),
-            }
+            handle_config(command, &config_path, proxy)
+        }
+        Some(Command::Run) | None => {
+            let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
+            run_proxy(&config_path, proxy).await
         }
     }
 }
 
+#[cfg(feature = "client-update")]
 fn handle_update(check_only: bool) -> anyhow::Result<()> {
     match update::update(check_only)? {
         UpdateStatus::UpToDate { current, latest } if current == latest => {
@@ -207,6 +218,7 @@ fn new_config(options: ProxyOptions, token_stdin: bool) -> anyhow::Result<Client
         .transpose()?;
 
     Ok(ClientConfig {
+        schema_version: CURRENT_SCHEMA_VERSION,
         relay,
         token,
         listen: options
@@ -278,6 +290,9 @@ fn resolve_config(path: &Path, options: ProxyOptions) -> anyhow::Result<ClientCo
         .or_else(|| stored.as_ref().map(|config| config.token.clone()))
         .context("token is required; initialize config, pass --token, or set QIANKUI_TOKEN")?;
     let config = ClientConfig {
+        schema_version: stored
+            .as_ref()
+            .map_or(CURRENT_SCHEMA_VERSION, |config| config.schema_version),
         relay,
         token,
         listen: options
@@ -318,6 +333,7 @@ mod tests {
 
     fn stored_config(ca: PathBuf) -> ClientConfig {
         ClientConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
             relay: "https://stored.example:8443".to_owned(),
             token: "a-stored-token-with-enough-bytes".to_owned(),
             listen: "127.0.0.1:1080".to_owned(),

@@ -1,0 +1,386 @@
+//! Concurrency admission limits and accept-loop resilience helpers.
+//!
+//! Every limit is enforced with a non-blocking semaphore acquisition: when a layer is
+//! saturated the new work is rejected immediately instead of queueing, so an overload
+//! never stalls an accept loop or grows an unbounded set of waiting tasks.
+
+use std::{io, sync::Arc, time::Duration};
+
+use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+
+/// Default idle timeout for an established bidirectional stream.
+pub const DEFAULT_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Server-side limits for the relay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelayLimits {
+    /// TCP connections accepted and not yet closed, across every stage.
+    pub max_accepted_connections: usize,
+    /// TLS handshakes in progress.
+    pub max_tls_handshakes: usize,
+    /// Connections that passed authentication and are dialing or bridging.
+    pub max_authenticated_connections: usize,
+    /// Streams bridged to an outbound connection.
+    pub max_active_streams: usize,
+    /// Outbound dials (resolution plus connect) in progress.
+    pub max_pending_dials: usize,
+    /// DNS resolutions in progress.
+    pub max_dns_lookups: usize,
+    /// Idle timeout for established streams.
+    pub bridge_idle_timeout: Duration,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            max_accepted_connections: 1024,
+            max_tls_handshakes: 128,
+            max_authenticated_connections: 512,
+            max_active_streams: 512,
+            max_pending_dials: 128,
+            max_dns_lookups: 64,
+            bridge_idle_timeout: DEFAULT_BRIDGE_IDLE_TIMEOUT,
+        }
+    }
+}
+
+impl RelayLimits {
+    pub fn validate(&self) -> Result<(), LimitsError> {
+        for (name, value) in [
+            ("max_accepted_connections", self.max_accepted_connections),
+            ("max_tls_handshakes", self.max_tls_handshakes),
+            (
+                "max_authenticated_connections",
+                self.max_authenticated_connections,
+            ),
+            ("max_active_streams", self.max_active_streams),
+            ("max_pending_dials", self.max_pending_dials),
+            ("max_dns_lookups", self.max_dns_lookups),
+        ] {
+            check_count(name, value)?;
+        }
+        check_timeout(self.bridge_idle_timeout)
+    }
+}
+
+/// Client-side limits for the local SOCKS5 listener.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientLimits {
+    /// Local connections accepted and not yet closed.
+    pub max_inbound_connections: usize,
+    /// Idle timeout for established streams.
+    pub bridge_idle_timeout: Duration,
+}
+
+impl Default for ClientLimits {
+    fn default() -> Self {
+        Self {
+            max_inbound_connections: 256,
+            bridge_idle_timeout: DEFAULT_BRIDGE_IDLE_TIMEOUT,
+        }
+    }
+}
+
+impl ClientLimits {
+    pub fn validate(&self) -> Result<(), LimitsError> {
+        check_count("max_inbound_connections", self.max_inbound_connections)?;
+        check_timeout(self.bridge_idle_timeout)
+    }
+}
+
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum LimitsError {
+    #[error("{0} must be between 1 and {max}", max = Semaphore::MAX_PERMITS)]
+    InvalidCount(&'static str),
+    #[error("bridge idle timeout must be greater than zero")]
+    InvalidTimeout,
+}
+
+fn check_count(name: &'static str, value: usize) -> Result<(), LimitsError> {
+    if value == 0 || value > Semaphore::MAX_PERMITS {
+        return Err(LimitsError::InvalidCount(name));
+    }
+    Ok(())
+}
+
+fn check_timeout(timeout: Duration) -> Result<(), LimitsError> {
+    if timeout.is_zero() {
+        return Err(LimitsError::InvalidTimeout);
+    }
+    Ok(())
+}
+
+/// Returned when a layer has no free capacity.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[error("{0} limit reached")]
+pub struct Overloaded(pub &'static str);
+
+/// A named, fixed-capacity admission gate.
+#[derive(Clone, Debug)]
+pub struct Admission {
+    name: &'static str,
+    capacity: usize,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Admission {
+    /// Creates a gate; `capacity` is clamped to `1..=Semaphore::MAX_PERMITS`.
+    pub fn new(name: &'static str, capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, Semaphore::MAX_PERMITS);
+        Self {
+            name,
+            capacity,
+            semaphore: Arc::new(Semaphore::new(capacity)),
+        }
+    }
+
+    /// Takes one slot without waiting. The slot is released when the permit drops.
+    pub fn try_acquire(&self) -> Result<OwnedSemaphorePermit, Overloaded> {
+        match self.semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Ok(permit),
+            Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => Err(Overloaded(self.name)),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn available(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+}
+
+/// Gates shared by the dialing policy.
+#[derive(Clone, Debug)]
+pub struct DialAdmission {
+    pub pending_dials: Admission,
+    pub dns_lookups: Admission,
+}
+
+impl DialAdmission {
+    pub fn new(limits: &RelayLimits) -> Self {
+        Self {
+            pending_dials: Admission::new("pending dials", limits.max_pending_dials),
+            dns_lookups: Admission::new("DNS lookups", limits.max_dns_lookups),
+        }
+    }
+}
+
+/// All relay gates, layered as accepted -> TLS handshake -> authenticated -> active stream.
+#[derive(Clone, Debug)]
+pub struct RelayAdmission {
+    pub accepted: Admission,
+    pub tls_handshakes: Admission,
+    pub authenticated: Admission,
+    pub active_streams: Admission,
+    pub dial: DialAdmission,
+}
+
+impl RelayAdmission {
+    pub fn new(limits: &RelayLimits) -> Self {
+        Self {
+            accepted: Admission::new("accepted connections", limits.max_accepted_connections),
+            tls_handshakes: Admission::new("TLS handshakes", limits.max_tls_handshakes),
+            authenticated: Admission::new(
+                "authenticated connections",
+                limits.max_authenticated_connections,
+            ),
+            active_streams: Admission::new("active streams", limits.max_active_streams),
+            dial: DialAdmission::new(limits),
+        }
+    }
+}
+
+/// Returns true when an `accept()` failure is temporary and the loop should keep going.
+///
+/// Covers descriptor exhaustion (`EMFILE`, `ENFILE`), connections that died in the
+/// backlog, interrupted calls, and spurious wakeups.
+pub fn is_transient_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    error.raw_os_error().is_some_and(is_transient_os_error)
+}
+
+#[cfg(unix)]
+fn is_transient_os_error(code: i32) -> bool {
+    // Values shared by Linux, macOS and the BSDs.
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    const ENOBUFS_LINUX: i32 = 105;
+    const ENOBUFS_BSD: i32 = 55;
+    const ENOMEM: i32 = 12;
+    match code {
+        ENFILE | EMFILE | ENOMEM => true,
+        ENOBUFS_LINUX if cfg!(target_os = "linux") => true,
+        ENOBUFS_BSD if !cfg!(target_os = "linux") => true,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_os_error(code: i32) -> bool {
+    const WSAEMFILE: i32 = 10024;
+    const WSAENOBUFS: i32 = 10055;
+    matches!(code, WSAEMFILE | WSAENOBUFS)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_transient_os_error(_code: i32) -> bool {
+    false
+}
+
+/// Bounded exponential backoff for transient accept failures.
+#[derive(Debug)]
+pub struct AcceptBackoff {
+    current: Duration,
+}
+
+impl AcceptBackoff {
+    pub const MIN: Duration = Duration::from_millis(50);
+    pub const MAX: Duration = Duration::from_millis(500);
+
+    pub fn new() -> Self {
+        Self { current: Self::MIN }
+    }
+
+    /// Returns the delay to wait now and doubles the next one, up to [`Self::MAX`].
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.current;
+        self.current = (self.current * 2).min(Self::MAX);
+        delay
+    }
+
+    pub fn reset(&mut self) {
+        self.current = Self::MIN;
+    }
+}
+
+impl Default for AcceptBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Accepts the next connection, sleeping through transient failures.
+///
+/// Only non-transient errors are returned to the caller.
+pub async fn accept_resilient(
+    listener: &tokio::net::TcpListener,
+    backoff: &mut AcceptBackoff,
+) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => {
+                backoff.reset();
+                return Ok(accepted);
+            }
+            Err(error) if is_transient_accept_error(&error) => {
+                tokio::time::sleep(backoff.next_delay()).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_rejects_immediately_when_full_and_recovers() {
+        let gate = Admission::new("test", 2);
+        let first = gate.try_acquire().unwrap();
+        let second = gate.try_acquire().unwrap();
+        assert_eq!(gate.try_acquire().unwrap_err(), Overloaded("test"));
+        assert_eq!(gate.available(), 0);
+        drop(first);
+        let third = gate.try_acquire().unwrap();
+        assert!(gate.try_acquire().is_err());
+        drop((second, third));
+        assert_eq!(gate.available(), gate.capacity());
+    }
+
+    #[test]
+    fn admission_clones_share_capacity() {
+        let gate = Admission::new("shared", 1);
+        let clone = gate.clone();
+        let _permit = gate.try_acquire().unwrap();
+        assert!(clone.try_acquire().is_err());
+    }
+
+    #[test]
+    fn defaults_are_valid_and_zero_is_rejected() {
+        assert!(RelayLimits::default().validate().is_ok());
+        assert!(ClientLimits::default().validate().is_ok());
+        let limits = RelayLimits {
+            max_dns_lookups: 0,
+            ..RelayLimits::default()
+        };
+        assert_eq!(
+            limits.validate(),
+            Err(LimitsError::InvalidCount("max_dns_lookups"))
+        );
+        let limits = ClientLimits {
+            bridge_idle_timeout: Duration::ZERO,
+            ..ClientLimits::default()
+        };
+        assert_eq!(limits.validate(), Err(LimitsError::InvalidTimeout));
+    }
+
+    #[test]
+    fn classifies_transient_accept_errors() {
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                is_transient_accept_error(&io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert!(is_transient_accept_error(&io::Error::from_raw_os_error(24)));
+            assert!(is_transient_accept_error(&io::Error::from_raw_os_error(23)));
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::AddrInUse,
+        ] {
+            assert!(
+                !is_transient_accept_error(&io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        #[cfg(unix)]
+        assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(9)));
+    }
+
+    #[test]
+    fn backoff_is_bounded_and_resets() {
+        let mut backoff = AcceptBackoff::new();
+        let delays: Vec<_> = (0..6).map(|_| backoff.next_delay()).collect();
+        assert_eq!(delays[0], AcceptBackoff::MIN);
+        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(*delays.last().unwrap(), AcceptBackoff::MAX);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), AcceptBackoff::MIN);
+    }
+}
