@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,10 +15,13 @@ use http::{Method, Request, Response, StatusCode};
 use qiankui::{
     Target, TransportError,
     auth::Token,
-    config::{Overrides, ResolvedConfig},
-    limits::RelayLimits,
+    config::{InboundKind, Overrides, ResolvedConfig},
+    inbound::{DirectConnector, RoutedOpener, SelfListeners, TransparentHandler},
+    limits::{ClientLimits, RelayLimits},
     policy::Policy,
-    protocol::{Command, StreamStatus, encode_preamble, read_dns_frame, write_dns_frame},
+    protocol::{
+        Command, StreamStatus, encode_preamble, read_dns_frame, read_preamble, write_dns_frame,
+    },
     relay::{self, RelayConfig},
     selector::{GroupFailurePolicy, HealthState, RelayGroup, SelectorPolicy},
     socks5,
@@ -49,9 +52,17 @@ struct Pki {
 }
 
 fn self_signed_pki() -> anyhow::Result<Pki> {
+    pki_for(&["localhost", "127.0.0.1"])
+}
+
+fn pki_for(names: &[&str]) -> anyhow::Result<Pki> {
     let directory = tempfile::tempdir()?;
-    let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )?;
     let certificate = directory.path().join("cert.pem");
     let key = directory.path().join("key.pem");
     std::fs::write(&certificate, cert.pem())?;
@@ -1812,5 +1823,418 @@ async fn h2_dead_reused_session_is_closed_and_retried_on_a_fresh_one() -> anyhow
     proxy_task.abort();
     echo_task.abort();
     stop(relay_task).await;
+    Ok(())
+}
+
+// ===== transparent inbounds and split routing =====
+
+type Recorded = Arc<Mutex<Vec<String>>>;
+
+fn taken(recorded: &Recorded) -> Vec<String> {
+    std::mem::take(&mut recorded.lock().unwrap())
+}
+
+fn server_tls(pki: &Pki, alpn: &[&[u8]]) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+    use tokio_rustls::rustls::{
+        self, ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    let certificates =
+        CertificateDer::pem_file_iter(&pki.certificate)?.collect::<Result<Vec<_>, _>>()?;
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certificates, PrivateKeyDer::from_pem_file(&pki.key)?)?;
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+/// A TLS server that echoes application data.
+async fn start_tls_echo(pki: &Pki) -> anyhow::Result<(u16, JoinHandle<()>)> {
+    let acceptor = server_tls(pki, &[])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let (mut reader, mut writer) = tokio::io::split(tls);
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                }
+            });
+        }
+    });
+    Ok((port, task))
+}
+
+/// An `h2-stream` relay stand-in that records every requested target and connects it
+/// to `backend`, so targets do not have to resolve.
+async fn start_recording_relay(
+    pki: &Pki,
+    backend: u16,
+) -> anyhow::Result<(u16, Recorded, JoinHandle<()>)> {
+    let acceptor = server_tls(pki, &[b"h2"])?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let targets = Recorded::default();
+    let recorded = targets.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, recorded) = (acceptor.clone(), recorded.clone());
+            tokio::spawn(async move {
+                let tls = acceptor.accept(stream).await?;
+                let mut connection = h2::server::handshake(tls).await?;
+                while let Some(request) = connection.accept().await {
+                    let (request, mut respond) = request?;
+                    let send = respond.send_response(Response::new(()), false)?;
+                    let mut stream = H2TunnelStream::new(send, request.into_body());
+                    let recorded = recorded.clone();
+                    tokio::spawn(async move {
+                        if let Command::Tcp(target) = read_preamble(&mut stream).await? {
+                            recorded.lock().unwrap().push(target.to_string());
+                            stream.write_all(&[StreamStatus::Ok.as_u8()]).await?;
+                            let mut upstream = TcpStream::connect(("127.0.0.1", backend)).await?;
+                            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                        }
+                        anyhow::Ok(())
+                    });
+                }
+                anyhow::Ok(())
+            });
+        }
+    });
+    Ok((port, targets, task))
+}
+
+/// Records direct destinations and connects them to `backend`.
+struct RecordingDirect {
+    backend: u16,
+    addresses: Recorded,
+}
+
+impl DirectConnector for RecordingDirect {
+    async fn connect(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
+        self.addresses.lock().unwrap().push(address.to_string());
+        TcpStream::connect(("127.0.0.1", self.backend)).await
+    }
+}
+
+/// The transparent inbound `inbound` of `config`, plus its recorded direct connections.
+fn transparent_handler(
+    config: &ResolvedConfig,
+    inbound: &str,
+    direct_backend: u16,
+) -> anyhow::Result<(
+    Arc<TransparentHandler<RelayGroup, RecordingDirect>>,
+    Recorded,
+)> {
+    let spec = config
+        .inbounds
+        .iter()
+        .find(|candidate| candidate.name == inbound)
+        .context("inbound exists")?;
+    let addresses = Recorded::default();
+    let opener = RoutedOpener::new(
+        inbound,
+        config.build_router()?,
+        Arc::new(config.build_groups(&SelectorPolicy::default())?),
+        Arc::new(RecordingDirect {
+            backend: direct_backend,
+            addresses: addresses.clone(),
+        }),
+    );
+    let handler = TransparentHandler::new(
+        opener,
+        SelfListeners::default(),
+        spec.sniff_timeout,
+        ClientLimits::default(),
+    );
+    Ok((Arc::new(handler), addresses))
+}
+
+/// Connects a client whose connection to `destination` was intercepted.
+async fn intercepted(
+    handler: &Arc<TransparentHandler<RelayGroup, RecordingDirect>>,
+    source: &str,
+    destination: &str,
+) -> anyhow::Result<TcpStream> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let client = TcpStream::connect(listener.local_addr()?).await?;
+    let (accepted, _) = listener.accept().await?;
+    let handler = handler.clone();
+    let (source, destination) = (source.parse()?, destination.parse()?);
+    tokio::spawn(async move { handler.handle(accepted, source, destination).await });
+    Ok(client)
+}
+
+fn h2_relay_entry(name: &str, port: u16, ca: &Path) -> String {
+    format!(
+        r#"
+[[relays]]
+name = "{name}"
+transport = "h2-stream"
+endpoint = "https://127.0.0.1:{port}"
+ca = "{}"
+ca_mode = "custom_only"
+token = "{TOKEN}"
+
+[[groups]]
+name = "{name}"
+members = ["{name}"]
+"#,
+        ca.display()
+    )
+}
+
+#[tokio::test]
+async fn transparent_tls_is_routed_by_its_server_name() -> anyhow::Result<()> {
+    const PUBLIC: &str = "93.184.216.34:443";
+    const DOMESTIC: &str = "114.114.114.114:443";
+    const LAN: &str = "192.168.1.10";
+
+    let relay_pki = self_signed_pki()?;
+    let site_pki = pki_for(&["blocked.example", "www.home.example", "ads.example"])?;
+    let (site_port, site_task) = start_tls_echo(&site_pki).await?;
+    let (relay_port, relayed, relay_task) = start_recording_relay(&relay_pki, site_port).await?;
+
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("cn.txt"),
+        "# domestic\n114.114.0.0/16\n",
+    )?;
+    let config = ResolvedConfig::from_toml_str(
+        &format!(
+            r#"
+{}
+[[inbounds]]
+name = "lan"
+kind = "redirect"
+listen = "0.0.0.0:7892"
+group = "main"
+sniff_timeout_ms = 5000
+
+[routing]
+direct_cidr_file = "cn.txt"
+direct_domains = ["home.example"]
+reject_domains = ["ads.example"]
+"#,
+            h2_relay_entry("main", relay_port, &relay_pki.certificate)
+        ),
+        Some(directory.path()),
+        &Overrides::default(),
+    )?;
+    let (handler, direct) = transparent_handler(&config, "lan", site_port)?;
+    let connector = client_tls(&site_pki.certificate, &[])?;
+    let tls = async |destination: &str, name: &'static str| {
+        let client = intercepted(&handler, LAN, destination).await?;
+        let stream = timeout(STEP, connector.connect(name.try_into()?, client)).await??;
+        anyhow::Ok(stream)
+    };
+
+    // The relay receives the name, and the handshake completes end to end.
+    let mut stream = tls(PUBLIC, "blocked.example").await?;
+    echo_chunk(&mut stream, b"through the relay").await?;
+    assert_eq!(taken(&relayed), ["blocked.example:443"]);
+    assert_eq!(taken(&direct), Vec::<String>::new());
+
+    // Direct by domain, and direct by address: the relay never hears of either.
+    for (destination, name) in [(PUBLIC, "www.home.example"), (DOMESTIC, "blocked.example")] {
+        let mut stream = tls(destination, name).await?;
+        echo_chunk(&mut stream, b"straight out").await?;
+        assert_eq!(taken(&direct), [destination]);
+    }
+
+    // Rejected before anything is dialed.
+    assert!(tls(PUBLIC, "ads.example").await.is_err());
+    assert_eq!(taken(&relayed), Vec::<String>::new());
+    assert_eq!(taken(&direct), Vec::<String>::new());
+
+    for task in [relay_task, site_task] {
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_rules_pin_devices_to_a_group() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (default_port, default_targets, default_task) =
+        start_recording_relay(&pki, echo_port).await?;
+    let (us_port, us_targets, us_task) = start_recording_relay(&pki, echo_port).await?;
+    let config = ResolvedConfig::from_toml_str(
+        &format!(
+            r#"
+{}{}
+[[inbounds]]
+name = "lan"
+kind = "tproxy"
+listen = "0.0.0.0:7893"
+group = "default"
+sniff = false
+
+[[inbounds]]
+name = "socks"
+listen = "127.0.0.1:0"
+group = "default"
+
+[routing]
+[[routing.rules]]
+source_cidr = "192.168.1.50/32"
+action = "group:us"
+
+[[routing.rules]]
+source_cidr = "127.0.0.0/8"
+action = "group:us"
+
+[[routing.rules]]
+domain = "ads.example"
+action = "reject"
+"#,
+            h2_relay_entry("default", default_port, &pki.certificate),
+            h2_relay_entry("us", us_port, &pki.certificate),
+        ),
+        None,
+        &Overrides::default(),
+    )?;
+    let (handler, _) = transparent_handler(&config, "lan", echo_port)?;
+
+    for (source, chosen, other) in [
+        ("192.168.1.50", &us_targets, &default_targets),
+        ("192.168.1.51", &default_targets, &us_targets),
+        ("::ffff:192.168.1.50", &us_targets, &default_targets),
+    ] {
+        let mut client = intercepted(&handler, source, "93.184.216.34:80").await?;
+        assert_echo(&mut client, b"which country?").await?;
+        assert_eq!(taken(chosen), ["93.184.216.34:80"], "{source}");
+        assert_eq!(taken(other), Vec::<String>::new(), "{source}");
+    }
+
+    // The same rules apply to a routed SOCKS5 inbound, here for a loopback client.
+    let opener = RoutedOpener::new(
+        "socks",
+        config.build_router()?,
+        Arc::new(config.build_groups(&SelectorPolicy::default())?),
+        Arc::new(RecordingDirect {
+            backend: echo_port,
+            addresses: Recorded::default(),
+        }),
+    );
+    let (socks_port, socks_task) = start_socks(Arc::new(opener)).await?;
+    for (name, reply) in [("site.example", 0x00), ("www.ads.example", 0x02)] {
+        let mut client = TcpStream::connect(("127.0.0.1", socks_port)).await?;
+        let mut request = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, name.len() as u8];
+        request.extend_from_slice(name.as_bytes());
+        request.extend_from_slice(&443_u16.to_be_bytes());
+        client.write_all(&request).await?;
+        let mut response = [0_u8; 12];
+        timeout(STEP, client.read_exact(&mut response)).await??;
+        assert_eq!(response[3], reply, "{name}");
+    }
+    assert_eq!(taken(&us_targets), ["site.example:443"]);
+    assert_eq!(taken(&default_targets), Vec::<String>::new());
+
+    socks_task.abort();
+    for task in [default_task, us_task, echo_task] {
+        task.abort();
+    }
+    Ok(())
+}
+
+#[test]
+fn routing_configs_are_validated() -> anyhow::Result<()> {
+    let parse = |inbound: &str, routing: &str| {
+        ResolvedConfig::from_toml_str(
+            &format!(
+                r#"
+[[relays]]
+name = "main"
+endpoint = "https://relay.example"
+token = "{TOKEN}"
+
+[[inbounds]]
+name = "lan"
+listen = "0.0.0.0:7892"
+group = "default"
+{inbound}
+{routing}
+"#
+            ),
+            None,
+            &Overrides::default(),
+        )
+    };
+
+    let config = parse("kind = \"redirect\"", "")?;
+    assert_eq!(config.inbounds[0].kind, InboundKind::Redirect);
+    assert_eq!(
+        config.inbounds[0].sniff_timeout,
+        Some(Duration::from_millis(200))
+    );
+    assert!(config.routing.is_none() && config.uses_routing());
+
+    let config = parse("kind = \"tproxy\"\nsniff = false", "[routing]")?;
+    assert_eq!(config.inbounds[0].kind, InboundKind::Tproxy);
+    assert_eq!(config.inbounds[0].sniff_timeout, None);
+
+    let config = parse("", "")?;
+    assert!(!config.uses_routing());
+
+    for (inbound, routing, expected) in [
+        ("kind = \"nat\"", "", "could not parse config"),
+        ("sniff = true", "", "sniffing only applies"),
+        ("sniff_timeout_ms = 100", "", "only applies to redirect"),
+        (
+            "kind = \"redirect\"\nsniff_timeout_ms = 0",
+            "",
+            "between 1 and",
+        ),
+        (
+            "",
+            "[routing]\ndirect_domains = [\"*.cn\"]",
+            "invalid domain rule",
+        ),
+        (
+            "",
+            "[routing]\ndirect_cidr_file = \"/does/not/exist\"",
+            "does not exist",
+        ),
+        ("", "[routing]\noutbound_mark = 0", "must not be 0"),
+        (
+            "",
+            "[[routing.rules]]\naction = \"direct\"",
+            "exactly one of",
+        ),
+        (
+            "",
+            "[[routing.rules]]\nsource_cidr = \"192.168.1.5/24\"\naction = \"direct\"",
+            "invalid CIDR",
+        ),
+        (
+            "",
+            "[[routing.rules]]\ndomain = \"a.example\"\naction = \"proxy\"",
+            "invalid action",
+        ),
+        (
+            "",
+            "[[routing.rules]]\ndomain = \"a.example\"\naction = \"group:nowhere\"",
+            "unknown group nowhere",
+        ),
+    ] {
+        let error = parse(inbound, routing).expect_err(expected);
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains(expected), "{expected}: {rendered}");
+        assert!(!rendered.contains(TOKEN));
+    }
+
+    // Split routing does not relax what router builds forbid.
+    let insecure = format!(
+        "[[relays]]\nname = \"a\"\nendpoint = \"https://a.example\"\ntoken = \"{TOKEN}\"\n\
+         insecure = true\n[routing]\ndirect_domains = [\"a.example\"]\n"
+    );
+    let result = ResolvedConfig::from_toml_str(&insecure, None, &Overrides::default());
+    assert_eq!(result.is_err(), cfg!(feature = "router"));
     Ok(())
 }

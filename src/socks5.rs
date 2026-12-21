@@ -94,10 +94,10 @@ where
 }
 
 /// Counts one served client until dropped.
-struct ActiveGuard(Arc<AtomicUsize>);
+pub(crate) struct ActiveGuard(Arc<AtomicUsize>);
 
 impl ActiveGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(counter: Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self(counter)
     }
@@ -128,7 +128,10 @@ async fn handle_client<T>(
         }
     };
 
-    let ctx = OpenContext::with_timeout(open_timeout);
+    let ctx = OpenContext {
+        source_ip: stream.peer_addr().ok().map(|peer| peer.ip()),
+        ..OpenContext::with_timeout(open_timeout)
+    };
     let mut upstream = match transport.open_tcp(target, &ctx).await {
         Ok(upstream) => upstream,
         Err(error) => {

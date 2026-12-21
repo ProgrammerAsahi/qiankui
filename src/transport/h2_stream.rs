@@ -126,6 +126,8 @@ pub struct H2StreamOptions {
     /// Upper bound for reaching the relay, including session establishment.
     pub connect_timeout: Duration,
     pub resolver: Arc<BootstrapResolver>,
+    /// Linux `SO_MARK` for connections to the relay.
+    pub outbound_mark: Option<u32>,
     /// HTTP/2 sessions kept open to the relay.
     pub max_connections: usize,
     /// Streams opened concurrently on one session (further capped by the relay).
@@ -154,6 +156,7 @@ impl H2StreamOptions {
             insecure: false,
             connect_timeout: Duration::from_secs(10),
             resolver: Arc::new(BootstrapResolver::system()),
+            outbound_mark: None,
             max_connections: 2,
             max_concurrent_streams: 32,
             initial_stream_window: 256 * 1024,
@@ -187,6 +190,7 @@ struct Inner {
     connector: TlsConnector,
     connect_timeout: Duration,
     resolver: Arc<BootstrapResolver>,
+    outbound_mark: Option<u32>,
     max_streams: usize,
     stream_window: u32,
     connection_window: u32,
@@ -320,6 +324,7 @@ impl H2StreamTransport {
                 connector,
                 connect_timeout: options.connect_timeout,
                 resolver: options.resolver,
+                outbound_mark: options.outbound_mark,
                 max_streams: options.max_concurrent_streams,
                 stream_window: options.initial_stream_window,
                 connection_window,
@@ -615,7 +620,7 @@ impl Inner {
             .resolver
             .resolve(&self.endpoint.host, self.endpoint.port, deadline)
             .await?;
-        let tcp = connect_any(&addrs, deadline).await?;
+        let tcp = connect_any(&addrs, deadline, self.outbound_mark).await?;
         let tls = match timeout_at(
             deadline,
             self.connector

@@ -36,6 +36,8 @@ pub struct HttpConnectOptions {
     /// Upper bound for a single open through this relay.
     pub connect_timeout: Duration,
     pub resolver: Arc<BootstrapResolver>,
+    /// Linux `SO_MARK` for connections to the relay.
+    pub outbound_mark: Option<u32>,
 }
 
 impl HttpConnectOptions {
@@ -49,6 +51,7 @@ impl HttpConnectOptions {
             insecure: false,
             connect_timeout: Duration::from_secs(10),
             resolver: Arc::new(BootstrapResolver::system()),
+            outbound_mark: None,
         }
     }
 }
@@ -62,6 +65,7 @@ pub struct HttpConnectTransport {
     connector: TlsConnector,
     connect_timeout: Duration,
     resolver: Arc<BootstrapResolver>,
+    outbound_mark: Option<u32>,
 }
 
 impl HttpConnectTransport {
@@ -101,6 +105,7 @@ impl HttpConnectTransport {
             connector,
             connect_timeout: options.connect_timeout,
             resolver: options.resolver,
+            outbound_mark: options.outbound_mark,
         })
     }
 
@@ -133,7 +138,7 @@ impl HttpConnectTransport {
             .resolver
             .resolve(&self.relay_host, self.relay_port, relay_deadline)
             .await?;
-        let tcp = connect_any(&addrs, relay_deadline).await?;
+        let tcp = connect_any(&addrs, relay_deadline, self.outbound_mark).await?;
 
         let tls = match timeout_at(
             relay_deadline,

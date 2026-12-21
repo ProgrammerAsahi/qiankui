@@ -2,7 +2,7 @@ mod h2_stream;
 mod http_connect;
 mod tls;
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, net::IpAddr, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -32,6 +32,8 @@ pub struct OpenContext {
     pub deadline: Instant,
     /// Optional identifier of the route (inbound or group) that issued the request.
     pub route_id: Option<String>,
+    /// The local client the stream is opened for, when known.
+    pub source_ip: Option<IpAddr>,
 }
 
 impl OpenContext {
@@ -39,6 +41,7 @@ impl OpenContext {
         Self {
             deadline: Instant::now() + timeout,
             route_id: None,
+            source_ip: None,
         }
     }
 

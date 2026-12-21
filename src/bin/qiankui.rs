@@ -15,18 +15,22 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 #[cfg(feature = "client-update")]
 use qiankui::update::{self, UpdateStatus};
 use qiankui::{
+    TransportError,
     auth::Token,
     config::{self, CURRENT_SCHEMA_VERSION, ClientConfig, Overrides, ResolvedConfig},
+    inbound::{
+        self, DEFAULT_DIRECT_TIMEOUT, DirectDialer, RoutedOpener, SelfListeners, TransparentHandler,
+    },
     limits::ClientLimits,
     runtime::shutdown_signal,
     selector::{RelayGroup, SelectorPolicy},
-    socks5,
+    socket, socks5,
     status::{
         self, GroupStatus, InboundStatus, RingLog, STATUS_FILE_ENV, STATUS_INTERVAL, StatusSnapshot,
     },
     transport::HttpConnectTransport,
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::task::JoinSet;
 
 #[derive(Parser)]
 #[command(name = "qiankui", version, about = "Qiankui local proxy client")]
@@ -81,7 +85,7 @@ struct ProxyOptions {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start the local SOCKS5 listener (default when no subcommand is given)
+    /// Start the configured local listeners (default when no subcommand is given)
     Run,
     /// Manage local client configuration
     Config {
@@ -352,16 +356,25 @@ async fn run_proxy(
         );
     }
 
-    let groups = config.build_groups(&SelectorPolicy::default())?;
+    let groups = Arc::new(config.build_groups(&SelectorPolicy::default())?);
+    let mark = config.outbound_mark();
+    socket::check_mark(mark)
+        .context("could not set outbound_mark (CAP_NET_ADMIN is required on Linux)")?;
+    let router = config
+        .uses_routing()
+        .then(|| config.build_router())
+        .transpose()?;
     // Bind every listener before serving any, so a bad address fails the whole start.
     let mut listeners = Vec::with_capacity(config.inbounds.len());
     for inbound in &config.inbounds {
-        let listener = TcpListener::bind(&inbound.listen).await.with_context(|| {
-            format!(
-                "inbound {}: could not listen on {}",
-                inbound.name, inbound.listen
-            )
-        })?;
+        let listener = inbound::bind(inbound.kind, &inbound.listen)
+            .await
+            .with_context(|| {
+                format!(
+                    "inbound {}: could not listen on {}",
+                    inbound.name, inbound.listen
+                )
+            })?;
         let group = groups[&inbound.group].clone();
         println!(
             "Qiankui {} listening on {} -> group {} [{}]",
@@ -370,25 +383,38 @@ async fn run_proxy(
             inbound.group,
             group.member_names().collect::<Vec<_>>().join(", ")
         );
-        listeners.push((inbound.name.clone(), listener, group));
+        listeners.push((inbound, listener, group));
     }
+    let addresses = listeners
+        .iter()
+        .map(|(_, listener, _)| listener.local_addr())
+        .collect::<io::Result<Vec<_>>>()?;
 
     let log = Arc::new(RingLog::default());
     let active = Arc::new(AtomicUsize::new(0));
     log.info(&format!("qiankui {} started", env!("CARGO_PKG_VERSION")));
     let mut inbounds = Vec::with_capacity(listeners.len());
-    for ((name, listener, _), spec) in listeners.iter().zip(&config.inbounds) {
-        let listen = listener.local_addr()?.to_string();
+    for ((spec, _, _), address) in listeners.iter().zip(&addresses) {
+        let listen = address.to_string();
         log.info(&format!(
-            "inbound {name} listening on {listen} -> group {}",
-            spec.group
+            "inbound {} ({}) listening on {listen} -> group {}",
+            spec.name, spec.kind, spec.group
         ));
         inbounds.push(InboundStatus {
-            name: name.clone(),
+            name: spec.name.clone(),
             kind: spec.kind.to_string(),
             listen,
             group: spec.group.clone(),
         });
+    }
+    if let Some(router) = &router {
+        let table = router.snapshot();
+        log.info(&format!(
+            "routing table: {} direct ranges, {} domain rules, {} KiB",
+            table.direct_cidrs().len(),
+            table.domains().len(),
+            table.approx_bytes().div_ceil(1024)
+        ));
     }
     let mut reporter = status_file.map(|path| {
         let mut group_names: Vec<_> = groups.keys().collect();
@@ -418,14 +444,55 @@ async fn run_proxy(
     }
 
     let mut servers = JoinSet::new();
-    for (name, listener, group) in listeners {
+    let self_listeners = SelfListeners::new(addresses);
+    let dialer =
+        Arc::new(DirectDialer::new(DEFAULT_DIRECT_TIMEOUT, self_listeners.clone()).with_mark(mark));
+    for (spec, listener, group) in listeners {
+        let name = spec.name.clone();
         let active = active.clone();
-        servers.spawn(async move {
-            let result =
-                socks5::serve_counted(listener, group, ClientLimits::default(), active).await;
-            (name, result)
-        });
+        let limits = ClientLimits::default();
+        let opener = router
+            .clone()
+            .map(|router| RoutedOpener::new(&name, router, groups.clone(), dialer.clone()));
+        match opener {
+            Some(opener) if spec.kind.is_transparent() => {
+                let handler = TransparentHandler::new(
+                    opener,
+                    self_listeners.clone(),
+                    spec.sniff_timeout,
+                    limits,
+                )
+                .with_log(log.clone());
+                let kind = spec.kind;
+                servers.spawn(async move {
+                    let handler = Arc::new(handler);
+                    let result = inbound::serve_transparent(listener, kind, handler, active).await;
+                    (name, result)
+                });
+            }
+            // Only an explicit [routing] section changes how SOCKS5 requests are served.
+            Some(opener) if config.routing.is_some() => {
+                servers.spawn(async move {
+                    let opener = Arc::new(opener);
+                    let result = socks5::serve_counted(listener, opener, limits, active).await;
+                    (name, result)
+                });
+            }
+            _ => {
+                servers.spawn(async move {
+                    let result = socks5::serve_counted(listener, group, limits, active).await;
+                    (name, result)
+                });
+            }
+        }
     }
+    let relay_addresses = async {
+        if let Some(router) = router {
+            config.track_relay_addresses(router).await?;
+        }
+        std::future::pending::<Result<(), TransportError>>().await
+    };
+    tokio::pin!(relay_addresses);
     let mut ticker = tokio::time::interval(STATUS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.reset();
@@ -447,6 +514,10 @@ async fn run_proxy(
                 if let Some(reporter) = &mut reporter {
                     reporter.write(true);
                 }
+            }
+            result = &mut relay_addresses => {
+                servers.abort_all();
+                break result.context("could not track relay addresses");
             }
             () = &mut shutdown => {
                 servers.abort_all();

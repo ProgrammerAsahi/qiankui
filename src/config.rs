@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -11,21 +11,34 @@ use std::{
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use url::{Host, Url};
 
 use crate::{
     auth::Token,
     bootstrap::{BootstrapOptions, BootstrapResolver},
     error::TransportError,
+    routing::{
+        CidrTable, DomainRuleSet, DomainRuleSetBuilder, IpCidr, RouteAction, Router, RoutingTable,
+        SourceRule, read_rule_file,
+    },
     selector::{GroupFailurePolicy, RelayGroup, SelectorPolicy},
+    sniff::DEFAULT_SNIFF_TIMEOUT,
     transport::{
         self, CaMode, Carrier, DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2StreamOptions,
         H2StreamTransport, HttpConnectOptions, HttpConnectTransport,
     },
 };
 
+pub use crate::inbound::InboundKind;
+
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:1080";
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const MAX_CONNECT_TIMEOUT_MS: u64 = 300_000;
+const MAX_SNIFF_TIMEOUT_MS: u64 = 10_000;
+/// How often relay host names are resolved again to keep relay traffic direct.
+const RELAY_ADDRESS_REFRESH: Duration = Duration::from_secs(300);
+const RELAY_ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Schema version written by this build. Unknown fields are ignored on load so an older
 /// binary can still read a config written by a newer one.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -260,21 +273,6 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 2;
 /// Default concurrent streams per `h2-stream` session.
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 32;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub enum InboundKind {
-    #[default]
-    #[serde(rename = "socks5")]
-    Socks5,
-}
-
-impl fmt::Display for InboundKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Socks5 => "socks5",
-        })
-    }
-}
-
 /// Where a relay's token came from; used for display only.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TokenSource {
@@ -306,6 +304,8 @@ pub struct RelaySpec {
     pub max_connections: Option<usize>,
     /// `h2-stream` streams per session; defaults to [`DEFAULT_MAX_CONCURRENT_STREAMS`].
     pub max_concurrent_streams: Option<usize>,
+    /// Linux `SO_MARK` for connections to this relay and its bootstrap DNS servers.
+    pub outbound_mark: Option<u32>,
 }
 
 impl RelaySpec {
@@ -325,12 +325,31 @@ impl RelaySpec {
         .collect()
     }
 
-    pub fn build_carrier(&self) -> Result<Carrier, TransportError> {
-        let resolver = BootstrapResolver::new(BootstrapOptions {
+    fn build_resolver(&self) -> Result<BootstrapResolver, TransportError> {
+        BootstrapResolver::new(BootstrapOptions {
             static_addrs: self.static_addrs.clone(),
             bootstrap_dns: self.bootstrap_dns.clone(),
+            outbound_mark: self.outbound_mark,
             ..BootstrapOptions::default()
-        })?;
+        })
+    }
+
+    /// The relay addresses known without DNS: the static ones, or an IP literal in the
+    /// endpoint. Empty when the relay has to be resolved.
+    fn fixed_ips(&self) -> Vec<IpAddr> {
+        if !self.static_addrs.is_empty() {
+            return self.static_addrs.iter().map(SocketAddr::ip).collect();
+        }
+        let url = Url::parse(&self.endpoint).ok();
+        match url.as_ref().and_then(Url::host) {
+            Some(Host::Ipv4(ip)) => vec![ip.into()],
+            Some(Host::Ipv6(ip)) => vec![ip.into()],
+            Some(Host::Domain(_)) | None => Vec::new(),
+        }
+    }
+
+    pub fn build_carrier(&self) -> Result<Carrier, TransportError> {
+        let resolver = self.build_resolver()?;
         match self.transport {
             TransportKind::H1Connect => HttpConnectTransport::from_options(HttpConnectOptions {
                 endpoint: self.endpoint.clone(),
@@ -341,6 +360,7 @@ impl RelaySpec {
                 insecure: self.insecure,
                 connect_timeout: self.connect_timeout,
                 resolver: Arc::new(resolver),
+                outbound_mark: self.outbound_mark,
             })
             .map(Carrier::H1Connect),
             TransportKind::H2Stream => H2StreamTransport::from_options(H2StreamOptions {
@@ -355,6 +375,7 @@ impl RelaySpec {
                 insecure: self.insecure,
                 connect_timeout: self.connect_timeout,
                 resolver: Arc::new(resolver),
+                outbound_mark: self.outbound_mark,
                 max_connections: self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
                 max_concurrent_streams: self
                     .max_concurrent_streams
@@ -379,6 +400,164 @@ pub struct InboundSpec {
     pub kind: InboundKind,
     pub listen: String,
     pub group: String,
+    /// How long to wait for a TLS or HTTP host name; `None` disables sniffing. Only for
+    /// transparent inbounds.
+    pub sniff_timeout: Option<Duration>,
+}
+
+impl InboundSpec {
+    fn socks5(name: impl Into<String>, listen: String, group: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: InboundKind::Socks5,
+            listen,
+            group: group.into(),
+            sniff_timeout: None,
+        }
+    }
+}
+
+/// What a configured routing rule matches.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuleMatch {
+    Source(IpCidr),
+    /// A pattern for [`DomainRuleSetBuilder::add`].
+    Domain(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleSpec {
+    pub matches: RuleMatch,
+    pub action: RouteAction,
+}
+
+/// The `[routing]` section.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RoutingSpec {
+    pub direct_cidr_file: Option<PathBuf>,
+    pub direct_domains: Vec<String>,
+    pub direct_domain_file: Option<PathBuf>,
+    /// Domains sent to the default group of the inbound, even when their address is in
+    /// `direct_cidr_file`.
+    pub proxy_domains: Vec<String>,
+    pub reject_domains: Vec<String>,
+    pub rules: Vec<RuleSpec>,
+    /// Linux `SO_MARK` for relay, bootstrap DNS, and direct connections.
+    pub outbound_mark: Option<u32>,
+}
+
+impl RoutingSpec {
+    fn resolve(raw: RawRouting, base_dir: Option<&Path>) -> anyhow::Result<Self> {
+        let rules = raw
+            .rules
+            .into_iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                resolve_rule(rule).with_context(|| format!("routing rule {}", index + 1))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let resolve_path = |path: Option<PathBuf>| path.map(|path| relative_to(base_dir, &path));
+        Ok(Self {
+            direct_cidr_file: resolve_path(raw.direct_cidr_file),
+            direct_domains: raw.direct_domains,
+            direct_domain_file: resolve_path(raw.direct_domain_file),
+            proxy_domains: raw.proxy_domains,
+            reject_domains: raw.reject_domains,
+            rules,
+            outbound_mark: raw.outbound_mark,
+        })
+    }
+
+    /// The domain rules written in the config itself. Explicit rules come first, so
+    /// they win over a list that repeats the same pattern.
+    fn inline_domains(&self) -> anyhow::Result<DomainRuleSetBuilder> {
+        let mut builder = DomainRuleSet::builder();
+        for rule in &self.rules {
+            if let RuleMatch::Domain(pattern) = &rule.matches {
+                builder.add(pattern, &rule.action)?;
+            }
+        }
+        for (field, patterns, action) in [
+            ("reject_domains", &self.reject_domains, RouteAction::Reject),
+            (
+                "proxy_domains",
+                &self.proxy_domains,
+                RouteAction::default_group(),
+            ),
+            ("direct_domains", &self.direct_domains, RouteAction::Direct),
+        ] {
+            for pattern in patterns {
+                builder.add(pattern, &action).context(field)?;
+            }
+        }
+        Ok(builder)
+    }
+
+    fn validate(&self, group_names: &HashSet<&str>) -> anyhow::Result<()> {
+        for rule in &self.rules {
+            if let RouteAction::Group(group) = &rule.action
+                && !group_names.contains(group.as_str())
+            {
+                bail!("rule action references unknown group {group}");
+            }
+        }
+        if self.outbound_mark == Some(0) {
+            bail!("outbound_mark must not be 0");
+        }
+        self.inline_domains()?;
+        for path in [&self.direct_cidr_file, &self.direct_domain_file]
+            .into_iter()
+            .flatten()
+        {
+            if !path.is_file() {
+                bail!(
+                    "rule file {} does not exist or is not a file",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn load_domains(&self) -> anyhow::Result<DomainRuleSet> {
+        let mut builder = self.inline_domains()?;
+        if let Some(path) = &self.direct_domain_file {
+            let max_bytes = DomainRuleSet::DEFAULT_MAX_BYTES;
+            read_rule_file(path, max_bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| Ok(builder.add_text(&text, max_bytes, &RouteAction::Direct)?))
+                .with_context(|| format!("direct_domain_file {}", path.display()))?;
+        }
+        Ok(builder.build())
+    }
+
+    fn load_direct_cidrs(&self) -> anyhow::Result<CidrTable> {
+        let Some(path) = &self.direct_cidr_file else {
+            return Ok(CidrTable::default());
+        };
+        let max_bytes = CidrTable::DEFAULT_MAX_BYTES;
+        read_rule_file(path, max_bytes)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| {
+                let table = CidrTable::parse_text(&text, max_bytes)?;
+                // A truncated download must not pass as "nothing is domestic".
+                table.validate_sentinels(&[], &[], 1)?;
+                Ok(table)
+            })
+            .with_context(|| format!("direct_cidr_file {}", path.display()))
+    }
+}
+
+fn resolve_rule(raw: RawRule) -> anyhow::Result<RuleSpec> {
+    let matches = match (raw.source_cidr, raw.domain) {
+        (Some(cidr), None) => RuleMatch::Source(cidr.parse()?),
+        (None, Some(domain)) => RuleMatch::Domain(domain),
+        _ => bail!("set exactly one of `source_cidr` or `domain`"),
+    };
+    Ok(RuleSpec {
+        matches,
+        action: raw.action.parse()?,
+    })
 }
 
 /// A validated client configuration, normalized from either the legacy flat format or
@@ -391,6 +570,9 @@ pub struct ResolvedConfig {
     pub relays: Vec<RelaySpec>,
     pub groups: Vec<GroupSpec>,
     pub inbounds: Vec<InboundSpec>,
+    /// `None` when there is no `[routing]` section; SOCKS5 inbounds then relay
+    /// everything.
+    pub routing: Option<RoutingSpec>,
 }
 
 #[derive(Default, Deserialize)]
@@ -408,6 +590,29 @@ struct RawConfig {
     groups: Vec<RawGroup>,
     #[serde(default)]
     inbounds: Vec<RawInbound>,
+    routing: Option<RawRouting>,
+}
+
+#[derive(Deserialize)]
+struct RawRouting {
+    direct_cidr_file: Option<PathBuf>,
+    #[serde(default)]
+    direct_domains: Vec<String>,
+    direct_domain_file: Option<PathBuf>,
+    #[serde(default)]
+    proxy_domains: Vec<String>,
+    #[serde(default)]
+    reject_domains: Vec<String>,
+    #[serde(default)]
+    rules: Vec<RawRule>,
+    outbound_mark: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RawRule {
+    source_cidr: Option<String>,
+    domain: Option<String>,
+    action: String,
 }
 
 #[derive(Deserialize)]
@@ -451,6 +656,8 @@ struct RawInbound {
     kind: InboundKind,
     listen: String,
     group: String,
+    sniff: Option<bool>,
+    sniff_timeout_ms: Option<u64>,
 }
 
 impl ResolvedConfig {
@@ -484,7 +691,13 @@ impl ResolvedConfig {
         base_dir: Option<&Path>,
         overrides: &Overrides,
     ) -> anyhow::Result<Self> {
-        let raw = raw.unwrap_or_default();
+        let mut raw = raw.unwrap_or_default();
+        let routing = raw
+            .routing
+            .take()
+            .map(|routing| RoutingSpec::resolve(routing, base_dir))
+            .transpose()
+            .context("[routing]")?;
         let structured =
             !raw.relays.is_empty() || !raw.groups.is_empty() || !raw.inbounds.is_empty();
         let mut config = if structured {
@@ -492,6 +705,12 @@ impl ResolvedConfig {
         } else {
             Self::resolve_legacy(raw, base_dir, overrides)?
         };
+        if let Some(routing) = &routing {
+            for relay in &mut config.relays {
+                relay.outbound_mark = routing.outbound_mark;
+            }
+        }
+        config.routing = routing;
         config.apply_inbound_overrides(overrides)?;
         config.validate()?;
         Ok(config)
@@ -550,6 +769,7 @@ impl ResolvedConfig {
             auth_header: None,
             max_connections: None,
             max_concurrent_streams: None,
+            outbound_mark: None,
         };
         Ok(Self {
             schema_version: raw.schema_version.unwrap_or(CURRENT_SCHEMA_VERSION),
@@ -560,12 +780,12 @@ impl ResolvedConfig {
                 members: vec![DEFAULT_NAME.to_owned()],
                 on_failure: GroupFailurePolicy::Reject,
             }],
-            inbounds: vec![InboundSpec {
-                name: DEFAULT_NAME.to_owned(),
-                kind: InboundKind::Socks5,
-                listen: raw.listen.unwrap_or_else(default_listen),
-                group: DEFAULT_NAME.to_owned(),
-            }],
+            inbounds: vec![InboundSpec::socks5(
+                DEFAULT_NAME,
+                raw.listen.unwrap_or_else(default_listen),
+                DEFAULT_NAME,
+            )],
+            routing: None,
         })
     }
 
@@ -625,20 +845,14 @@ impl ResolvedConfig {
         let inbounds = if !raw.inbounds.is_empty() {
             raw.inbounds
                 .into_iter()
-                .map(|inbound| InboundSpec {
-                    name: inbound.name,
-                    kind: inbound.kind,
-                    listen: inbound.listen,
-                    group: inbound.group,
-                })
-                .collect()
+                .map(resolve_inbound)
+                .collect::<anyhow::Result<_>>()?
         } else if let [group] = groups.as_slice() {
-            vec![InboundSpec {
-                name: DEFAULT_NAME.to_owned(),
-                kind: InboundKind::Socks5,
-                listen: raw.listen.unwrap_or_else(default_listen),
-                group: group.name.clone(),
-            }]
+            vec![InboundSpec::socks5(
+                DEFAULT_NAME,
+                raw.listen.unwrap_or_else(default_listen),
+                group.name.clone(),
+            )]
         } else if overrides.group.is_some() {
             Vec::new()
         } else {
@@ -650,6 +864,7 @@ impl ResolvedConfig {
             relays,
             groups,
             inbounds,
+            routing: None,
         })
     }
 
@@ -664,16 +879,13 @@ impl ResolvedConfig {
                 .or_else(|| {
                     self.inbounds
                         .iter()
-                        .find(|inbound| &inbound.group == group)
+                        .find(|inbound| {
+                            &inbound.group == group && inbound.kind == InboundKind::Socks5
+                        })
                         .map(|inbound| inbound.listen.clone())
                 })
                 .unwrap_or_else(default_listen);
-            self.inbounds = vec![InboundSpec {
-                name: group.clone(),
-                kind: InboundKind::Socks5,
-                listen,
-                group: group.clone(),
-            }];
+            self.inbounds = vec![InboundSpec::socks5(group.clone(), listen, group.clone())];
         } else if let Some(listen) = &overrides.listen {
             match self.inbounds.as_mut_slice() {
                 [inbound] => inbound.listen = listen.clone(),
@@ -829,6 +1041,12 @@ impl ResolvedConfig {
                 );
             }
             validate_listen(&inbound.listen)?;
+            if inbound.sniff_timeout.is_some() && !inbound.kind.is_transparent() {
+                bail!(
+                    "inbound {}: sniffing only applies to redirect and tproxy inbounds",
+                    inbound.name
+                );
+            }
             let ephemeral = inbound.listen.rsplit(':').next() == Some("0");
             if !ephemeral && !listens.insert(inbound.listen.to_ascii_lowercase()) {
                 bail!(
@@ -837,7 +1055,86 @@ impl ResolvedConfig {
                 );
             }
         }
+        if let Some(routing) = &self.routing {
+            routing.validate(&group_names).context("[routing]")?;
+        }
         Ok(())
+    }
+
+    /// The Linux `SO_MARK` for every connection this client opens.
+    pub fn outbound_mark(&self) -> Option<u32> {
+        self.routing
+            .as_ref()
+            .and_then(|routing| routing.outbound_mark)
+    }
+
+    /// Whether any inbound needs a [`Router`].
+    ///
+    /// Without a `[routing]` section, SOCKS5 inbounds use their group for everything.
+    pub fn uses_routing(&self) -> bool {
+        self.routing.is_some()
+            || self
+                .inbounds
+                .iter()
+                .any(|inbound| inbound.kind.is_transparent())
+    }
+
+    /// Loads the rule files and builds the router shared by every routed inbound.
+    pub fn build_router(&self) -> anyhow::Result<Router> {
+        let mut table = RoutingTable::new(DEFAULT_NAME)
+            .with_relay_ips(self.relays.iter().flat_map(RelaySpec::fixed_ips));
+        for inbound in &self.inbounds {
+            table = table.with_default_group(&inbound.name, &inbound.group);
+        }
+        if let Some(routing) = &self.routing {
+            let source_rules = routing
+                .rules
+                .iter()
+                .filter_map(|rule| match &rule.matches {
+                    RuleMatch::Source(cidr) => Some(SourceRule {
+                        cidr: *cidr,
+                        action: rule.action.clone(),
+                    }),
+                    RuleMatch::Domain(_) => None,
+                })
+                .collect();
+            table = table
+                .with_source_rules(source_rules)
+                .with_domains(routing.load_domains().context("[routing]")?)
+                .with_direct_cidrs(routing.load_direct_cidrs().context("[routing]")?);
+        }
+        Ok(Router::new(table))
+    }
+
+    /// Keeps the relay addresses in `router` current for relays configured by host
+    /// name, so traffic to them stays direct. Returns at once if there are none, and
+    /// otherwise never.
+    pub async fn track_relay_addresses(&self, router: Router) -> Result<(), TransportError> {
+        let fixed: Vec<IpAddr> = self.relays.iter().flat_map(RelaySpec::fixed_ips).collect();
+        let mut named = Vec::new();
+        for relay in &self.relays {
+            let url = Url::parse(&relay.endpoint).ok();
+            if relay.fixed_ips().is_empty()
+                && let Some(host) = url.as_ref().and_then(Url::host_str)
+            {
+                named.push((host.to_owned(), relay.build_resolver()?, Vec::new()));
+            }
+        }
+        if named.is_empty() {
+            return Ok(());
+        }
+        loop {
+            for (host, resolver, ips) in &mut named {
+                let deadline = Instant::now() + RELAY_ADDRESS_TIMEOUT;
+                // Keep the last known addresses when a lookup fails. The port is unused.
+                if let Ok(resolved) = resolver.resolve(host, 443, deadline).await {
+                    *ips = resolved.iter().map(SocketAddr::ip).collect();
+                }
+            }
+            let resolved = named.iter().flat_map(|(_, _, ips)| ips.iter().copied());
+            router.set_relay_ips(fixed.iter().copied().chain(resolved));
+            tokio::time::sleep(RELAY_ADDRESS_REFRESH).await;
+        }
     }
 
     /// Builds one relay group per configured group, sharing carriers across groups.
@@ -867,7 +1164,8 @@ impl ResolvedConfig {
                 policy.clone(),
                 group.on_failure,
             )
-            .with_context(|| format!("group {}", group.name))?;
+            .with_context(|| format!("group {}", group.name))?
+            .with_outbound_mark(self.outbound_mark());
             groups.insert(group.name.clone(), Arc::new(built));
         }
         Ok(groups)
@@ -968,6 +1266,46 @@ impl ResolvedConfig {
                 "  {}: {} {} -> group {}",
                 inbound.name, inbound.kind, inbound.listen, inbound.group
             );
+            if inbound.kind.is_transparent() {
+                let sniffing = match inbound.sniff_timeout {
+                    Some(timeout) => format!("up to {} ms", timeout.as_millis()),
+                    None => "disabled".to_owned(),
+                };
+                let _ = writeln!(out, "    Sniffing: {sniffing}");
+            }
+        }
+        if let Some(routing) = &self.routing {
+            let _ = writeln!(out, "Routing:");
+            for (label, file) in [
+                ("Direct CIDR file", &routing.direct_cidr_file),
+                ("Direct domain file", &routing.direct_domain_file),
+            ] {
+                if let Some(path) = file {
+                    let _ = writeln!(out, "  {label}: {}", path.display());
+                }
+            }
+            for (label, domains) in [
+                ("Direct domains", &routing.direct_domains),
+                ("Proxy domains", &routing.proxy_domains),
+                ("Reject domains", &routing.reject_domains),
+            ] {
+                if !domains.is_empty() {
+                    let _ = writeln!(out, "  {label}: {}", domains.join(", "));
+                }
+            }
+            for rule in &routing.rules {
+                let _ = match &rule.matches {
+                    RuleMatch::Source(cidr) => {
+                        writeln!(out, "  Source {cidr} -> {}", rule.action)
+                    }
+                    RuleMatch::Domain(pattern) => {
+                        writeln!(out, "  Domain {pattern} -> {}", rule.action)
+                    }
+                };
+            }
+            if let Some(mark) = routing.outbound_mark {
+                let _ = writeln!(out, "  Outbound mark: {mark:#x}");
+            }
         }
         out
     }
@@ -1029,7 +1367,30 @@ fn resolve_relay(
         auth_header: raw.auth_header,
         max_connections: raw.max_connections,
         max_concurrent_streams: raw.max_concurrent_streams,
+        outbound_mark: None,
         name,
+    })
+}
+
+fn resolve_inbound(raw: RawInbound) -> anyhow::Result<InboundSpec> {
+    let millis = match raw.sniff_timeout_ms {
+        Some(millis) if !(1..=MAX_SNIFF_TIMEOUT_MS).contains(&millis) => bail!(
+            "inbound {}: sniff_timeout_ms must be between 1 and {MAX_SNIFF_TIMEOUT_MS}",
+            raw.name
+        ),
+        Some(_) if !raw.kind.is_transparent() => bail!(
+            "inbound {}: sniff_timeout_ms only applies to redirect and tproxy inbounds",
+            raw.name
+        ),
+        millis => millis,
+    };
+    let sniff = raw.sniff.unwrap_or(raw.kind.is_transparent());
+    Ok(InboundSpec {
+        name: raw.name,
+        kind: raw.kind,
+        listen: raw.listen,
+        group: raw.group,
+        sniff_timeout: sniff.then(|| millis.map_or(DEFAULT_SNIFF_TIMEOUT, Duration::from_millis)),
     })
 }
 
@@ -1787,5 +2148,186 @@ token = "{TOKEN_B}"
             "[[relays]]\nname = \"a\"\nendpoint = \"https://a.example\"\ntoken = \"{TOKEN_A}\"\ninsecure = true\n"
         );
         assert!(resolve(&contents, &Overrides::default()).is_err());
+    }
+
+    fn routed_config(routing: &str) -> String {
+        format!(
+            "{}\n[[inbounds]]\nname = \"lan\"\nkind = \"redirect\"\nlisten = \"0.0.0.0:7892\"\n\
+             group = \"jp\"\n\n{routing}",
+            multi_config()
+        )
+    }
+
+    #[test]
+    fn builds_a_router_from_rule_files() -> anyhow::Result<()> {
+        use crate::{DomainName, routing::FlowContext};
+
+        let directory = tempfile::tempdir()?;
+        let base = Some(directory.path());
+        fs::write(directory.path().join("cn.txt"), "114.114.0.0/16\n")?;
+        fs::write(
+            directory.path().join("cn-domains.txt"),
+            "# domestic\ncn\nglobal.example\n",
+        )?;
+        let config = ResolvedConfig::from_toml_str(
+            &routed_config(
+                r#"
+[routing]
+direct_cidr_file = "cn.txt"
+direct_domain_file = "cn-domains.txt"
+direct_domains = ["full:direct.example"]
+proxy_domains = ["global.example"]
+reject_domains = ["ads.example"]
+outbound_mark = 0x51
+
+[[routing.rules]]
+source_cidr = "192.168.1.50"
+action = "group:us"
+
+[[routing.rules]]
+domain = "direct.example"
+action = "group:us"
+"#,
+            ),
+            base,
+            &Overrides::default(),
+        )?;
+        assert_eq!(config.outbound_mark(), Some(0x51));
+        assert!(
+            config
+                .relays
+                .iter()
+                .all(|relay| relay.outbound_mark == Some(0x51))
+        );
+        let summary = config.summary();
+        for expected in [
+            "lan: redirect 0.0.0.0:7892 -> group jp",
+            "Sniffing: up to 200 ms",
+            "Source 192.168.1.50/32 -> group:us",
+            "Outbound mark: 0x51",
+        ] {
+            assert!(summary.contains(expected), "{expected}: {summary}");
+        }
+
+        let router = config.build_router()?;
+        let decide = |inbound: &str, source: &str, address: &str, domain: Option<&str>| {
+            router
+                .decide(&FlowContext {
+                    src_ip: source.parse().unwrap(),
+                    dst_ip: Some(address.parse().unwrap()),
+                    dst_port: 443,
+                    inbound_name: inbound.to_owned(),
+                    sniffed_domain: domain.map(|name| DomainName::parse(name).unwrap()),
+                    dns_domain: None,
+                    explicit_domain: None,
+                })
+                .to_string()
+        };
+        const LAN: &str = "192.168.1.9";
+        const PUBLIC: &str = "93.184.216.34";
+        // Static relay addresses are known without DNS (here a documentation address,
+        // which would be direct anyway; the list itself is what matters).
+        let relay_ip: IpAddr = "198.51.100.7".parse()?;
+        assert_eq!(router.snapshot().relay_ips(), [relay_ip]);
+        assert_eq!(decide("lan", LAN, "114.114.1.1", None), "direct");
+        assert_eq!(decide("lan", LAN, PUBLIC, Some("www.site.cn")), "direct");
+        assert_eq!(decide("lan", LAN, PUBLIC, Some("x.ads.example")), "reject");
+        assert_eq!(decide("lan", "192.168.1.50", PUBLIC, None), "group:us");
+        assert_eq!(decide("lan", LAN, PUBLIC, None), "group:jp");
+        assert_eq!(decide("us", LAN, PUBLIC, None), "group:us");
+        // A listed proxy domain beats the same name in the direct file.
+        assert_eq!(
+            decide("us", LAN, "114.114.1.1", Some("global.example")),
+            "group:us"
+        );
+        assert_eq!(decide("lan", LAN, PUBLIC, Some("direct.example")), "direct");
+        assert_eq!(
+            decide("lan", LAN, PUBLIC, Some("www.direct.example")),
+            "group:us"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broken_rule_files_fail_the_start() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cn.txt");
+        for (contents, expected) in [
+            ("", "expected at least 1"),
+            ("# only a comment\n", "expected at least 1"),
+            ("1.2.3.0/24\n<html>\n", "line 2"),
+        ] {
+            fs::write(&path, contents)?;
+            let config = ResolvedConfig::from_toml_str(
+                &routed_config("[routing]\ndirect_cidr_file = \"cn.txt\"\n"),
+                Some(directory.path()),
+                &Overrides::default(),
+            )?;
+            let rendered = format!("{:#}", config.build_router().unwrap_err());
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+            assert!(rendered.contains("cn.txt"), "{rendered}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_override_never_reuses_a_transparent_listen_address() -> anyhow::Result<()> {
+        let relay = format!(
+            "[[relays]]\nname = \"a\"\nendpoint = \"https://a.example\"\ntoken = \"{TOKEN_A}\"\n\
+             [[inbounds]]\nname = \"lan\"\nkind = \"tproxy\"\nlisten = \"0.0.0.0:7893\"\n\
+             group = \"default\"\n"
+        );
+        let config = resolve(
+            &relay,
+            &Overrides {
+                group: Some("default".to_owned()),
+                ..Overrides::default()
+            },
+        )?;
+        assert_eq!(config.inbounds[0].kind, InboundKind::Socks5);
+        assert_eq!(config.inbounds[0].listen, DEFAULT_LISTEN);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_configs_accept_a_routing_section() -> anyhow::Result<()> {
+        let config = resolve(
+            &format!(
+                "relay = \"https://203.0.113.9\"\ntoken = \"{TOKEN_A}\"\n\
+                 [routing]\nreject_domains = [\"ads.example\"]\n"
+            ),
+            &Overrides::default(),
+        )?;
+        assert!(config.legacy && config.uses_routing());
+        let relay_ip: IpAddr = "203.0.113.9".parse()?;
+        assert_eq!(config.build_router()?.snapshot().relay_ips(), [relay_ip]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_address_tracking_ends_without_host_names() -> anyhow::Result<()> {
+        let config = resolve(
+            &format!("relay = \"https://[2001:db8::9]\"\ntoken = \"{TOKEN_A}\"\n"),
+            &Overrides::default(),
+        )?;
+        let router = config.build_router()?;
+        config.track_relay_addresses(router).await?;
+
+        let config = resolve(
+            &format!("relay = \"https://localhost:8443\"\ntoken = \"{TOKEN_A}\"\n"),
+            &Overrides::default(),
+        )?;
+        let router = config.build_router()?;
+        assert!(router.snapshot().relay_ips().is_empty());
+        tokio::select! {
+            result = config.track_relay_addresses(router.clone()) => panic!("{result:?}"),
+            () = async {
+                while router.snapshot().relay_ips().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        assert!(router.snapshot().relay_ips()[0].is_loopback());
+        Ok(())
     }
 }

@@ -30,7 +30,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::error::TransportError;
+use crate::{error::TransportError, socket};
 
 /// Largest DNS response accepted over UDP.
 pub const MAX_DNS_RESPONSE_BYTES: usize = 4096;
@@ -58,6 +58,8 @@ pub struct BootstrapOptions {
     pub max_ttl: Duration,
     /// How long an expired answer may still be served when every server fails.
     pub max_stale: Duration,
+    /// Linux `SO_MARK` for queries to the bootstrap DNS servers.
+    pub outbound_mark: Option<u32>,
 }
 
 impl Default for BootstrapOptions {
@@ -69,6 +71,7 @@ impl Default for BootstrapOptions {
             min_ttl: Duration::from_secs(30),
             max_ttl: Duration::from_secs(3600),
             max_stale: Duration::from_secs(24 * 3600),
+            outbound_mark: None,
         }
     }
 }
@@ -265,7 +268,7 @@ impl BootstrapResolver {
                 return Err(TransportError::DeadlineExceeded { stage: STAGE });
             }
             let attempt_deadline = deadline.min(now + self.options.query_timeout);
-            match query_server(*server, host, attempt_deadline).await {
+            match query_server(*server, host, attempt_deadline, self.options.outbound_mark).await {
                 Ok(answer) => return Ok(answer),
                 Err(error) => last = error,
             }
@@ -326,6 +329,7 @@ async fn query_server(
     server: SocketAddr,
     host: &str,
     deadline: Instant,
+    mark: Option<u32>,
 ) -> Result<(Vec<IpAddr>, u32), TransportError> {
     let failed = |reason: String| TransportError::BootstrapDnsFailed(format!("{server}: {reason}"));
     let bind: SocketAddr = if server.is_ipv4() {
@@ -336,6 +340,7 @@ async fn query_server(
     let socket = UdpSocket::bind(bind)
         .await
         .map_err(|error| failed(error.to_string()))?;
+    socket::apply_mark(&socket, mark).map_err(|error| failed(error.to_string()))?;
     socket
         .connect(server)
         .await

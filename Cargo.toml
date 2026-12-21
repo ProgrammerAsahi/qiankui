@@ -41,6 +41,9 @@ ureq = { version = "3.3", default-features = false, features = ["rustls"], optio
 url = "2"
 webpki-roots = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = "0.14"
 tempfile = "3"

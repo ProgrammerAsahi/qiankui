@@ -711,6 +711,7 @@ dependencies = [
  "clap",
  "h2",
  "http",
+ "libc",
  "minisign-verify",
  "rcgen",
  "rpassword",

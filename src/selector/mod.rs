@@ -16,14 +16,12 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout_at},
-};
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     Target,
     error::{TARGET_DIAL_STAGE, TransportError},
+    socket,
     transport::{BoxedStream, Carrier, OpenContext, OpenError, StreamOpener},
 };
 
@@ -358,6 +356,7 @@ pub struct RelayGroup<C = Carrier> {
     members: Vec<Member<C>>,
     policy: SelectorPolicy,
     on_failure: GroupFailurePolicy,
+    outbound_mark: Option<u32>,
 }
 
 impl<C> RelayGroup<C> {
@@ -392,7 +391,14 @@ impl<C> RelayGroup<C> {
             members,
             policy,
             on_failure,
+            outbound_mark: None,
         })
+    }
+
+    /// Sets the Linux `SO_MARK` used by [`GroupFailurePolicy::Direct`] connections.
+    pub fn with_outbound_mark(mut self, mark: Option<u32>) -> Self {
+        self.outbound_mark = mark;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -556,7 +562,7 @@ impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
             .any(|member| member.tracker().is_identity_failed());
         match self.on_failure {
             GroupFailurePolicy::Direct if !any_identity_failed => {
-                dial_direct(&target, ctx.deadline).await
+                dial_direct(&target, ctx.deadline, self.outbound_mark).await
             }
             GroupFailurePolicy::Reject | GroupFailurePolicy::Direct => Err(last_error
                 .unwrap_or_else(|| {
@@ -576,7 +582,11 @@ impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
     }
 }
 
-async fn dial_direct(target: &Target, deadline: Instant) -> Result<BoxedStream, TransportError> {
+async fn dial_direct(
+    target: &Target,
+    deadline: Instant,
+    mark: Option<u32>,
+) -> Result<BoxedStream, TransportError> {
     let host = target.host_str();
     let addrs = match timeout_at(
         deadline,
@@ -598,7 +608,7 @@ async fn dial_direct(target: &Target, deadline: Instant) -> Result<BoxedStream, 
             continue;
         }
         permitted = true;
-        match timeout_at(deadline, TcpStream::connect(address)).await {
+        match timeout_at(deadline, socket::connect(address, mark)).await {
             Err(_) => {
                 return Err(TransportError::DeadlineExceeded {
                     stage: TARGET_DIAL_STAGE,
@@ -999,6 +1009,7 @@ mod tests {
         let expired = OpenContext {
             deadline: Instant::now(),
             route_id: None,
+            source_ip: None,
         };
         let error = group.open_tcp(target(), &expired).await.err().unwrap();
         assert!(

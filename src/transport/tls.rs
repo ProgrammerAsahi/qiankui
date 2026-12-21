@@ -17,7 +17,7 @@ use tokio_rustls::{
 };
 use url::{Host, Url};
 
-use crate::{error::TransportError, transport::CaMode};
+use crate::{error::TransportError, socket, transport::CaMode};
 
 pub(crate) fn invalid(message: impl Into<String>) -> TransportError {
     TransportError::InvalidConfig(message.into())
@@ -101,10 +101,11 @@ pub(crate) fn build_connector(
 }
 
 /// Connects to the first reachable address, dividing the remaining budget evenly
-/// across the addresses not yet tried.
+/// across the addresses not yet tried. `mark` is an optional Linux `SO_MARK`.
 pub(crate) async fn connect_any(
     addrs: &[SocketAddr],
     deadline: Instant,
+    mark: Option<u32>,
 ) -> Result<TcpStream, TransportError> {
     let mut last = TransportError::RelayConnectFailed("relay has no addresses".into());
     for (index, address) in addrs.iter().enumerate() {
@@ -113,7 +114,7 @@ pub(crate) async fn connect_any(
             return Err(TransportError::DeadlineExceeded { stage: "relay_tcp" });
         }
         let budget = remaining / (addrs.len() - index) as u32;
-        match timeout(budget, TcpStream::connect(address)).await {
+        match timeout(budget, socket::connect(*address, mark)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
