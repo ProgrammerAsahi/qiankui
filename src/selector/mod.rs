@@ -35,6 +35,24 @@ pub enum HealthState {
     HalfOpen,
 }
 
+impl HealthState {
+    /// A stable lowercase name, as shown by `qiankui status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Suspect => "suspect",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+}
+
+impl std::fmt::Display for HealthState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectorPolicy {
     /// Consecutive relay failures that mark a member suspect (deprioritized).
@@ -100,6 +118,25 @@ pub enum GroupFailurePolicy {
     Direct,
 }
 
+impl GroupFailurePolicy {
+    /// The configuration spelling (`reject` or `direct`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+/// A point-in-time view of one member's circuit breaker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberHealth {
+    pub name: String,
+    pub state: HealthState,
+    /// How many times the breaker has opened since the member was last stably healthy.
+    pub openings: u32,
+}
+
 /// How a member may be used for the next attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admission {
@@ -140,6 +177,11 @@ impl HealthTracker {
 
     pub fn state(&self) -> HealthState {
         self.state
+    }
+
+    /// How many times the breaker has opened since the member was last stably healthy.
+    pub fn openings(&self) -> u32 {
+        self.openings
     }
 
     pub fn is_identity_failed(&self) -> bool {
@@ -370,6 +412,21 @@ impl<C> RelayGroup<C> {
             .iter()
             .find(|candidate| candidate.name == member)
             .map(|member| member.tracker().state())
+    }
+
+    /// The health of every member, in priority order.
+    pub fn member_health(&self) -> Vec<MemberHealth> {
+        self.members
+            .iter()
+            .map(|member| {
+                let tracker = member.tracker();
+                MemberHealth {
+                    name: member.name.clone(),
+                    state: tracker.state(),
+                    openings: tracker.openings(),
+                }
+            })
+            .collect()
     }
 
     /// Reports a failure observed after a stream was opened, such as a session drop.

@@ -11,6 +11,7 @@ pub mod relay;
 pub mod runtime;
 pub mod selector;
 pub mod socks5;
+pub mod status;
 pub mod target;
 pub mod transport;
 #[cfg(feature = "client-update")]

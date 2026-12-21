@@ -1,0 +1,43 @@
+# Caddy front door for qiankui-relay --h2c.
+#
+# Caddy terminates public TLS on :443 with automatic HTTPS and serves an ordinary
+# static site. Only the exact secret path below is proxied, as unbuffered HTTP/2
+# cleartext (h2c), to the relay on loopback. Every other request gets the static site.
+#
+# Before use:
+#   1. Replace relay.example.com with your domain (its DNS must point at this host).
+#   2. Replace /replace-with-random-path with the same random path passed to
+#      qiankui-relay --path (for example: printf '/%s\n' "$(openssl rand -hex 16)").
+#   3. Put a real static site in /var/www/qiankui-site.
+
+relay.example.com {
+	# Exact match only: /replace-with-random-path/anything falls through to the site.
+	handle /replace-with-random-path {
+		reverse_proxy 127.0.0.1:8443 {
+			# Stream tunnel bytes immediately instead of buffering them.
+			flush_interval -1
+
+			transport http {
+				versions h2c 2
+			}
+
+			# Do not forward client identity or proxy headers to the relay.
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Host
+			header_up -Via
+
+			# Do not expose upstream details in responses.
+			header_down -Server
+			header_down -Via
+		}
+	}
+
+	handle {
+		root * /var/www/qiankui-site
+		encode zstd gzip
+		file_server
+	}
+
+	header -Server
+}

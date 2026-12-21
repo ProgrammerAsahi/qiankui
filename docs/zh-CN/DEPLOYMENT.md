@@ -2,14 +2,15 @@
 
 [English](../DEPLOYMENT.md) | **简体中文**
 
-本文说明如何在常规 Linux 服务器上通过 systemd 部署 `qiankui-relay`，并配置本地 `qiankui` 客户端连接。如果使用 Azure Container Apps 多区域容器部署，请见 [Azure 部署指南](AZURE.md)。
+本文说明如何在常规 Linux 服务器上通过 systemd 部署 `qiankui-relay`，并配置本地 `qiankui` 客户端连接。推荐方案是在中继前放置 Caddy 作为公网 HTTPS 入口（第 4 节）；中继也可以自行终止 TLS（第 7 节）。如果使用 Azure Container Apps 多区域容器部署，请见 [Azure 部署指南](AZURE.md)。
 
 ## 1. 职责分工
 
 | 所在环境 | 二进制 | 职责 | 长期监听端口 |
 |---|---|---|---|
 | 本地设备 | `qiankui` | 监听本地 SOCKS5，将 TCP 连接转发至中继 | 默认仅 `127.0.0.1:1080` |
-| 远端服务器 | `qiankui-relay` | 终止 TLS、校验 Bearer Token、连接允许的目标地址 | 推荐公网 TCP `443` |
+| 远端服务器 | Caddy + `qiankui-relay --h2c`（推荐） | Caddy 终止公网 TLS 并提供普通网站；中继校验 Bearer Token、连接允许的目标地址 | Caddy 监听公网 TCP `443`；中继监听回环 `127.0.0.1:8443` |
+| 远端服务器 | 使用 `--cert`/`--key` 的 `qiankui-relay` | 自行终止 TLS、校验 Bearer Token、连接允许的目标地址 | 公网 TCP `443` |
 | 开发机 / CI | Cargo 与源码 | 构建、测试 | 无 |
 
 使用 Azure Container Apps 时，由于平台限制外部 TCP ingress 不能使用 `80`/`443`，公网入口固定为 TCP `8443`，TLS 仍由容器内的 `qiankui-relay` 自行终止。
@@ -20,11 +21,9 @@
 
 - 一台你拥有或获准运维的 Linux 主机。
 - 一个解析到该服务器的域名（例如 `relay.example.com`）。
-- 与域名匹配、由公信 CA 签发的 TLS 证书和私钥。
-- 主机防火墙与云安全组已放行所选 TCP 入站端口。
+- 推荐方案：从发行版或 Caddy 官方仓库安装 Caddy；独立 TLS 模式：与域名匹配、由公信 CA 签发的 TLS 证书和私钥。
+- 主机防火墙与云安全组已放行所选 TCP 入站端口。使用 Caddy 时还需放行 TCP `80`，以便 Caddy 完成证书签发并将 HTTP 跳转到 HTTPS。
 - 一个高熵随机 Bearer Token（至少 16 字节，建议 32 字节随机十六进制串）。
-
-证书续期后需要重启 `qiankui-relay` 才会加载新证书，建议将 `systemctl restart qiankui-relay` 接入 ACME 客户端的 deploy hook。
 
 ## 3. 构建服务端二进制
 
@@ -44,14 +43,126 @@ sudo install -m 0755 target/release/qiankui-relay /usr/local/bin/qiankui-relay
 
 如果在 CI 构建，仅需上传 `qiankui-relay`，安装前建议核对 SHA-256 摘要。
 
-## 4. 创建运行用户与凭据文件
+## 4. 推荐方案：Caddy 前置入口 + `qiankui-relay --h2c`
+
+此方案中，Caddy 监听公网 `:443`，自动申请并续期证书，并提供一个普通的静态网站。只有一个精确匹配的秘密路径会被反向代理给中继，且以不缓冲的 HTTP/2 明文（h2c）经回环地址转发。其余所有请求（包括 `/<秘密路径>/anything`）都只会得到静态网站。Caddy 还会移除 `X-Forwarded-*` 与 `Via` 头，使中继看不到客户端身份和代理信息。
+
+涉及的文件：
+
+- [`deploy/caddy/Caddyfile.example`](../../deploy/caddy/Caddyfile.example)，安装为 `/etc/caddy/Caddyfile`。
+- [`deploy/caddy/qiankui-relay-h2c.service`](../../deploy/caddy/qiankui-relay-h2c.service)，安装为 `/etc/systemd/system/qiankui-relay.service`。
+
+### 4.1 创建运行用户与凭据
 
 ```sh
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin qiankui
 sudo install -d -m 0750 -o root -g qiankui /etc/qiankui
 ```
 
-将证书与私钥放置于：
+生成 Bearer Token 并写入凭据文件（格式与轮换见[第 6 节](#6-凭据与轮换)）：
+
+```sh
+TOKEN="$(openssl rand -hex 32)"
+sudo install -m 0600 -o qiankui -g qiankui /dev/null /etc/qiankui/credentials.toml
+sudo tee /etc/qiankui/credentials.toml >/dev/null <<EOT
+[[credentials]]
+id = "main"
+token = "$TOKEN"
+EOT
+```
+
+### 4.2 生成秘密路径
+
+```sh
+printf '/%s\n' "$(openssl rand -hex 16)"
+```
+
+必须在**两处**使用同一个值：`/etc/caddy/Caddyfile` 中的 `handle` 行，以及单元文件里中继的 `--path` 参数。客户端把它填入中继条目的 `path` 字段（见[第 8 节](#8-运行本地客户端)）。请像 Token 一样把它当作秘密对待。
+
+### 4.3 安装 Caddyfile、网站与服务单元
+
+```sh
+sudo install -d /var/www/qiankui-site
+# 在 /var/www/qiankui-site 中放入真实的静态网站（至少一个 index.html）。
+
+sudo install -m 0644 deploy/caddy/Caddyfile.example /etc/caddy/Caddyfile
+sudo install -m 0644 deploy/caddy/qiankui-relay-h2c.service /etc/systemd/system/qiankui-relay.service
+```
+
+编辑 `/etc/caddy/Caddyfile`：将 `relay.example.com` 换成你的域名，将 `/replace-with-random-path` 换成生成的路径。编辑 `/etc/systemd/system/qiankui-relay.service`：把 `ExecStart` 中的 `/replace-with-random-path` 换成同一路径。Caddyfile 以 `flush_interval -1` 和 `transport http { versions h2c 2 }` 代理到 `127.0.0.1:8443`，因此隧道字节会被立即转发，并通过 h2c 传输。
+
+然后启动两个服务：
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now qiankui-relay caddy
+sudo systemctl status qiankui-relay caddy
+```
+
+查看日志：`sudo journalctl -u qiankui-relay` 与 `sudo journalctl -u caddy`。
+
+说明：
+
+- `--h2c` 以明文 HTTP/2 传输凭据，因此**必须只绑定回环地址**。如果绑定到其他地址，中继启动时会打印警告。
+- 中继监听非特权端口 `8443`，单元无需 `CAP_NET_BIND_SERVICE`，能力集为空。
+- 单元设置了资源保护：`MemoryHigh=256M`、`MemoryMax=512M`、`TasksMax=256`，并以 `StartLimitIntervalSec=60`、`StartLimitBurst=5` 限制重启频率。
+- `--ports 80,443` 限制中继允许连接的目标端口，请保持最小集合。
+- 前置 Caddy 后，证书续期由 Caddy 负责，中继无需重新加载任何内容。
+
+## 5. 在 VPS 上启用 BBR
+
+BBR 拥塞控制通常能改善长距离隧道的吞吐和延迟。在中继主机上配合 `fq` 队列启用：
+
+```sh
+sudo tee /etc/sysctl.d/90-qiankui-bbr.conf >/dev/null <<'EOT'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOT
+sudo sysctl --system
+```
+
+验证：
+
+```sh
+sysctl net.ipv4.tcp_congestion_control
+```
+
+输出应为 `net.ipv4.tcp_congestion_control = bbr`。否则请确认内核支持 BBR（`sysctl net.ipv4.tcp_available_congestion_control`；未列出时运行 `sudo modprobe tcp_bbr`）。部分基于容器的 VPS 套餐不允许修改这些设置。
+
+## 6. 凭据与轮换
+
+`qiankui-relay` 有两种方式接受 Bearer Token：
+
+- `--token`（或 `QIANKUI_TOKEN`）定义一个名为 `default` 的单一凭据。它与 `--credentials-file` 互斥；设置了 `--credentials-file` 时，`QIANKUI_TOKEN` 会被忽略并给出警告。
+- `--credentials-file /etc/qiankui/credentials.toml` 加载任意多个具名凭据：
+
+```toml
+[[credentials]]
+id = "main"
+token = "replace-with-a-long-random-token"
+
+[[credentials]]
+id = "laptop"
+token = "replace-with-another-long-random-token"
+```
+
+每个 `id` 为 1 到 64 字节的字母、数字、`.`、`_` 或 `-`，`id` 与 Token 都不得重复。文件只应由服务用户读取：权限设为 `0600`，并将所有者设为 `qiankui` 用户（`chown qiankui:qiankui`）。如果文件对组或其他用户可访问，中继会打印警告。Token 不会写入日志，中继只记录已加载的凭据 id。
+
+凭据只在启动时读取，**不会**随 SIGHUP 重新加载（只有 TLS 证书会，见第 7 节），因此每次修改凭据都需要重启。要在不中断客户端的情况下轮换 Token：
+
+1. 追加一个新的 `[[credentials]]` 条目，使用新的 `id` 和新生成的 Token。
+2. `sudo systemctl restart qiankui-relay`。此时新旧 Token 都被接受。
+3. 将各客户端切换到新 Token 并重启。
+4. 所有客户端迁移完毕后，从文件中删除旧条目。
+5. 再次 `sudo systemctl restart qiankui-relay`。只有新 Token 有效。
+
+重启会中断现有隧道，客户端会在下一次请求时自动重连。
+
+## 7. 独立 TLS 模式与证书热重载
+
+如果不使用 Caddy，`qiankui-relay` 可以通过内置单元 [`deploy/qiankui-relay.service`](../../deploy/qiankui-relay.service) 自行终止 TLS。它使用 `--cert` 与 `--key` 监听 TCP `443`（因此需要 `CAP_NET_BIND_SERVICE`），并从 `/etc/qiankui/qiankui.env` 读取单个 Token。也可以按第 6 节的说明，改用 `--credentials-file` 取代 `EnvironmentFile` 和 Token。
+
+按第 4.1 节创建运行用户和 `/etc/qiankui`，然后将证书链与私钥放置于：
 
 ```text
 /etc/qiankui/cert.pem
@@ -65,28 +176,22 @@ sudo chown root:qiankui /etc/qiankui/cert.pem /etc/qiankui/key.pem
 sudo chmod 0640 /etc/qiankui/cert.pem /etc/qiankui/key.pem
 ```
 
-生成随机 Token：
+生成随机 Token 并创建 `/etc/qiankui/qiankui.env`：
 
 ```sh
 openssl rand -hex 32
 ```
 
-创建 `/etc/qiankui/qiankui.env`：
-
 ```text
 QIANKUI_TOKEN=<填入生成的随机Token>
 ```
-
-限制环境文件权限：
 
 ```sh
 sudo chown root:qiankui /etc/qiankui/qiankui.env
 sudo chmod 0640 /etc/qiankui/qiankui.env
 ```
 
-## 5. 启用 systemd 服务
-
-仓库内置了加固单元文件 [`deploy/qiankui-relay.service`](../../deploy/qiankui-relay.service)：
+安装并启动单元：
 
 ```sh
 sudo install -m 0644 deploy/qiankui-relay.service /etc/systemd/system/qiankui-relay.service
@@ -103,7 +208,29 @@ sudo journalctl -u qiankui-relay
 
 示例单元默认监听 TCP `443`，仅允许目标端口 `80` 和 `443`。若改用 `8443` 等非特权端口，可删去单元文件中两行 `CAP_NET_BIND_SERVICE` 配置。
 
-## 6. 运行本地客户端
+### 不停机重新加载证书
+
+ACME 客户端续期证书后，原地重新加载：
+
+```sh
+sudo systemctl reload qiankui-relay
+```
+
+单元的 `ExecReload` 会发送 `SIGHUP`。中继重新读取 `--cert` 与 `--key` 路径，构建新的 TLS 1.3 配置（ALPN 为 `h2` 与 `http/1.1`，禁用 0-RTT），并原子替换。新的握手使用新证书，现有连接和隧道不受影响，继续运行。
+
+如果文件缺失、写入不完整，或私钥与证书不匹配，中继会向 stderr 输出错误，并继续使用之前的证书。为避免读到写了一半的文件，请先把续期后的证书和私钥写到同目录的临时文件，再用 `mv` 移入位置，然后重新加载。例如在 certbot 或 acme.sh 的 deploy hook 中：
+
+```sh
+install -m 0640 -o root -g qiankui "$NEW_CERT" /etc/qiankui/cert.pem.new
+install -m 0640 -o root -g qiankui "$NEW_KEY" /etc/qiankui/key.pem.new
+mv /etc/qiankui/key.pem.new /etc/qiankui/key.pem
+mv /etc/qiankui/cert.pem.new /etc/qiankui/cert.pem
+systemctl reload qiankui-relay
+```
+
+在 `--h2c` 模式下没有需要重新加载的证书，因为证书由 Caddy 管理，`SIGHUP` 只会被记录日志并忽略。
+
+## 8. 运行本地客户端
 
 在本地源码目录构建（或直接安装发布版二进制）：
 
@@ -111,7 +238,7 @@ sudo journalctl -u qiankui-relay
 cargo build --release --locked --bin qiankui
 ```
 
-通过环境变量临时启动：
+针对独立 TLS 中继快速测试时，可通过环境变量直接启动：
 
 ```sh
 export QIANKUI_TOKEN='<与服务端一致的Token>'
@@ -134,13 +261,85 @@ qiankui config show
 qiankui
 ```
 
-## 7. 上线前核对清单
+### 多中继配置
+
+对于 Caddy 方案，或需要使用多个中继做故障切换时，请编写包含 `[[relays]]`、`[[groups]]` 和 `[[inbounds]]` 的结构化 `config.toml`：
+
+```toml
+schema_version = 1
+
+[[relays]]
+name = "tokyo"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://tokyo.example.com"
+path = "/replace-with-random-path"
+token = "replace-with-a-long-random-token"
+
+[[relays]]
+name = "singapore"
+region = "sg"
+transport = "h2-stream"
+endpoint = "https://singapore.example.com"
+path = "/replace-with-another-random-path"
+token = "replace-with-a-long-random-token"
+
+[[groups]]
+name = "asia"
+members = ["tokyo", "singapore"]   # priority order
+on_failure = "reject"
+
+[[inbounds]]
+name = "local"
+kind = "socks5"
+listen = "127.0.0.1:1080"
+group = "asia"
+```
+
+字段说明：
+
+- `transport = "h2-stream"` 选择 v2 多路复用传输；默认的 `h1-connect` 是旧版传输。`path` 即第 4.2 节的秘密路径，默认值为 `/qiankui/v2`。它与 `auth_header`、`max_connections`（默认 2）、`max_concurrent_streams`（默认 32）一样，只能用于 `h2-stream`。
+- 可以用 `token_file = "/path/to/token"` 取代内联的 `token`，避免把密钥写进配置。每个中继都需要 `name`、`endpoint`，以及 `token` 与 `token_file` 二选一（且仅选一个）。
+- `members` 按优先级顺序列出中继；失败的成员会被熔断器跳过。`on_failure = "reject"` 表示没有可用成员时直接让请求失败（默认值）。
+- 省略 `[[groups]]` 时，所有中继组成一个默认分组。省略 `[[inbounds]]` 且只有一个分组时，会按顶层 `listen`（默认 `127.0.0.1:1080`）创建默认的 SOCKS5 入站；存在多个分组时必须配置 `[[inbounds]]`。
+- `[[relays]]` 配置不能与顶层的 `relay`、`token`、`ca`、`insecure`、`connect_timeout_ms` 同时出现，请在各 `[[relays]]` 条目内设置它们。
+
+## 9. 客户端可观测性
+
+客户端可以输出状态快照，便于监控，也方便诊断没有 Shell 历史的路由器：
+
+```sh
+qiankui --status-file /tmp/qiankui-status.toml run
+```
+
+设置环境变量 `QIANKUI_STATUS_FILE` 效果相同。运行期间，客户端每 5 秒原子地（临时文件加重命名）重写一次该 TOML 文件。在路由器上请把文件放在 `/tmp`，以避免闪存磨损。文件内容包括：
+
+- 进程 id、版本号和运行时长；
+- 当前活动连接数；
+- 各分组成员的健康状态和熔断器打开次数；
+- 已配置的入站；
+- 最近 128 条事件。
+
+不会记录 Token 和目标主机名。正常退出时，会写入最后一份快照并标记为已停止。未配置状态文件时，不会写入任何内容。
+
+用以下命令打印可读的摘要：
+
+```sh
+qiankui status --status-file /tmp/qiankui-status.toml
+```
+
+或设置 `QIANKUI_STATUS_FILE` 后直接运行 `qiankui status`。
+
+## 10. 上线前核对清单
 
 - 中继**未**启用 `--allow-private`。
 - Token 不少于 16 字节（建议 32 字节随机值），不进入 Git、Shell 历史或进程命令行参数。
+- 凭据文件权限为 `0600`、所有者为服务用户，轮换完成后已删除旧凭据。
+- 使用 Caddy 时，`--h2c` 只绑定回环地址，且 Caddyfile 与中继单元中的秘密路径完全一致。
 - 本地 SOCKS5 仅监听回环地址（`127.0.0.1`）。
 - 服务端证书与域名匹配，客户端未启用 `--insecure`。
 - 中继未开放匿名代理，`--ports` 保持最小白名单集合。
 - 云安全组与主机防火墙仅放行必要端口。
-- 已验证证书自动续期后能触发 `qiankui-relay` 重启。
+- 独立 TLS 模式：证书续期会触发 `systemctl reload qiankui-relay`，且续期后的文件以原子方式移入位置。
+- 中继主机已启用 BBR。
 - 部署行为符合服务器所在地法律法规、云厂商条款与网络授权要求。

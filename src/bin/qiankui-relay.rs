@@ -12,7 +12,7 @@ use qiankui::{
     auth::{CredentialStore, Token},
     policy::{Policy, parse_allowed_ports},
     relay::{self, DEFAULT_DNS_UPSTREAM, RelayConfig},
-    runtime::shutdown_signal,
+    runtime::{HangupSignal, shutdown_signal},
     transport::{DEFAULT_AUTH_HEADER, DEFAULT_PATH},
 };
 use tokio::{net::TcpListener, sync::watch};
@@ -136,6 +136,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
 
+    let mut hangup = HangupSignal::new().context("could not install SIGHUP handler")?;
+    let reload_config = config.clone();
+    tokio::spawn(async move {
+        loop {
+            hangup.recv().await;
+            reload_tls(&reload_config);
+        }
+    });
+
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -145,6 +154,26 @@ async fn run(args: Args) -> anyhow::Result<()> {
     relay::serve_with_shutdown(listener, config, stopped).await?;
     println!("Qiankui relay stopped.");
     Ok(())
+}
+
+/// Handles `SIGHUP`: reloads the TLS certificate and key, keeping the old ones on error.
+fn reload_tls(config: &RelayConfig) {
+    let Some(tls) = config.tls() else {
+        eprintln!(
+            "Received SIGHUP; TLS reload is not applicable in --h2c mode (the front door manages certificates)."
+        );
+        return;
+    };
+    match tls.reload() {
+        Ok(()) => println!(
+            "Reloaded TLS certificate {} and key {}.",
+            tls.certificate_path().display(),
+            tls.key_path().display()
+        ),
+        Err(error) => {
+            eprintln!("TLS reload failed; still serving the previous certificate: {error:#}")
+        }
+    }
 }
 
 /// The certificate and key paths in TLS mode, or `None` in `--h2c` mode.

@@ -3,7 +3,11 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -13,9 +17,13 @@ use qiankui::update::{self, UpdateStatus};
 use qiankui::{
     auth::Token,
     config::{self, CURRENT_SCHEMA_VERSION, ClientConfig, Overrides, ResolvedConfig},
+    limits::ClientLimits,
     runtime::shutdown_signal,
-    selector::SelectorPolicy,
+    selector::{RelayGroup, SelectorPolicy},
     socks5,
+    status::{
+        self, GroupStatus, InboundStatus, RingLog, STATUS_FILE_ENV, STATUS_INTERVAL, StatusSnapshot,
+    },
     transport::HttpConnectTransport,
 };
 use tokio::{net::TcpListener, task::JoinSet};
@@ -26,6 +34,11 @@ struct Args {
     /// Path to client config file (or set QIANKUI_CONFIG)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Write a runtime status snapshot to this file while running, and read it for
+    /// `qiankui status` (or set QIANKUI_STATUS_FILE; nothing is written by default)
+    #[arg(long, global = true, value_name = "PATH")]
+    status_file: Option<PathBuf>,
 
     #[command(flatten)]
     proxy: ProxyOptions,
@@ -75,6 +88,8 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Show the status of a running client from its status file
+    Status,
     /// Check for and install signed client updates
     #[cfg(feature = "client-update")]
     Update {
@@ -105,18 +120,16 @@ enum ConfigCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    #[cfg(feature = "client-update")]
-    let updating = matches!(&args.command, Some(Command::Update { .. }));
-    #[cfg(not(feature = "client-update"))]
-    let updating = false;
+    let failure = match &args.command {
+        #[cfg(feature = "client-update")]
+        Some(Command::Update { .. }) => "Qiankui update failed",
+        Some(Command::Status) => "Qiankui status unavailable",
+        _ => "Qiankui failed to start",
+    };
     match dispatch(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if updating {
-                eprintln!("Qiankui update failed: {error:#}");
-            } else {
-                eprintln!("Qiankui failed to start: {error:#}");
-            }
+            eprintln!("{failure}: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -125,9 +138,11 @@ async fn main() -> ExitCode {
 async fn dispatch(args: Args) -> anyhow::Result<()> {
     let Args {
         config,
+        status_file,
         proxy,
         command,
     } = args;
+    let status_file = status_file.or_else(|| std::env::var_os(STATUS_FILE_ENV).map(PathBuf::from));
     if cfg!(feature = "router") && proxy.insecure {
         bail!("--insecure is not supported in router builds");
     }
@@ -138,9 +153,10 @@ async fn dispatch(args: Args) -> anyhow::Result<()> {
             let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
             handle_config(command, &config_path, proxy)
         }
+        Some(Command::Status) => show_status(status_file.as_deref()),
         Some(Command::Run) | None => {
             let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
-            run_proxy(&config_path, proxy).await
+            run_proxy(&config_path, proxy, status_file).await
         }
     }
 }
@@ -245,7 +261,89 @@ fn read_token(argument: Option<String>, token_stdin: bool) -> anyhow::Result<Str
     rpassword::prompt_password("Bearer token (input hidden): ").context("could not read token")
 }
 
-async fn run_proxy(config_path: &Path, options: ProxyOptions) -> anyhow::Result<()> {
+fn show_status(status_file: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = status_file else {
+        bail!("no status file configured; pass --status-file <path> or set {STATUS_FILE_ENV}");
+    };
+    let snapshot = match status::read_snapshot(path) {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => bail!(
+            "no status file at {}; is qiankui running with `--status-file {}`?",
+            path.display(),
+            path.display()
+        ),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()));
+        }
+    };
+    print!("{}", snapshot.render(status::unix_now()));
+    Ok(())
+}
+
+/// Collects runtime state for the status file.
+struct StatusReporter {
+    path: PathBuf,
+    started: Instant,
+    started_at_unix: u64,
+    log: Arc<RingLog>,
+    active: Arc<AtomicUsize>,
+    groups: Vec<Arc<RelayGroup>>,
+    inbounds: Vec<InboundStatus>,
+    last_groups: Vec<GroupStatus>,
+    last_error: Option<String>,
+}
+
+impl StatusReporter {
+    fn snapshot(&mut self, running: bool) -> StatusSnapshot {
+        let groups: Vec<_> = self
+            .groups
+            .iter()
+            .map(|group| GroupStatus::from_group(group))
+            .collect();
+        for change in status::health_changes(&self.last_groups, &groups) {
+            self.log.warn(&change);
+        }
+        self.last_groups.clone_from(&groups);
+        StatusSnapshot {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            running,
+            started_at_unix: self.started_at_unix,
+            updated_at_unix: status::unix_now(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            active_connections: self.active.load(Ordering::Relaxed) as u64,
+            groups,
+            inbounds: self.inbounds.clone(),
+            recent_events: self.log.entries(),
+        }
+    }
+
+    /// Writes a fresh snapshot, reporting each distinct write error once.
+    fn write(&mut self, running: bool) {
+        let snapshot = self.snapshot(running);
+        match status::write_snapshot(&self.path, &snapshot) {
+            Ok(()) => self.last_error = None,
+            Err(error) => {
+                let error = error.to_string();
+                if self.last_error.as_ref() != Some(&error) {
+                    eprintln!(
+                        "Warning: could not write status file {}: {error}",
+                        self.path.display()
+                    );
+                    self.last_error = Some(error);
+                }
+            }
+        }
+    }
+}
+
+async fn run_proxy(
+    config_path: &Path,
+    options: ProxyOptions,
+    status_file: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let started_at_unix = status::unix_now();
     let config = resolve_config(config_path, options)?;
     for relay in config.relays.iter().filter(|relay| relay.insecure) {
         eprintln!(
@@ -275,24 +373,99 @@ async fn run_proxy(config_path: &Path, options: ProxyOptions) -> anyhow::Result<
         listeners.push((inbound.name.clone(), listener, group));
     }
 
+    let log = Arc::new(RingLog::default());
+    let active = Arc::new(AtomicUsize::new(0));
+    log.info(&format!("qiankui {} started", env!("CARGO_PKG_VERSION")));
+    let mut inbounds = Vec::with_capacity(listeners.len());
+    for ((name, listener, _), spec) in listeners.iter().zip(&config.inbounds) {
+        let listen = listener.local_addr()?.to_string();
+        log.info(&format!(
+            "inbound {name} listening on {listen} -> group {}",
+            spec.group
+        ));
+        inbounds.push(InboundStatus {
+            name: name.clone(),
+            kind: spec.kind.to_string(),
+            listen,
+            group: spec.group.clone(),
+        });
+    }
+    let mut reporter = status_file.map(|path| {
+        let mut group_names: Vec<_> = groups.keys().collect();
+        group_names.sort();
+        StatusReporter {
+            path,
+            started,
+            started_at_unix,
+            log: log.clone(),
+            active: active.clone(),
+            groups: group_names
+                .into_iter()
+                .map(|name| groups[name].clone())
+                .collect(),
+            inbounds,
+            last_groups: Vec::new(),
+            last_error: None,
+        }
+    });
+    if let Some(reporter) = &mut reporter {
+        reporter.last_groups = reporter
+            .groups
+            .iter()
+            .map(|group| GroupStatus::from_group(group))
+            .collect();
+        reporter.write(true);
+    }
+
     let mut servers = JoinSet::new();
     for (name, listener, group) in listeners {
-        servers.spawn(async move { (name, socks5::serve(listener, group).await) });
+        let active = active.clone();
+        servers.spawn(async move {
+            let result =
+                socks5::serve_counted(listener, group, ClientLimits::default(), active).await;
+            (name, result)
+        });
     }
-    tokio::select! {
-        Some(finished) = servers.join_next() => {
-            servers.abort_all();
-            let (name, result) = finished.context("inbound task failed")?;
-            result.with_context(|| format!("inbound {name} stopped"))?;
-            bail!("inbound {name} stopped unexpectedly");
+    let mut ticker = tokio::time::interval(STATUS_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.reset();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let outcome = loop {
+        tokio::select! {
+            Some(finished) = servers.join_next() => {
+                servers.abort_all();
+                break Err(match finished {
+                    Err(error) => anyhow::Error::new(error).context("inbound task failed"),
+                    Ok((name, Err(error))) => {
+                        anyhow::Error::new(error).context(format!("inbound {name} stopped"))
+                    }
+                    Ok((name, Ok(()))) => anyhow::anyhow!("inbound {name} stopped unexpectedly"),
+                });
+            }
+            _ = ticker.tick(), if reporter.is_some() => {
+                if let Some(reporter) = &mut reporter {
+                    reporter.write(true);
+                }
+            }
+            () = &mut shutdown => {
+                servers.abort_all();
+                while servers.join_next().await.is_some() {}
+                break Ok(());
+            }
         }
-        _ = shutdown_signal() => {
-            servers.abort_all();
-            while servers.join_next().await.is_some() {}
-            println!("Qiankui stopped.");
-        }
+    };
+    match &outcome {
+        Ok(()) => log.info("qiankui stopped"),
+        Err(error) => log.error(&format!("{error:#}")),
     }
-    Ok(())
+    if let Some(reporter) = &mut reporter {
+        reporter.write(false);
+    }
+    if outcome.is_ok() {
+        println!("Qiankui stopped.");
+    }
+    outcome
 }
 
 fn resolve_config(path: &Path, options: ProxyOptions) -> anyhow::Result<ResolvedConfig> {

@@ -12,9 +12,37 @@ Each `vX.Y.Z` tag publishes:
 - `qiankui-vX.Y.Z-aarch64-apple-darwin.tar.gz`: archive consumed by Homebrew.
 - `qiankui-update.json`: stable channel manifest containing target, download URL, byte size, and SHA-256 digest.
 - `qiankui-update.json.minisig`: Minisign signature for `qiankui-update.json`.
-- `SHA256SUMS`: checksum list for manual verification.
+- `qiankui-router-x86_64-unknown-linux-musl` and `qiankui-router-aarch64-unknown-linux-musl`: lean static Linux binaries for routers and other small devices (see [Linux Router Binaries](#linux-router-binaries)).
+- `SHA256SUMS`: checksum list for manual verification, including the router binaries.
 
-Current releases target `aarch64-apple-darwin` (Apple Silicon macOS). The public verification key is committed at `packaging/qiankui-release.pub`; the private signing key must never be committed.
+The self-updating client targets `aarch64-apple-darwin` (Apple Silicon macOS). The public verification key is committed at `packaging/qiankui-release.pub`; the private signing key must never be committed.
+
+## Linux Router Binaries
+
+Alongside the macOS artifacts, each release ships the client for Linux routers as statically linked musl binaries:
+
+- `qiankui-router-x86_64-unknown-linux-musl`, built on `ubuntu-latest`.
+- `qiankui-router-aarch64-unknown-linux-musl`, built on `ubuntu-24.04-arm`.
+
+Both are built with:
+
+```sh
+cargo build --release --locked --no-default-features --features router --bin qiankui --target <target>
+```
+
+Router builds differ from the macOS client in three ways: they are statically linked against musl, `qiankui update` is not compiled in (there is no self-update), and `--insecure` is rejected.
+
+The router binaries are listed in `SHA256SUMS` but are **not** part of the signed `qiankui-update.json`. That manifest stays at `schema_version: 1` and contains only the `aarch64-apple-darwin` artifact, so self-update on existing macOS installations keeps working unchanged. To update a router, download the new binary from the release, verify it against `SHA256SUMS`, and replace the old binary:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+### Pipeline
+
+- A `linux-router` matrix job (one entry per target) runs `cargo test --no-default-features --features router --locked`, builds the binary, checks that it is statically linked and reports the tag version, and uploads it as a workflow artifact.
+- The `macos-arm64` job `needs` the `linux-router` job. On the first run it downloads the router binaries into `dist/` before signing and generating `SHA256SUMS`, then publishes everything in one immutable release.
+- CI additionally runs clippy and tests with the `router` feature, plus a static x86_64 musl build that must stay under 10 MiB.
 
 ## GitHub Environment Setup
 
@@ -38,7 +66,7 @@ git tag -a v0.1.0 -m "qiankui v0.1.0"
 git push origin v0.1.0
 ```
 
-The `Release Client` workflow verifies the tag matches `Cargo.toml`, runs tests, builds on a GitHub `macos-14` arm64 runner, signs the update manifest, uploads all assets to a draft release, publishes it as an immutable release, waits for GitHub release attestation verification, and updates `Formula/qiankui.rb` in the Homebrew tap. If a downstream step fails after publication, re-running the workflow downloads and verifies existing assets rather than overwriting them.
+The `Release Client` workflow verifies the tag matches `Cargo.toml`, runs tests, builds the client on a GitHub `macos-14` arm64 runner (after the `linux-router` job has produced the router binaries), signs the update manifest, uploads all assets to a draft release, publishes it as an immutable release, waits for GitHub release attestation verification, and updates `Formula/qiankui.rb` in the Homebrew tap. If a downstream step fails after publication, re-running the workflow downloads and verifies existing assets rather than overwriting them.
 
 ## Client Updates
 

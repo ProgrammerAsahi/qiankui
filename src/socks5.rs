@@ -1,7 +1,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU16,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -53,6 +56,20 @@ pub async fn serve_with_limits<T>(
 where
     T: StreamOpener,
 {
+    serve_counted(listener, transport, limits, Arc::default()).await
+}
+
+/// Like [`serve_with_limits`], but keeps `active` equal to the number of SOCKS5
+/// clients currently being served (shared counters add up across listeners).
+pub async fn serve_counted<T>(
+    listener: TcpListener,
+    transport: Arc<T>,
+    limits: ClientLimits,
+    active: Arc<AtomicUsize>,
+) -> std::io::Result<()>
+where
+    T: StreamOpener,
+{
     limits
         .validate()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -67,10 +84,28 @@ where
             continue;
         };
         let transport = transport.clone();
+        let active = ActiveGuard::new(active.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            let _active = active;
             handle_client(stream, transport, idle_timeout, open_timeout).await;
         });
+    }
+}
+
+/// Counts one served client until dropped.
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

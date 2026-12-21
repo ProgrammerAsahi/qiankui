@@ -5,7 +5,14 @@
 //! mode the relay speaks plaintext HTTP/2 with prior knowledge for a local reverse
 //! proxy (such as Caddy) that terminates public TLS.
 
-use std::{collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
@@ -77,7 +84,7 @@ const NOT_FOUND_BODY: &[u8] = concat!(
 #[derive(Clone)]
 pub struct RelayConfig {
     /// `None` serves plaintext HTTP/2 (`h2c`) behind a TLS-terminating front door.
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<ReloadableAcceptor>,
     credentials: CredentialStore,
     policy: Policy,
     limits: RelayLimits,
@@ -98,12 +105,8 @@ impl RelayConfig {
         credentials: impl Into<CredentialStore>,
         policy: Policy,
     ) -> anyhow::Result<Self> {
-        let config = server_tls_config(certificate_path, key_path)?;
-        Ok(Self::build(
-            Some(TlsAcceptor::from(Arc::new(config))),
-            credentials.into(),
-            policy,
-        ))
+        let acceptor = ReloadableAcceptor::load(certificate_path, key_path)?;
+        Ok(Self::build(Some(acceptor), credentials.into(), policy))
     }
 
     /// Builds a plaintext HTTP/2 (prior knowledge) relay for a local reverse proxy.
@@ -113,7 +116,11 @@ impl RelayConfig {
         Self::build(None, credentials.into(), policy)
     }
 
-    fn build(acceptor: Option<TlsAcceptor>, credentials: CredentialStore, policy: Policy) -> Self {
+    fn build(
+        acceptor: Option<ReloadableAcceptor>,
+        credentials: CredentialStore,
+        policy: Policy,
+    ) -> Self {
         let limits = RelayLimits::default();
         let admission = RelayAdmission::new(&limits);
         Self {
@@ -179,6 +186,66 @@ impl RelayConfig {
 
     pub fn dns_upstream(&self) -> SocketAddr {
         self.dns_upstream
+    }
+
+    /// The reloadable TLS acceptor, or `None` in `h2c` mode.
+    ///
+    /// The handle shares state with every clone of this config, so reloading it
+    /// affects a relay that is already serving.
+    pub fn tls(&self) -> Option<&ReloadableAcceptor> {
+        self.acceptor.as_ref()
+    }
+}
+
+/// A TLS acceptor whose certificate and key can be replaced while serving.
+///
+/// Each new connection takes the acceptor that is current when its handshake
+/// starts; connections that are already established keep their session untouched.
+#[derive(Clone)]
+pub struct ReloadableAcceptor {
+    current: Arc<RwLock<TlsAcceptor>>,
+    certificate_path: PathBuf,
+    key_path: PathBuf,
+}
+
+impl ReloadableAcceptor {
+    /// Loads and validates the certificate chain and private key at the given paths.
+    pub fn load(certificate_path: &Path, key_path: &Path) -> anyhow::Result<Self> {
+        let config = server_tls_config(certificate_path, key_path)?;
+        Ok(Self {
+            current: Arc::new(RwLock::new(TlsAcceptor::from(Arc::new(config)))),
+            certificate_path: certificate_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+        })
+    }
+
+    /// Re-reads the certificate and key from their original paths and swaps them in.
+    ///
+    /// The new configuration is fully built and validated first. On any error the
+    /// previous certificate stays active and the error is returned.
+    pub fn reload(&self) -> anyhow::Result<()> {
+        let config = server_tls_config(&self.certificate_path, &self.key_path)?;
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = TlsAcceptor::from(Arc::new(config));
+        Ok(())
+    }
+
+    pub fn certificate_path(&self) -> &Path {
+        &self.certificate_path
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    /// The acceptor for the next handshake.
+    fn current(&self) -> TlsAcceptor {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -273,7 +340,7 @@ async fn handle_connection(
     let Ok(handshake) = config.admission.tls_handshakes.try_acquire() else {
         return;
     };
-    let Some(acceptor) = &config.acceptor else {
+    let Some(acceptor) = config.acceptor.as_ref().map(ReloadableAcceptor::current) else {
         serve_h2(stream, handshake, &config, shutdown).await;
         return;
     };
@@ -856,6 +923,61 @@ mod tests {
             relay_config(temporary.path()).limits(),
             &RelayLimits::default()
         );
+    }
+
+    #[test]
+    fn reload_swaps_in_a_new_valid_certificate() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (certificate, key) = write_certificate(temporary.path());
+        let acceptor = ReloadableAcceptor::load(&certificate, &key).unwrap();
+        let before = acceptor.current().config().clone();
+
+        write_certificate(temporary.path());
+        acceptor.reload().unwrap();
+        let after = acceptor.current().config().clone();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.max_early_data_size, 0);
+        assert_eq!(
+            after.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_previous_certificate() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (certificate, key) = write_certificate(temporary.path());
+        let acceptor = ReloadableAcceptor::load(&certificate, &key).unwrap();
+        let before = acceptor.current().config().clone();
+        let original_key = std::fs::read(&key).unwrap();
+
+        // A new certificate whose key has not been written yet (a half-finished renewal).
+        let other = tempfile::tempdir().unwrap();
+        let (new_certificate, _) = write_certificate(other.path());
+        std::fs::copy(&new_certificate, &certificate).unwrap();
+        let error = acceptor.reload().unwrap_err();
+        assert!(format!("{error:#}").contains("do not match"), "{error:#}");
+
+        std::fs::write(&key, b"-----BEGIN PRIVATE KEY-----\ngarbage\n").unwrap();
+        assert!(acceptor.reload().is_err());
+        std::fs::write(&certificate, b"").unwrap();
+        std::fs::write(&key, &original_key).unwrap();
+        assert!(acceptor.reload().is_err());
+        std::fs::remove_file(&certificate).unwrap();
+        assert!(acceptor.reload().is_err());
+
+        assert!(Arc::ptr_eq(&before, acceptor.current().config()));
+    }
+
+    #[test]
+    fn h2c_has_no_tls_acceptor() {
+        let config = RelayConfig::h2c(Token::parse(TOKEN).unwrap(), policy());
+        assert!(config.tls().is_none());
+        let temporary = tempfile::tempdir().unwrap();
+        let config = relay_config(temporary.path());
+        let tls = config.tls().unwrap();
+        assert!(tls.certificate_path().ends_with("cert.pem"));
+        assert!(tls.key_path().ends_with("key.pem"));
     }
 
     #[test]

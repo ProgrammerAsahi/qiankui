@@ -15,9 +15,88 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   TARGET: aarch64-apple-darwin
+  ROUTER_TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
 jobs:
+  linux-router:
+    name: linux-router (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            machine: x86_64
+            file_arch: x86-64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+            file_arch: ARM aarch64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      ROUTER_TARGET: ${{ matrix.target }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - name: Validate release version
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "qiankui") | .version')"
+          if [[ -z "$version" || "v$version" != "$GITHUB_REF_NAME" ]]; then
+            printf 'Tag %s does not match Cargo version %s\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
+
+      - name: Install musl toolchain
+        run: |
+          rustup target add "$ROUTER_TARGET"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Test router feature set
+        run: cargo test --no-default-features --features router --locked
+
+      - name: Build static router client
+        run: cargo build --release --locked --no-default-features --features router --bin qiankui --target "$ROUTER_TARGET"
+
+      - name: Verify runner and binary architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/$ROUTER_TARGET/release/qiankui"
+          test "$(uname -m)" = "${{ matrix.machine }}"
+          description="$(file "$binary")"
+          printf '%s\n' "$description"
+          grep -q '${{ matrix.file_arch }}' <<<"$description"
+          grep -Eq 'statically linked|static-pie linked' <<<"$description"
+          "$binary" --version | grep -qx "qiankui ${{ steps.release.outputs.version }}"
+          size="$(stat -c '%s' "$binary")"
+          if (( size >= 10 * 1024 * 1024 )); then
+            printf 'Router binary is %s bytes, over the 10 MiB budget\n' "$size" >&2
+            exit 1
+          fi
+
+      - name: Stage router binary
+        run: |
+          mkdir -p dist
+          install -m 0755 "target/$ROUTER_TARGET/release/qiankui" "dist/qiankui-router-$ROUTER_TARGET"
+
+      - name: Upload router binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qiankui-router-${{ matrix.target }}
+          path: dist/qiankui-router-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+
   macos-arm64:
+    needs: linux-router
     runs-on: macos-14
     environment: release
     steps:
@@ -57,6 +136,14 @@ jobs:
             state="absent"
           fi
           printf 'state=%s\n' "$state" >>"$GITHUB_OUTPUT"
+
+      - name: Download Linux router binaries
+        if: steps.release_state.outputs.state == 'absent'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: qiankui-router-*
+          path: dist
+          merge-multiple: true
 
       - name: Install pinned Rust target
         run: rustup target add "$TARGET"
@@ -153,10 +240,17 @@ jobs:
           minisign -Vm dist/qiankui-update.json \
             -x dist/qiankui-update.json.minisig \
             -p packaging/qiankui-release.pub
+          router_assets=()
+          for router_target in $ROUTER_TARGETS; do
+            asset="qiankui-router-$router_target"
+            test -s "dist/$asset"
+            router_assets+=("$asset")
+          done
           (
             cd dist
             shasum -a 256 \
               "qiankui-$TARGET" \
+              "${router_assets[@]}" \
               "${{ steps.package.outputs.archive }}" \
               qiankui-update.json \
               qiankui-update.json.minisig >SHA256SUMS
@@ -216,6 +310,9 @@ jobs:
             cd dist
             shasum -a 256 -c SHA256SUMS
           )
+          for router_target in $ROUTER_TARGETS; do
+            grep -q " qiankui-router-${router_target}\$" dist/SHA256SUMS
+          done
 
           artifact_sha256="$(shasum -a 256 "dist/$artifact" | awk '{print $1}')"
           artifact_size="$(stat -f '%z' "dist/$artifact")"

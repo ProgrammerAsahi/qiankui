@@ -358,6 +358,33 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
+    fn schema_v1_tolerates_unknown_fields_and_extra_targets() -> anyhow::Result<()> {
+        // Later releases may list more targets or add fields; v1 clients must keep
+        // validating their own artifact.
+        let extended = String::from_utf8(manifest())?.replace(
+            r#""artifacts": {"#,
+            r#""notes": "future field",
+          "artifacts": {
+            "x86_64-unknown-linux-musl": {
+              "url": "https://github.com/ProgrammerAsahi/qiankui/releases/download/v0.2.0/qiankui-router-x86_64-unknown-linux-musl",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 456,
+              "kind": "router"
+            },"#,
+        );
+        let update = validate_manifest(extended.as_bytes(), "aarch64-apple-darwin")?;
+        assert_eq!(update.artifact.size, 123);
+        assert!(
+            update
+                .artifact
+                .url
+                .path()
+                .ends_with("/qiankui-aarch64-apple-darwin")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_missing_target_and_non_https_artifact() {
         assert!(validate_manifest(&manifest(), "x86_64-apple-darwin").is_err());
         let insecure = String::from_utf8(manifest())

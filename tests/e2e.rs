@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use qiankui::{
@@ -893,9 +894,19 @@ const TRUNCATED_ID: u16 = 0xeeee;
 
 /// A resolver on UDP and TCP at the same address, counting TCP fallbacks.
 async fn start_mock_dns() -> anyhow::Result<(SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)> {
-    let udp = UdpSocket::bind("127.0.0.1:0").await?;
-    let address = udp.local_addr()?;
-    let tcp = TcpListener::bind(address).await?;
+    // The TCP port must equal the UDP one; retry if a concurrent test holds it.
+    let mut attempt = 0;
+    let (udp, address, tcp) = loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = udp.local_addr()?;
+        match TcpListener::bind(address).await {
+            Ok(tcp) => break (udp, address, tcp),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 20 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     let tcp_queries = Arc::new(AtomicUsize::new(0));
     let counter = tcp_queries.clone();
     let task = tokio::spawn(async move {
@@ -1096,7 +1107,11 @@ async fn h2_non_tunnel_requests_get_a_generic_404() -> anyhow::Result<()> {
 async fn h2_reports_in_band_status_for_denied_and_unreachable_targets() -> anyhow::Result<()> {
     let pki = self_signed_pki()?;
     let (echo_port, echo_task) = start_echo().await?;
-    let closed_port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    // Bound but never listening: connections are refused, and no concurrent test can
+    // take the port over while this socket is alive.
+    let reserved = tokio::net::TcpSocket::new_v4()?;
+    reserved.bind("127.0.0.1:0".parse()?)?;
+    let closed_port = reserved.local_addr()?.port();
     let (relay_port, relay_task) =
         serve_config(tls_relay_config(&pki, &[echo_port, closed_port])?).await?;
     let transport = h2_transport(relay_port, &pki.certificate, 1)?;
@@ -1448,6 +1463,108 @@ async fn h2_keepalive_detects_silently_dropped_sessions() -> anyhow::Result<()> 
     assert!(!sessions[0].closed);
 
     proxy_task.abort();
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+// ===== TLS certificate hot reload =====
+
+/// Writes a fresh self-signed certificate and key to `pki`'s paths, returning the
+/// certificate PEM and DER.
+fn rotate_certificate(pki: &Pki) -> anyhow::Result<(String, Vec<u8>)> {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])?;
+    std::fs::write(&pki.certificate, cert.pem())?;
+    std::fs::write(&pki.key, signing_key.serialize_pem())?;
+    Ok((cert.pem(), cert.der().to_vec()))
+}
+
+/// Completes a fresh TLS handshake and returns the leaf certificate the relay presented.
+async fn presented_certificate(port: u16, ca: &Path) -> anyhow::Result<Vec<u8>> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let tls = timeout(
+        STEP,
+        client_tls(ca, &[b"h2"])?.connect("127.0.0.1".try_into()?, tcp),
+    )
+    .await??;
+    let leaf = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .context("relay presented no certificate")?;
+    Ok(leaf.to_vec())
+}
+
+async fn echo_chunk<S>(stream: &mut S, payload: &[u8]) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.write_all(payload).await?;
+    stream.flush().await?;
+    let mut echoed = vec![0_u8; payload.len()];
+    timeout(STEP, stream.read_exact(&mut echoed)).await??;
+    assert_eq!(echoed, payload);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_reload_swaps_certificates_without_dropping_open_tunnels() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let trust = tempfile::tempdir()?;
+    let trusted = trust.path().join("trusted.pem");
+    let original_pem = std::fs::read_to_string(&pki.certificate)?;
+    std::fs::write(&trusted, &original_pem)?;
+    let original_der = {
+        use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+        CertificateDer::from_pem_slice(original_pem.as_bytes())?.to_vec()
+    };
+
+    let (echo_port, echo_task) = start_echo().await?;
+    let config = Arc::new(tls_relay_config(&pki, &[echo_port])?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let relay_port = listener.local_addr()?.port();
+    let relay_task = tokio::spawn(relay::serve(listener, config.clone()));
+    let tls = config
+        .tls()
+        .context("TLS relay has a reloadable acceptor")?;
+
+    assert_eq!(
+        presented_certificate(relay_port, &trusted).await?,
+        original_der
+    );
+    let transport = h2_transport(relay_port, &trusted, 1)?;
+    let mut tunnel = transport
+        .open_tcp(Target::new("127.0.0.1", echo_port)?, &ctx())
+        .await?;
+    echo_chunk(&mut tunnel, b"before reload").await?;
+
+    // Rotate: the new certificate is served to new handshakes only.
+    let (rotated_pem, rotated_der) = rotate_certificate(&pki)?;
+    std::fs::write(&trusted, format!("{original_pem}{rotated_pem}"))?;
+    tls.reload()?;
+    echo_chunk(&mut tunnel, b"after reload, same tunnel").await?;
+    assert_eq!(
+        presented_certificate(relay_port, &trusted).await?,
+        rotated_der
+    );
+
+    // A half-written renewal (new certificate, old key) is rejected; the rotated
+    // certificate stays active and the open tunnel keeps working.
+    let key = std::fs::read(&pki.key)?;
+    rotate_certificate(&pki)?;
+    std::fs::write(&pki.key, &key)?;
+    assert!(tls.reload().is_err());
+    std::fs::write(&pki.certificate, b"-----BEGIN CERTIFICATE-----\ntruncated")?;
+    assert!(tls.reload().is_err());
+    assert_eq!(
+        presented_certificate(relay_port, &trusted).await?,
+        rotated_der
+    );
+    echo_chunk(&mut tunnel, b"after failed reloads").await?;
+    echo_round_trip(tunnel, &pattern(7, 64 * 1024)).await?;
+
     echo_task.abort();
     stop(relay_task).await;
     Ok(())

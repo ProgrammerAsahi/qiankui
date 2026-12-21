@@ -12,9 +12,37 @@
 - `qiankui-vX.Y.Z-aarch64-apple-darwin.tar.gz`：供 Homebrew 安装使用的压缩包。
 - `qiankui-update.json`：stable 通道更新清单，包含目标平台、下载地址、文件字节数与 SHA-256。
 - `qiankui-update.json.minisig`：上述更新清单的 Minisign 签名。
-- `SHA256SUMS`：供人工校验的哈希列表。
+- `qiankui-router-x86_64-unknown-linux-musl` 与 `qiankui-router-aarch64-unknown-linux-musl`：面向路由器等小型设备的精简静态 Linux 二进制（见 [Linux 路由器二进制](#linux-路由器二进制)）。
+- `SHA256SUMS`：供人工校验的哈希列表，包括路由器二进制。
 
-当前版本仅发布 `aarch64-apple-darwin`（Apple Silicon Mac）。验签公钥保存在 `packaging/qiankui-release.pub`，签名私钥严禁入库。
+具备自更新能力的客户端仅面向 `aarch64-apple-darwin`（Apple Silicon Mac）。验签公钥保存在 `packaging/qiankui-release.pub`，签名私钥严禁入库。
+
+## Linux 路由器二进制
+
+除 macOS 产物外，每次发布还会提供面向 Linux 路由器的客户端，为静态链接的 musl 二进制：
+
+- `qiankui-router-x86_64-unknown-linux-musl`，在 `ubuntu-latest` 上构建。
+- `qiankui-router-aarch64-unknown-linux-musl`，在 `ubuntu-24.04-arm` 上构建。
+
+两者均通过以下命令构建：
+
+```sh
+cargo build --release --locked --no-default-features --features router --bin qiankui --target <target>
+```
+
+路由器构建与 macOS 客户端有三点不同：基于 musl 静态链接；不编译 `qiankui update`（没有自更新）；拒绝 `--insecure`。
+
+路由器二进制会列入 `SHA256SUMS`，但**不会**进入已签名的 `qiankui-update.json`。该清单仍为 `schema_version: 1`，只包含 `aarch64-apple-darwin` 产物，因此现有 macOS 安装的自更新不受影响。更新路由器时，请从 Release 下载新的二进制，用 `SHA256SUMS` 校验后替换旧文件：
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+### 流水线
+
+- `linux-router` 矩阵任务（每个目标一项）运行 `cargo test --no-default-features --features router --locked`，构建二进制，检查其为静态链接且报告的版本与标签一致，并将其作为工作流 artifact 上传。
+- `macos-arm64` 任务 `needs` `linux-router` 任务。首次运行时，它会在签名和生成 `SHA256SUMS` 之前，把路由器二进制下载到 `dist/`，然后将全部产物一次性发布为同一个不可变 Release。
+- CI 另外会运行启用 `router` 特性的 clippy 与测试，以及一次静态 x86_64 musl 构建，其体积必须保持在 10 MiB 以下。
 
 ## GitHub 环境配置
 
@@ -38,7 +66,7 @@ git tag -a v0.1.0 -m "qiankui v0.1.0"
 git push origin v0.1.0
 ```
 
-`Release Client` 工作流会自动校验版本号、运行测试、在 `macos-14` arm64 runner 上编译、签署更新清单、先以草稿上传全部产物再发布为不可变 Release、等待 GitHub 证明校验通过，最后自动更新 Homebrew Tap 中的 `Formula/qiankui.rb`。如果后段步骤失败，重跑工作流时会下载并校验已发布的资产，不会覆盖既有产物。
+`Release Client` 工作流会自动校验版本号、运行测试、在 `macos-14` arm64 runner 上编译客户端（路由器二进制已由 `linux-router` 任务先行产出）、签署更新清单、先以草稿上传全部产物再发布为不可变 Release、等待 GitHub 证明校验通过，最后自动更新 Homebrew Tap 中的 `Formula/qiankui.rb`。如果后段步骤失败，重跑工作流时会下载并校验已发布的资产，不会覆盖既有产物。
 
 ## 用户更新方式
 
