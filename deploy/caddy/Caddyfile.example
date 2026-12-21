@@ -39,5 +39,7 @@ relay.example.com {
 		file_server
 	}
 
+	# Do not advertise the server software or that responses passed through a proxy.
 	header -Server
+	header -Via
 }

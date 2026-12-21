@@ -45,7 +45,7 @@ If you build in CI, upload only `qiankui-relay` and verify its SHA-256 digest be
 
 ## 4. Recommended: Caddy Front Door with `qiankui-relay --h2c`
 
-In this layout Caddy listens on public `:443`, obtains and renews certificates automatically, and serves an ordinary static website. Only one exact, secret path is reverse-proxied to the relay, as unbuffered HTTP/2 cleartext (h2c) on loopback. Every other request, including `/<secret-path>/anything`, receives the static site. Caddy also strips `X-Forwarded-*` and `Via` headers so the relay never sees client identity or proxy details.
+In this layout Caddy listens on public `:443`, obtains and renews certificates automatically, and serves an ordinary static website. Only one exact, secret path is reverse-proxied to the relay, as unbuffered HTTP/2 cleartext (h2c) on loopback. Every other request, including `/<secret-path>/anything`, receives the static site. Caddy also strips `X-Forwarded-*` and `Via` headers so the relay never sees client identity or proxy details, and removes `Server` and `Via` from every response so visitors see no sign of a proxy.
 
 The files used here are:
 

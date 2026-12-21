@@ -10,7 +10,10 @@ use std::{
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -320,13 +323,16 @@ pub fn health_changes(previous: &[GroupStatus], current: &[GroupStatus]) -> Vec<
 /// Writes `snapshot` to `path` atomically: a temporary file in the same directory is
 /// written and then renamed over `path`, so readers never see a partial file.
 ///
+/// The temporary file has a unique name and is created exclusively (never through an
+/// existing file or symlink), readable only by the owner on Unix.
+///
 /// No `fsync` is issued; the file is ephemeral and is best kept on a RAM-backed
 /// filesystem such as `/tmp` on routers to avoid flash wear.
 pub fn write_snapshot(path: &Path, snapshot: &StatusSnapshot) -> io::Result<()> {
     let content = toml::to_string(snapshot).map_err(io::Error::other)?;
     let temporary = temporary_path(path)?;
+    let mut file = create_exclusive(&temporary)?;
     let result = (|| {
-        let mut file = fs::File::create(&temporary)?;
         file.write_all(content.as_bytes())?;
         drop(file);
         fs::rename(&temporary, path)
@@ -335,6 +341,18 @@ pub fn write_snapshot(path: &Path, snapshot: &StatusSnapshot) -> io::Result<()> 
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// Creates `path`, failing if anything (including a dangling symlink) is already there.
+fn create_exclusive(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Reads a snapshot written by [`write_snapshot`].
@@ -352,7 +370,9 @@ fn temporary_path(path: &Path) -> io::Result<PathBuf> {
     })?;
     let mut temporary = std::ffi::OsString::from(".");
     temporary.push(name);
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    temporary.push(format!(".{}.{sequence}.tmp", std::process::id()));
     Ok(path.with_file_name(temporary))
 }
 
@@ -453,6 +473,43 @@ mod tests {
         assert_eq!(leftovers, [std::ffi::OsString::from("status.toml")]);
         assert!(write_snapshot(&directory.path().join("missing/status.toml"), &second).is_err());
         assert!(read_snapshot(&directory.path().join("absent.toml")).is_err());
+    }
+
+    #[test]
+    fn snapshot_temporaries_are_private_unique_and_cleaned_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.toml");
+        let first = temporary_path(&path).unwrap();
+        assert_ne!(first, temporary_path(&path).unwrap());
+
+        // An existing file at the temporary name is never written through.
+        fs::write(&first, b"keep").unwrap();
+        assert_eq!(
+            create_exclusive(&first).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&first).unwrap(), b"keep");
+        fs::remove_file(&first).unwrap();
+
+        write_snapshot(&path, &snapshot(Vec::new())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A failed rename (the target is a non-empty directory) leaves nothing behind.
+        let blocked = directory.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("inside"), b"x").unwrap();
+        assert!(write_snapshot(&blocked, &snapshot(Vec::new())).is_err());
+        let mut names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["blocked", "status.toml"]);
     }
 
     #[test]

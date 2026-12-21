@@ -45,7 +45,7 @@ sudo install -m 0755 target/release/qiankui-relay /usr/local/bin/qiankui-relay
 
 ## 4. 推荐方案：Caddy 前置入口 + `qiankui-relay --h2c`
 
-此方案中，Caddy 监听公网 `:443`，自动申请并续期证书，并提供一个普通的静态网站。只有一个精确匹配的秘密路径会被反向代理给中继，且以不缓冲的 HTTP/2 明文（h2c）经回环地址转发。其余所有请求（包括 `/<秘密路径>/anything`）都只会得到静态网站。Caddy 还会移除 `X-Forwarded-*` 与 `Via` 头，使中继看不到客户端身份和代理信息。
+此方案中，Caddy 监听公网 `:443`，自动申请并续期证书，并提供一个普通的静态网站。只有一个精确匹配的秘密路径会被反向代理给中继，且以不缓冲的 HTTP/2 明文（h2c）经回环地址转发。其余所有请求（包括 `/<秘密路径>/anything`）都只会得到静态网站。Caddy 还会移除 `X-Forwarded-*` 与 `Via` 头，使中继看不到客户端身份和代理信息；并从所有响应中删去 `Server` 与 `Via` 头，访客看不出经过了代理。
 
 涉及的文件：
 

@@ -10,7 +10,10 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,9 +27,9 @@ use http::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
-    time::{Instant, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -60,14 +63,22 @@ pub const DEFAULT_DNS_UPSTREAM: &str = "1.1.1.1:53";
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Concurrent streams a client may open on one HTTP/2 connection.
 const H2_MAX_CONCURRENT_STREAMS: u32 = 128;
-const H2_STREAM_WINDOW: u32 = 512 * 1024;
-const H2_CONNECTION_WINDOW: u32 = 2 * 1024 * 1024;
+const H2_STREAM_WINDOW: u32 = 128 * 1024;
+/// Large enough for every concurrent stream to fill its window: streams whose reader
+/// has paused can then never exhaust the connection window and freeze the others.
+const H2_CONNECTION_WINDOW: u32 = H2_MAX_CONCURRENT_STREAMS * H2_STREAM_WINDOW;
+/// How long an idle-closed connection may take to acknowledge `GOAWAY` before it is
+/// dropped outright.
+const H2_IDLE_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const H2_MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
 /// Upper bound for one upstream DNS exchange, including a TCP retry.
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// DNS queries in flight on one `cmd = DNS` stream.
 const MAX_DNS_QUERIES_PER_STREAM: usize = 16;
 const DNS_HEADER_BYTES: usize = 12;
+/// Upper bound for writing one DNS response back (or waiting for a query slot), so a
+/// client that stops reading cannot pin its stream's permits.
+const DNS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Body of the generic response to anything that is not an authenticated tunnel.
 const NOT_FOUND_BODY: &[u8] = concat!(
     "<!DOCTYPE html>\n",
@@ -357,6 +368,11 @@ async fn handle_connection(
 }
 
 /// Serves one HTTP/2 connection, one task per stream, until it closes.
+///
+/// A connection with no stream in flight is closed with `GOAWAY` once it has been idle
+/// for [`RelayLimits::h2_idle_timeout`], or, before its first authenticated stream,
+/// [`RelayLimits::h2_unauthenticated_idle_timeout`] after it was set up, so idle or
+/// half-open connections cannot hold an accepted-connection permit forever.
 async fn serve_h2<T>(
     io: T,
     handshake: OwnedSemaphorePermit,
@@ -377,23 +393,53 @@ async fn serve_h2<T>(
     };
     drop(handshake);
 
+    let established = Instant::now();
+    let mut idle_since = established;
+    let authenticated = Arc::new(AtomicBool::new(false));
     let mut streams = JoinSet::new();
     let mut draining = false;
+    let mut close_by: Option<Instant> = None;
     loop {
+        let idle_deadline = if authenticated.load(Ordering::Acquire) {
+            idle_since + config.limits.h2_idle_timeout
+        } else {
+            // Rejected requests are not activity: the unauthenticated budget is fixed.
+            established + config.limits.h2_unauthenticated_idle_timeout
+        };
+        let idle = streams.is_empty() && !draining;
+        let close_deadline = close_by.unwrap_or(idle_deadline);
         tokio::select! {
             request = connection.accept() => match request {
                 Some(Ok((request, respond))) => {
                     let config = config.clone();
-                    streams.spawn(async move { handle_h2_stream(request, respond, &config).await });
+                    let authenticated = authenticated.clone();
+                    streams.spawn(async move {
+                        handle_h2_stream(request, respond, &config, &authenticated).await;
+                    });
                 }
                 Some(Err(_)) | None => break,
             },
-            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+            Some(_) = streams.join_next(), if !streams.is_empty() => {
+                if streams.is_empty() {
+                    idle_since = Instant::now();
+                    if close_by.is_some() {
+                        // Give the last response time to flush before dropping the peer.
+                        close_by = Some(idle_since + H2_IDLE_CLOSE_GRACE);
+                    }
+                }
+            }
             () = shutdown_requested(&mut shutdown), if !draining => {
                 draining = true;
                 // Sends GOAWAY; `accept` keeps driving in-flight streams until they end.
                 connection.graceful_shutdown();
             }
+            () = sleep_until(idle_deadline), if idle => {
+                draining = true;
+                connection.graceful_shutdown();
+                close_by = Some(Instant::now() + H2_IDLE_CLOSE_GRACE);
+            }
+            // A peer that never acknowledges GOAWAY is dropped once nothing is in flight.
+            () = sleep_until(close_deadline), if close_by.is_some() && streams.is_empty() => break,
         }
     }
     // Streams cannot make progress without the connection; abort any leftovers.
@@ -439,11 +485,13 @@ async fn handle_h2_stream(
     request: Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
     config: &RelayConfig,
+    authenticated_once: &AtomicBool,
 ) {
     if !is_tunnel_request(&request, config) {
         send_not_found(respond, request.method() == Method::HEAD);
         return;
     }
+    authenticated_once.store(true, Ordering::Release);
     let authenticated = config.admission.authenticated.try_acquire();
     let active = config.admission.active_streams.try_acquire();
 
@@ -531,33 +579,51 @@ async fn relay_dns(tunnel: H2TunnelStream, config: &RelayConfig) {
     let (mut reader, writer) = tokio::io::split(tunnel);
     let writer = Arc::new(Mutex::new(writer));
     let slots = Arc::new(Semaphore::new(MAX_DNS_QUERIES_PER_STREAM));
+    // Signalled when a response cannot be written back in time.
+    let stalled = Arc::new(Notify::new());
     let mut queries = JoinSet::new();
     loop {
         while queries.try_join_next().is_some() {}
-        let query = match timeout(
+        let read = timeout(
             config.limits.bridge_idle_timeout,
             read_dns_frame(&mut reader),
-        )
-        .await
-        {
-            Ok(Ok(Some(query))) if query.len() >= DNS_HEADER_BYTES => query,
-            Ok(Ok(None)) => break,
-            // Idle, malformed, or reset: abandon the stream and every pending query.
-            _ => return,
+        );
+        let query = tokio::select! {
+            read = read => match read {
+                Ok(Ok(Some(query))) if query.len() >= DNS_HEADER_BYTES => query,
+                Ok(Ok(None)) => break,
+                // Idle, malformed, or reset: abandon the stream and every pending query.
+                _ => return,
+            },
+            // The client stopped reading: abandon the stream and release its permits.
+            () = stalled.notified() => return,
         };
-        let Ok(slot) = slots.clone().acquire_owned().await else {
+        let slot = tokio::select! {
+            slot = timeout(DNS_WRITE_TIMEOUT, slots.clone().acquire_owned()) => slot,
+            () = stalled.notified() => return,
+        };
+        let Ok(Ok(slot)) = slot else {
             return;
         };
         let writer = writer.clone();
+        let stalled = stalled.clone();
         let upstream = config.dns_upstream;
         let lookups = config.admission.dial.dns_lookups.clone();
         queries.spawn(async move {
             let _slot = slot;
             let response = forward_dns(&query, upstream, &lookups).await;
-            let mut writer = writer.lock().await;
-            let _ = write_dns_frame(&mut *writer, &response).await;
+            let written = timeout(DNS_WRITE_TIMEOUT, async {
+                let mut writer = writer.lock().await;
+                write_dns_frame(&mut *writer, &response).await
+            })
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
+                // `notify_one` keeps the signal until the stream loop observes it.
+                stalled.notify_one();
+            }
         });
     }
+    // Each query is bounded by the upstream and write timeouts.
     while queries.join_next().await.is_some() {}
     let _ = writer.lock().await.shutdown().await;
 }

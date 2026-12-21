@@ -11,6 +11,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Default idle timeout for an established bidirectional stream.
 pub const DEFAULT_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default time an HTTP/2 connection may stay open before its first authenticated stream.
+pub const DEFAULT_H2_UNAUTHENTICATED_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default time an HTTP/2 connection may stay open with no stream in flight.
+pub const DEFAULT_H2_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Server-side limits for the relay.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,6 +33,12 @@ pub struct RelayLimits {
     pub max_dns_lookups: usize,
     /// Idle timeout for established streams.
     pub bridge_idle_timeout: Duration,
+    /// How long an HTTP/2 connection with no stream in flight may stay open before it
+    /// has carried an authenticated stream, measured from connection setup.
+    pub h2_unauthenticated_idle_timeout: Duration,
+    /// How long an HTTP/2 connection that has carried an authenticated stream may stay
+    /// open with no stream in flight.
+    pub h2_idle_timeout: Duration,
 }
 
 impl Default for RelayLimits {
@@ -41,6 +51,8 @@ impl Default for RelayLimits {
             max_pending_dials: 128,
             max_dns_lookups: 64,
             bridge_idle_timeout: DEFAULT_BRIDGE_IDLE_TIMEOUT,
+            h2_unauthenticated_idle_timeout: DEFAULT_H2_UNAUTHENTICATED_IDLE_TIMEOUT,
+            h2_idle_timeout: DEFAULT_H2_IDLE_TIMEOUT,
         }
     }
 }
@@ -60,7 +72,19 @@ impl RelayLimits {
         ] {
             check_count(name, value)?;
         }
-        check_timeout(self.bridge_idle_timeout)
+        check_timeout(self.bridge_idle_timeout)?;
+        for (name, value) in [
+            (
+                "h2_unauthenticated_idle_timeout",
+                self.h2_unauthenticated_idle_timeout,
+            ),
+            ("h2_idle_timeout", self.h2_idle_timeout),
+        ] {
+            if value.is_zero() {
+                return Err(LimitsError::InvalidDuration(name));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -104,6 +128,8 @@ pub enum LimitsError {
     InvalidTimeout,
     #[error("stream open timeout must be greater than zero")]
     InvalidOpenTimeout,
+    #[error("{0} must be greater than zero")]
+    InvalidDuration(&'static str),
 }
 
 fn check_count(name: &'static str, value: usize) -> Result<(), LimitsError> {
@@ -348,6 +374,20 @@ mod tests {
             ..ClientLimits::default()
         };
         assert_eq!(limits.validate(), Err(LimitsError::InvalidTimeout));
+        let limits = RelayLimits {
+            h2_idle_timeout: Duration::ZERO,
+            ..RelayLimits::default()
+        };
+        assert_eq!(
+            limits.validate(),
+            Err(LimitsError::InvalidDuration("h2_idle_timeout"))
+        );
+        let defaults = RelayLimits::default();
+        assert_eq!(
+            defaults.h2_unauthenticated_idle_timeout,
+            Duration::from_secs(20)
+        );
+        assert_eq!(defaults.h2_idle_timeout, Duration::from_secs(120));
     }
 
     #[test]

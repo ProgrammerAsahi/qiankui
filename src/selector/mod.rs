@@ -24,7 +24,7 @@ use tokio::{
 use crate::{
     Target,
     error::{TARGET_DIAL_STAGE, TransportError},
-    transport::{BoxedStream, Carrier, OpenContext, StreamOpener},
+    transport::{BoxedStream, Carrier, OpenContext, OpenError, StreamOpener},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -487,12 +487,13 @@ impl<C> Attempt<'_, C> {
         }
     }
 
-    fn failed(mut self, error: &TransportError) {
+    /// Records a failure; failures sharing a `session_epoch` count as one fault.
+    fn failed(mut self, error: &TransportError, session_epoch: Option<u64>) {
         if let Some(admission) = self.admission.take() {
             self.member.tracker().record_failure(
                 admission,
                 error,
-                None,
+                session_epoch,
                 self.policy,
                 Instant::now(),
             );
@@ -531,13 +532,16 @@ impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
                 policy: &self.policy,
                 admission: Some(admission),
             };
-            match member.opener.open_tcp(target.clone(), ctx).await {
+            match member.opener.open_tcp_detailed(target.clone(), ctx).await {
                 Ok(stream) => {
                     attempt.succeeded();
                     return Ok(stream);
                 }
-                Err(error) => {
-                    attempt.failed(&error);
+                Err(OpenError {
+                    error,
+                    session_epoch,
+                }) => {
+                    attempt.failed(&error, session_epoch);
                     if !error.is_retryable_before_data() {
                         return Err(error);
                     }
@@ -838,6 +842,7 @@ mod tests {
     /// A scripted opener that always fails with one error (or succeeds when `None`).
     struct Fake {
         error: Option<TransportError>,
+        session_epoch: Option<u64>,
         calls: Arc<AtomicUsize>,
     }
 
@@ -847,6 +852,7 @@ mod tests {
             (
                 Self {
                     error,
+                    session_epoch: None,
                     calls: calls.clone(),
                 },
                 calls,
@@ -865,6 +871,19 @@ mod tests {
                 Some(error) => Err(error.clone()),
                 None => Ok(Box::new(tokio::io::empty())),
             }
+        }
+
+        async fn open_tcp_detailed(
+            &self,
+            target: Target,
+            ctx: &OpenContext,
+        ) -> Result<BoxedStream, OpenError> {
+            let session_epoch = self.session_epoch;
+            // Let every concurrent open start before any of them reports.
+            tokio::task::yield_now().await;
+            self.open_tcp(target, ctx)
+                .await
+                .map_err(|error| OpenError::new(error, session_epoch))
         }
     }
 
@@ -1022,6 +1041,50 @@ mod tests {
         // a TLS identity failure.
         let err = identity_group.open_tcp(target(), &ctx()).await.err();
         assert!(matches!(err, Some(TransportError::TlsIdentityFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_on_one_dead_session_count_as_one_fault() {
+        let group_with = |session_epoch| {
+            let (mut opener, calls) = Fake::new(Some(TransportError::SessionClosed));
+            opener.session_epoch = session_epoch;
+            let group = RelayGroup::new(
+                "default",
+                vec![("only".into(), opener)],
+                policy(),
+                GroupFailurePolicy::Reject,
+            )
+            .unwrap();
+            (group, calls)
+        };
+
+        let ctx = ctx();
+        let (group, calls) = group_with(Some(7));
+        let (a, b, c) = tokio::join!(
+            group.open_tcp(target(), &ctx),
+            group.open_tcp(target(), &ctx),
+            group.open_tcp(target(), &ctx),
+        );
+        for result in [a, b, c] {
+            assert_eq!(result.err(), Some(TransportError::SessionClosed));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // One dead session is one fault: the member is suspect, not open.
+        assert_eq!(group.health("only"), Some(HealthState::Suspect));
+        assert_eq!(
+            group.members[0].tracker().consecutive_failures,
+            1,
+            "shared epoch must be deduplicated"
+        );
+
+        // The same three failures without a session epoch trip the breaker.
+        let (group, _) = group_with(None);
+        let _ = tokio::join!(
+            group.open_tcp(target(), &ctx),
+            group.open_tcp(target(), &ctx),
+            group.open_tcp(target(), &ctx),
+        );
+        assert_eq!(group.health("only"), Some(HealthState::Open));
     }
 
     #[test]

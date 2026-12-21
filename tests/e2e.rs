@@ -1569,3 +1569,248 @@ async fn tls_reload_swaps_certificates_without_dropping_open_tunnels() -> anyhow
     stop(relay_task).await;
     Ok(())
 }
+
+// ===== M2 review fixes: flow-control isolation, idle close, dead-session faults =====
+
+#[tokio::test]
+async fn h2_paused_streams_do_not_freeze_other_streams_on_the_session() -> anyhow::Result<()> {
+    const PAUSED: usize = 5;
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (flood_port, flood_task) = start_flood().await?;
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[echo_port, flood_port])?).await?;
+    let transport = h2_transport(relay_port, &pki.certificate, 1)?;
+
+    // Each paused stream receives a flood but is never read, so its receive window
+    // fills up and stays full.
+    let flood = Target::new("127.0.0.1", flood_port)?;
+    let mut paused = Vec::new();
+    for _ in 0..PAUSED {
+        paused.push(transport.open_tcp(flood.clone(), &ctx()).await?);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // A sixth stream on the same session still opens and echoes in both directions.
+    let stream = timeout(
+        STEP,
+        transport.open_tcp(Target::new("127.0.0.1", echo_port)?, &ctx()),
+    )
+    .await
+    .context("sixth stream stalled behind paused streams")??;
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].epoch, 1);
+    assert_eq!(sessions[0].active_streams, PAUSED + 1);
+    echo_round_trip(stream, &pattern(6, 512 * 1024)).await?;
+
+    // The paused streams were really full and keep flowing once read again.
+    for mut stream in paused {
+        let mut buffer = vec![0_u8; 256 * 1024];
+        timeout(STEP, stream.read_exact(&mut buffer)).await??;
+        assert!(buffer.iter().all(|&byte| byte == 0x5a));
+    }
+
+    for task in [flood_task, echo_task] {
+        task.abort();
+    }
+    stop(relay_task).await;
+    Ok(())
+}
+
+/// Opens a prior-knowledge HTTP/2 connection whose driver task is returned, so tests
+/// can observe when the relay closes it.
+async fn raw_h2c_with_driver(
+    port: u16,
+) -> anyhow::Result<(
+    h2::client::SendRequest<Bytes>,
+    JoinHandle<Result<(), h2::Error>>,
+)> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let (sender, connection) = h2::client::handshake(tcp).await?;
+    Ok((sender, tokio::spawn(connection)))
+}
+
+#[tokio::test]
+async fn relay_closes_idle_unauthenticated_h2_connections() -> anyhow::Result<()> {
+    let config =
+        RelayConfig::h2c(Token::parse(TOKEN)?, test_policy(&[443])?).with_limits(RelayLimits {
+            max_accepted_connections: 1,
+            h2_unauthenticated_idle_timeout: Duration::from_millis(150),
+            ..RelayLimits::default()
+        })?;
+    let (relay_port, relay_task) = serve_config(config).await?;
+
+    let (idle_sender, idle_driver) = raw_h2c_with_driver(relay_port).await?;
+    // While the idle connection holds the only accepted permit, others are refused.
+    let mut refused = TcpStream::connect(("127.0.0.1", relay_port)).await?;
+    let mut byte = [0_u8; 1];
+    let read = timeout(Duration::from_secs(2), refused.read(&mut byte))
+        .await
+        .context("second connection must be closed while the first holds the permit")?;
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+    // The relay closes the idle connection cleanly (GOAWAY, not a reset).
+    let closed = timeout(Duration::from_secs(3), idle_driver)
+        .await
+        .context("idle unauthenticated connection was not closed")??;
+    assert!(closed.is_ok(), "{closed:?}");
+    drop(idle_sender);
+
+    // Its accepted permit was released: a new connection is served.
+    let (sender, _driver) = raw_h2c_with_driver(relay_port).await?;
+    let (response, _) = raw_request(
+        &sender,
+        Method::GET,
+        "http://relay.example/",
+        None,
+        Bytes::new(),
+        true,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_closes_h2_connections_idle_after_authenticated_streams() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let config = tls_relay_config(&pki, &[echo_port])?.with_limits(RelayLimits {
+        h2_unauthenticated_idle_timeout: STEP,
+        h2_idle_timeout: Duration::from_millis(150),
+        ..RelayLimits::default()
+    })?;
+    let (relay_port, relay_task) = serve_config(config).await?;
+    let transport = h2_transport(relay_port, &pki.certificate, 1)?;
+    let target = Target::new("127.0.0.1", echo_port)?;
+
+    // A stream that stays open longer than the idle timeout is never cut off.
+    let mut stream = transport.open_tcp(target.clone(), &ctx()).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    echo_chunk(&mut stream, b"still in flight").await?;
+    assert!(!transport.sessions().await[0].closed);
+    drop(stream);
+
+    // Once nothing is in flight, the relay closes the session after the idle timeout.
+    let deadline = Instant::now() + STEP;
+    while !transport.sessions().await[0].closed {
+        assert!(Instant::now() < deadline, "idle session was not closed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    echo_round_trip(transport.open_tcp(target, &ctx()).await?, b"reconnected").await?;
+    assert_eq!(transport.sessions().await[0].epoch, 2);
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+/// A TCP forwarder that can silently blackhole every connection accepted so far,
+/// while later connections pass through untouched.
+async fn selective_blackhole_proxy(
+    backend: u16,
+) -> anyhow::Result<(u16, Arc<dyn Fn() + Send + Sync>, JoinHandle<()>)> {
+    async fn pump(
+        id: usize,
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        cutoff: Arc<AtomicUsize>,
+    ) {
+        let mut buffer = vec![0_u8; 16 * 1024];
+        loop {
+            match from.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) if id >= cutoff.load(Ordering::SeqCst) => {
+                    if to.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let cutoff = Arc::new(AtomicUsize::new(0));
+    let blackhole_existing: Arc<dyn Fn() + Send + Sync> = {
+        let (accepted, cutoff) = (accepted.clone(), cutoff.clone());
+        Arc::new(move || cutoff.store(accepted.load(Ordering::SeqCst), Ordering::SeqCst))
+    };
+    let task = tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let id = accepted.fetch_add(1, Ordering::SeqCst);
+            let Ok(outbound) = TcpStream::connect(("127.0.0.1", backend)).await else {
+                continue;
+            };
+            let (inbound_read, inbound_write) = inbound.into_split();
+            let (outbound_read, outbound_write) = outbound.into_split();
+            tokio::spawn(pump(id, inbound_read, outbound_write, cutoff.clone()));
+            tokio::spawn(pump(id, outbound_read, inbound_write, cutoff.clone()));
+        }
+    });
+    Ok((port, blackhole_existing, task))
+}
+
+#[tokio::test]
+async fn h2_dead_reused_session_is_closed_and_retried_on_a_fresh_one() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[echo_port])?).await?;
+    let (proxy_port, blackhole_existing, proxy_task) =
+        selective_blackhole_proxy(relay_port).await?;
+    let transport = H2StreamTransport::from_options(H2StreamOptions {
+        max_connections: 1,
+        connect_timeout: Duration::from_millis(500),
+        ..h2_options(proxy_port, &pki.certificate)?
+    })?;
+    let target = Target::new("127.0.0.1", echo_port)?;
+    echo_round_trip(transport.open_tcp(target.clone(), &ctx()).await?, b"first").await?;
+
+    // The session dies silently (keepalive has not noticed yet). The open times out on
+    // it, closes it, and retries once on a fresh session within the same deadline.
+    blackhole_existing();
+    let started = Instant::now();
+    let stream = transport.open_tcp(target.clone(), &ctx()).await?;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    echo_round_trip(stream, b"after retry").await?;
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].epoch, 2);
+    assert!(!sessions[0].closed);
+
+    // Without budget for a retry, concurrent opens that all fail on the same dead
+    // session count as a single relay fault.
+    let group = group(vec![("only", Carrier::from(transport.clone()))])?;
+    blackhole_existing();
+    let short = OpenContext::with_timeout(Duration::from_millis(300));
+    let (a, b, c) = tokio::join!(
+        group.open_tcp(target.clone(), &short),
+        group.open_tcp(target.clone(), &short),
+        group.open_tcp(target.clone(), &short),
+    );
+    for result in [a, b, c] {
+        let error = result.err().context("open on a dead session must fail")?;
+        assert!(
+            matches!(error, TransportError::DeadlineExceeded { stage } if stage.starts_with("relay_")),
+            "{error:?}"
+        );
+    }
+    assert_eq!(group.health("only"), Some(HealthState::Suspect));
+    assert!(
+        transport
+            .sessions()
+            .await
+            .iter()
+            .all(|session| session.closed)
+    );
+
+    proxy_task.abort();
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}

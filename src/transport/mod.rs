@@ -73,6 +73,33 @@ pub struct TransportCapabilities {
     pub datagram: DatagramMode,
 }
 
+/// A failed open, with the pooled session it failed on (if any).
+///
+/// Every stream that fails because one multiplexed session died reports that
+/// session's `session_epoch`, so a health tracker can count the dead session as a
+/// single fault instead of one fault per stream that happened to share it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenError {
+    pub error: TransportError,
+    /// The epoch of the session the failure is attributed to.
+    pub session_epoch: Option<u64>,
+}
+
+impl OpenError {
+    pub fn new(error: TransportError, session_epoch: Option<u64>) -> Self {
+        Self {
+            error,
+            session_epoch,
+        }
+    }
+}
+
+impl From<TransportError> for OpenError {
+    fn from(error: TransportError) -> Self {
+        Self::new(error, None)
+    }
+}
+
 /// Anything that can open a TCP stream to a target: a single carrier or a relay group.
 pub trait StreamOpener: Send + Sync + 'static {
     fn open_tcp(
@@ -80,6 +107,17 @@ pub trait StreamOpener: Send + Sync + 'static {
         target: Target,
         ctx: &OpenContext,
     ) -> impl Future<Output = Result<BoxedStream, TransportError>> + Send;
+
+    /// Like [`Self::open_tcp`], but also reports which session a failure belongs to.
+    ///
+    /// The default attributes failures to no session.
+    fn open_tcp_detailed(
+        &self,
+        target: Target,
+        ctx: &OpenContext,
+    ) -> impl Future<Output = Result<BoxedStream, OpenError>> + Send {
+        async move { self.open_tcp(target, ctx).await.map_err(OpenError::from) }
+    }
 }
 
 /// A concrete relay carrier. Enum dispatch keeps carriers storable in groups without
@@ -128,6 +166,20 @@ impl StreamOpener for Carrier {
         match self {
             Self::H1Connect(transport) => transport.open_tcp(target, ctx).await,
             Self::H2Stream(transport) => transport.open_tcp(target, ctx).await,
+        }
+    }
+
+    async fn open_tcp_detailed(
+        &self,
+        target: Target,
+        ctx: &OpenContext,
+    ) -> Result<BoxedStream, OpenError> {
+        match self {
+            Self::H1Connect(transport) => transport
+                .open_tcp(target, ctx)
+                .await
+                .map_err(OpenError::from),
+            Self::H2Stream(transport) => transport.open_tcp_detailed(target, ctx).await,
         }
     }
 }

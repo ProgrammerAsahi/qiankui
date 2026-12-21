@@ -76,3 +76,36 @@ jobs:
           az bicep build --file deploy/azure/region.bicep --outfile /tmp/qiankui-region.json
           az bicep build --file deploy/azure/secret-access.bicep --outfile /tmp/qiankui-secret-access.json
           az bicep build --file deploy/azure/app.bicep --outfile /tmp/qiankui-app.json
+
+  router-arm64:
+    name: router build (aarch64-unknown-linux-musl)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Install musl toolchain
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build static ARM64 router client
+        shell: bash
+        run: |
+          set -euo pipefail
+          target=aarch64-unknown-linux-musl
+          cargo build --release --locked --no-default-features --features router --bin qiankui --target "$target"
+          binary="target/$target/release/qiankui"
+          test "$(uname -m)" = aarch64
+          description="$(file "$binary")"
+          printf '%s\n' "$description"
+          grep -q 'ARM aarch64' <<<"$description"
+          grep -Eq 'statically linked|static-pie linked' <<<"$description"
+          "$binary" --version
+          size="$(stat -c '%s' "$binary")"
+          limit=$((10 * 1024 * 1024))
+          printf 'Router binary size: %s bytes (limit %s)\n' "$size" "$limit"
+          if (( size >= limit )); then
+            printf 'Router binary is %s bytes, over the 10 MiB budget\n' "$size" >&2
+            exit 1
+          fi

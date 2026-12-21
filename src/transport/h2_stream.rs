@@ -38,7 +38,8 @@ use crate::{
     error::{TARGET_DIAL_STAGE, TransportError},
     protocol::{Command, PING_NONCE_BYTES, StreamStatus, encode_preamble},
     transport::{
-        BoxedStream, CaMode, DatagramMode, OpenContext, StreamOpener, TransportCapabilities,
+        BoxedStream, CaMode, DatagramMode, OpenContext, OpenError, StreamOpener,
+        TransportCapabilities,
     },
 };
 
@@ -130,6 +131,9 @@ pub struct H2StreamOptions {
     /// Streams opened concurrently on one session (further capped by the relay).
     pub max_concurrent_streams: usize,
     pub initial_stream_window: u32,
+    /// Raised to `max_concurrent_streams * initial_stream_window` (capped at the HTTP/2
+    /// maximum) when smaller, so unread streams can never exhaust the connection
+    /// window and freeze every other stream on the session.
     pub initial_connection_window: u32,
     /// Mean interval between keepalive `PING` frames (jittered by ±20%).
     pub ping_interval: Duration,
@@ -152,8 +156,8 @@ impl H2StreamOptions {
             resolver: Arc::new(BootstrapResolver::system()),
             max_connections: 2,
             max_concurrent_streams: 32,
-            initial_stream_window: 512 * 1024,
-            initial_connection_window: 2 * 1024 * 1024,
+            initial_stream_window: 256 * 1024,
+            initial_connection_window: 8 * 1024 * 1024,
             ping_interval: Duration::from_secs(30),
             ping_timeout: Duration::from_secs(10),
         }
@@ -226,7 +230,18 @@ impl Drop for StreamPermit {
 enum OpenFailure {
     /// The session cannot carry new streams; another session may be tried.
     Retry(TransportError),
+    /// The session did not answer in time; it is presumed dead.
+    Timeout(TransportError),
     Fatal(TransportError),
+}
+
+/// The connection window that keeps `max_streams` full stream windows from starving
+/// the rest of the session, capped at the HTTP/2 maximum.
+fn required_connection_window(max_streams: usize, stream_window: u32) -> u32 {
+    u32::try_from(max_streams)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(stream_window)
+        .min(MAX_WINDOW)
 }
 
 fn invalid(message: impl Into<String>) -> TransportError {
@@ -264,6 +279,12 @@ impl H2StreamTransport {
                 )));
             }
         }
+        let connection_window = options
+            .initial_connection_window
+            .max(required_connection_window(
+                options.max_concurrent_streams,
+                options.initial_stream_window,
+            ));
         if options.ping_interval.is_zero() || options.ping_timeout.is_zero() {
             return Err(invalid(
                 "ping interval and timeout must be greater than zero",
@@ -301,7 +322,7 @@ impl H2StreamTransport {
                 resolver: options.resolver,
                 max_streams: options.max_concurrent_streams,
                 stream_window: options.initial_stream_window,
-                connection_window: options.initial_connection_window,
+                connection_window,
                 ping_interval: options.ping_interval,
                 ping_timeout: options.ping_timeout,
                 slots: (0..options.max_connections)
@@ -350,16 +371,37 @@ impl H2StreamTransport {
         target: Target,
         ctx: &OpenContext,
     ) -> Result<BoxedStream, TransportError> {
+        self.open_tcp_detailed(target, ctx)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::open_tcp`], but a failure also names the session epoch it is
+    /// attributed to, so that streams lost to one dead session count as one fault.
+    pub async fn open_tcp_detailed(
+        &self,
+        target: Target,
+        ctx: &OpenContext,
+    ) -> Result<BoxedStream, OpenError> {
         let stream = self
             .open(&Command::Tcp(target), ctx, false, TARGET_DIAL_STAGE)
             .await?;
         Ok(Box::new(stream))
     }
 
+    /// The connection window actually advertised, after raising it to cover every
+    /// concurrent stream window.
+    pub fn connection_window(&self) -> u32 {
+        self.inner.connection_window
+    }
+
     /// Opens a `cmd = DNS` stream that carries length-prefixed DNS messages
     /// (see [`crate::protocol::write_dns_frame`] and [`crate::protocol::read_dns_frame`]).
     pub async fn open_dns(&self, ctx: &OpenContext) -> Result<BoxedStream, TransportError> {
-        let stream = self.open(&Command::Dns, ctx, false, STATUS_STAGE).await?;
+        let stream = self
+            .open(&Command::Dns, ctx, false, STATUS_STAGE)
+            .await
+            .map_err(|failure| failure.error)?;
         Ok(Box::new(stream))
     }
 
@@ -370,7 +412,8 @@ impl H2StreamTransport {
         let started = Instant::now();
         let mut stream = self
             .open(&Command::Ping(nonce), ctx, true, STATUS_STAGE)
-            .await?;
+            .await
+            .map_err(|failure| failure.error)?;
         let mut echoed = [0_u8; PING_NONCE_BYTES];
         match timeout_at(ctx.deadline, stream.read_exact(&mut echoed)).await {
             Err(_) => Err(TransportError::DeadlineExceeded {
@@ -384,19 +427,28 @@ impl H2StreamTransport {
         }
     }
 
+    /// Opens one stream, trying other sessions when one turns out to be closed.
+    ///
+    /// A reused session that does not answer before the relay deadline is presumed
+    /// dead: it is closed at once and, if `ctx.deadline` leaves time, the open is
+    /// retried once on a freshly established session.
     async fn open(
         &self,
         command: &Command,
         ctx: &OpenContext,
         end_of_request: bool,
         status_stage: &'static str,
-    ) -> Result<H2TunnelStream, TransportError> {
+    ) -> Result<H2TunnelStream, OpenError> {
         let inner = &self.inner;
-        let relay_deadline = ctx.deadline.min(Instant::now() + inner.connect_timeout);
+        let mut relay_deadline = ctx.deadline.min(Instant::now() + inner.connect_timeout);
         let preamble = encode_preamble(command, 0);
-        let mut last = TransportError::SessionClosed;
-        for _ in 0..=inner.slots.len() {
-            let permit = inner.checkout(relay_deadline).await?;
+        let mut last = OpenError::from(TransportError::SessionClosed);
+        let mut prefer_fresh = false;
+        let mut timeout_retried = false;
+        // One attempt per slot, plus the single retry after a timed-out session.
+        for _ in 0..inner.slots.len() + 2 {
+            let (permit, fresh) = inner.checkout(relay_deadline, prefer_fresh).await?;
+            let epoch = Some(permit.session.epoch);
             let (send, recv) = match inner
                 .start_stream(
                     &permit.session,
@@ -409,10 +461,22 @@ impl H2StreamTransport {
                 Ok(halves) => halves,
                 Err(OpenFailure::Retry(error)) => {
                     permit.session.mark_closed();
-                    last = error;
+                    last = OpenError::new(error, epoch);
                     continue;
                 }
-                Err(OpenFailure::Fatal(error)) => return Err(error),
+                Err(OpenFailure::Timeout(error)) => {
+                    permit.session.mark_closed();
+                    let failure = OpenError::new(error, epoch);
+                    if fresh || timeout_retried || Instant::now() >= ctx.deadline {
+                        return Err(failure);
+                    }
+                    timeout_retried = true;
+                    prefer_fresh = true;
+                    relay_deadline = ctx.deadline.min(Instant::now() + inner.connect_timeout);
+                    last = failure;
+                    continue;
+                }
+                Err(OpenFailure::Fatal(error)) => return Err(OpenError::new(error, epoch)),
             };
             let mut stream = H2TunnelStream::new(send, recv);
             stream.write_closed = end_of_request;
@@ -422,20 +486,27 @@ impl H2StreamTransport {
             let mut status = [0_u8; 1];
             match timeout_at(ctx.deadline, stream.read_exact(&mut status)).await {
                 Err(_) => {
-                    return Err(TransportError::DeadlineExceeded {
-                        stage: status_stage,
-                    });
+                    return Err(OpenError::new(
+                        TransportError::DeadlineExceeded {
+                            stage: status_stage,
+                        },
+                        None,
+                    ));
                 }
-                Ok(Err(error)) => return Err(stream_read_error(&error)),
+                Ok(Err(error)) => return Err(OpenError::new(stream_read_error(&error), epoch)),
                 Ok(Ok(_)) => {}
             }
             let status = StreamStatus::from_u8(status[0]).ok_or_else(|| {
-                TransportError::ProtocolViolation(format!(
-                    "unknown stream status {:#04x}",
-                    status[0]
-                ))
+                OpenError::new(
+                    TransportError::ProtocolViolation(format!(
+                        "unknown stream status {:#04x}",
+                        status[0]
+                    )),
+                    epoch,
+                )
             })?;
-            status.into_result()?;
+            // In-band statuses are independent answers from a live session.
+            status.into_result().map_err(OpenError::from)?;
             return Ok(stream);
         }
         Err(last)
@@ -449,6 +520,14 @@ impl StreamOpener for H2StreamTransport {
         ctx: &OpenContext,
     ) -> Result<BoxedStream, TransportError> {
         H2StreamTransport::open_tcp(self, target, ctx).await
+    }
+
+    async fn open_tcp_detailed(
+        &self,
+        target: Target,
+        ctx: &OpenContext,
+    ) -> Result<BoxedStream, OpenError> {
+        H2StreamTransport::open_tcp_detailed(self, target, ctx).await
     }
 }
 
@@ -464,7 +543,14 @@ impl Inner {
     /// Reserves a stream slot, reusing a live session with spare capacity, otherwise
     /// establishing a session in an empty slot (one establishment per slot at a time),
     /// otherwise waiting for a slot to be released.
-    async fn checkout(&self, deadline: Instant) -> Result<StreamPermit, TransportError> {
+    ///
+    /// With `prefer_fresh`, an empty slot is filled with a new session before any live
+    /// session is reused. Returns whether the permit is on a session established here.
+    async fn checkout(
+        &self,
+        deadline: Instant,
+        mut prefer_fresh: bool,
+    ) -> Result<(StreamPermit, bool), TransportError> {
         loop {
             let released = self.released.notified();
             tokio::pin!(released);
@@ -476,8 +562,8 @@ impl Inner {
                     if session.is_closed() {
                         // In-flight streams keep the session alive until they drain.
                         *guard = None;
-                    } else if let Some(permit) = self.try_reserve(session) {
-                        return Ok(permit);
+                    } else if !prefer_fresh && let Some(permit) = self.try_reserve(session) {
+                        return Ok((permit, false));
                     }
                 }
             }
@@ -486,16 +572,21 @@ impl Inner {
                 if let Some(session) = guard.as_ref()
                     && !session.is_closed()
                 {
-                    if let Some(permit) = self.try_reserve(session) {
-                        return Ok(permit);
+                    if !prefer_fresh && let Some(permit) = self.try_reserve(session) {
+                        return Ok((permit, false));
                     }
                     continue;
                 }
                 let session = self.connect(deadline).await?;
                 *guard = Some(session.clone());
                 if let Some(permit) = self.try_reserve(&session) {
-                    return Ok(permit);
+                    return Ok((permit, true));
                 }
+            }
+            if prefer_fresh {
+                // Every slot holds a live session: reuse one instead.
+                prefer_fresh = false;
+                continue;
             }
             if timeout_at(deadline, released).await.is_err() {
                 return Err(TransportError::LocalOverloaded("h2 stream"));
@@ -598,7 +689,7 @@ impl Inner {
         let sender = session.sender.clone();
         let mut sender = match timeout_at(deadline, sender.ready()).await {
             Err(_) => {
-                return Err(OpenFailure::Fatal(TransportError::DeadlineExceeded {
+                return Err(OpenFailure::Timeout(TransportError::DeadlineExceeded {
                     stage: "relay_stream",
                 }));
             }
@@ -615,7 +706,7 @@ impl Inner {
 
         let response = match timeout_at(deadline, response).await {
             Err(_) => {
-                return Err(OpenFailure::Fatal(TransportError::DeadlineExceeded {
+                return Err(OpenFailure::Timeout(TransportError::DeadlineExceeded {
                     stage: "relay_response",
                 }));
             }
@@ -872,11 +963,16 @@ mod tests {
         assert_eq!(options.auth_header, "authorization");
         assert_eq!(options.max_connections, 2);
         assert_eq!(options.max_concurrent_streams, 32);
-        assert_eq!(options.initial_stream_window, 512 * 1024);
-        assert_eq!(options.initial_connection_window, 2 * 1024 * 1024);
+        assert_eq!(options.initial_stream_window, 256 * 1024);
+        assert_eq!(options.initial_connection_window, 8 * 1024 * 1024);
+        assert!(
+            u64::from(options.initial_connection_window)
+                >= options.max_concurrent_streams as u64 * u64::from(options.initial_stream_window)
+        );
         assert_eq!(options.ping_interval, Duration::from_secs(30));
         assert_eq!(options.ping_timeout, Duration::from_secs(10));
         let transport = H2StreamTransport::from_options(options).unwrap();
+        assert_eq!(transport.connection_window(), 8 * 1024 * 1024);
         assert!(transport.capabilities().multiplex);
         assert_eq!(transport.capabilities().datagram, DatagramMode::Unsupported);
         assert_eq!(transport.relay_authority(), "relay.example:443");
@@ -1024,6 +1120,41 @@ mod tests {
                 "invalid options must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn connection_window_covers_every_concurrent_stream_window() {
+        let raised = H2StreamTransport::from_options(H2StreamOptions {
+            max_concurrent_streams: 64,
+            initial_stream_window: 512 * 1024,
+            initial_connection_window: MIN_WINDOW,
+            ..options("https://relay.example")
+        })
+        .unwrap();
+        assert_eq!(raised.connection_window(), 32 * 1024 * 1024);
+
+        // A larger configured window is kept as is.
+        let kept = H2StreamTransport::from_options(H2StreamOptions {
+            max_concurrent_streams: 2,
+            initial_stream_window: MIN_WINDOW,
+            initial_connection_window: 4 * 1024 * 1024,
+            ..options("https://relay.example")
+        })
+        .unwrap();
+        assert_eq!(kept.connection_window(), 4 * 1024 * 1024);
+
+        // The product is capped at the HTTP/2 maximum.
+        let capped = H2StreamTransport::from_options(H2StreamOptions {
+            max_concurrent_streams: MAX_CONCURRENT_STREAMS,
+            initial_stream_window: MAX_WINDOW,
+            ..options("https://relay.example")
+        })
+        .unwrap();
+        assert_eq!(capped.connection_window(), MAX_WINDOW);
+        assert_eq!(
+            required_connection_window(usize::MAX, MAX_WINDOW),
+            MAX_WINDOW
+        );
     }
 
     #[test]
