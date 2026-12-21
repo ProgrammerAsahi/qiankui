@@ -225,11 +225,11 @@ The name **Qiankui (潜逵)** comes from Guo Pu's *Rhapsody on the Yangtze* (《
 
 ## Roadmap
 
-1. Replace one-TLS-connection-per-stream transport with HTTP/2 `CONNECT` multiplexing.
-2. Stabilize transport capabilities and error semantics.
-3. Add short-lived credentials and automated certificate rotation.
-4. Explore HTTP/3, MASQUE, and UDP without inventing custom cryptography.
-5. Add TUN, graphical clients, and multi-node orchestration after the transport core is mature.
+1. Harden resource bounds, multi-credential rotation, structured error taxonomy, and explicit multi-relay groups (`v0.2` M1).
+2. Add HTTP/2 multiplexed transport (`h2-stream`), dedicated encrypted DNS stream (`cmd=DNS`), Caddy reverse-proxy front-door integration, and cross-architecture musl builds (`v0.2` M2; see [Protocol specification](docs/PROTOCOL.md)).
+3. Add Linux transparent router gateway (`REDIRECT`/`TPROXY`), lightweight CIDR/domain split routing, anti-pollution split DNS, and kernel-enforced fail-open circuit breaker (`v0.3`).
+4. **To-Do (`v0.4+`)**: Add native datagram transport (HTTP/3 / MASQUE) and general UDP proxying (for real-time voice, calls, and gaming), plus optional WebSocket/CDN carrier and traffic padding without inventing custom cryptography.
+5. Add graphical desktop clients and richer multi-node orchestration after the core gateway is mature.
 
 ## License
 
