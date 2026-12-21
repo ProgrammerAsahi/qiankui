@@ -16,7 +16,7 @@ use crate::{
     Target, TargetError,
     bridge::bridge_with_idle_timeout,
     limits::{AcceptBackoff, Admission, ClientLimits, accept_resilient},
-    transport::Transport,
+    transport::{OpenContext, StreamOpener},
 };
 
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,7 +36,7 @@ enum SocksError {
 /// Serves SOCKS5 with [`ClientLimits::default`].
 pub async fn serve<T>(listener: TcpListener, transport: Arc<T>) -> std::io::Result<()>
 where
-    T: Transport,
+    T: StreamOpener,
 {
     serve_with_limits(listener, transport, ClientLimits::default()).await
 }
@@ -51,13 +51,14 @@ pub async fn serve_with_limits<T>(
     limits: ClientLimits,
 ) -> std::io::Result<()>
 where
-    T: Transport,
+    T: StreamOpener,
 {
     limits
         .validate()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let inbound = Admission::new("inbound connections", limits.max_inbound_connections);
     let idle_timeout = limits.bridge_idle_timeout;
+    let open_timeout = limits.stream_open_timeout;
     let mut backoff = AcceptBackoff::new();
     loop {
         let (stream, _) = accept_resilient(&listener, &mut backoff).await?;
@@ -68,14 +69,18 @@ where
         let transport = transport.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            handle_client(stream, transport, idle_timeout).await;
+            handle_client(stream, transport, idle_timeout, open_timeout).await;
         });
     }
 }
 
-async fn handle_client<T>(mut stream: TcpStream, transport: Arc<T>, idle_timeout: Duration)
-where
-    T: Transport,
+async fn handle_client<T>(
+    mut stream: TcpStream,
+    transport: Arc<T>,
+    idle_timeout: Duration,
+    open_timeout: Duration,
+) where
+    T: StreamOpener,
 {
     let _ = stream.set_nodelay(true);
     let target = match timeout(NEGOTIATION_TIMEOUT, negotiate(&mut stream)).await {
@@ -88,10 +93,11 @@ where
         }
     };
 
-    let mut upstream = match transport.open(target).await {
+    let ctx = OpenContext::with_timeout(open_timeout);
+    let mut upstream = match transport.open_tcp(target, &ctx).await {
         Ok(upstream) => upstream,
-        Err(_) => {
-            let _ = send_reply(&mut stream, 0x05).await;
+        Err(error) => {
+            let _ = send_reply(&mut stream, error.to_socks5_reply()).await;
             let _ = stream.shutdown().await;
             return;
         }
@@ -180,15 +186,57 @@ async fn send_reply(stream: &mut TcpStream, code: u8) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::BoxedStream;
+    use crate::{error::TransportError, transport::BoxedStream};
 
     use super::*;
 
     struct RefusingTransport;
 
-    impl Transport for RefusingTransport {
-        async fn open(&self, _target: Target) -> anyhow::Result<BoxedStream> {
-            anyhow::bail!("refused")
+    impl StreamOpener for RefusingTransport {
+        async fn open_tcp(
+            &self,
+            _target: Target,
+            _ctx: &OpenContext,
+        ) -> Result<BoxedStream, TransportError> {
+            Err(TransportError::RelayConnectFailed("refused".into()))
+        }
+    }
+
+    struct FailingWith(TransportError);
+
+    impl StreamOpener for FailingWith {
+        async fn open_tcp(
+            &self,
+            _target: Target,
+            _ctx: &OpenContext,
+        ) -> Result<BoxedStream, TransportError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn replies_with_the_mapped_error_code() {
+        for (error, code) in [
+            (TransportError::PolicyDenied, 0x02),
+            (TransportError::TargetDnsFailed, 0x04),
+            (TransportError::TargetConnectFailed, 0x05),
+            (TransportError::RelayConnectFailed("down".into()), 0x01),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(serve(listener, Arc::new(FailingWith(error))));
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greeting = [0_u8; 2];
+            client.read_exact(&mut greeting).await.unwrap();
+            client
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 192, 0, 2, 1, 0x01, 0xbb])
+                .await
+                .unwrap();
+            let mut reply = [0_u8; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], code);
+            server.abort();
         }
     }
 

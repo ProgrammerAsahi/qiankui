@@ -3,7 +3,6 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
     time::Duration,
 };
 
@@ -13,12 +12,13 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 use qiankui::update::{self, UpdateStatus};
 use qiankui::{
     auth::Token,
-    config::{self, CURRENT_SCHEMA_VERSION, ClientConfig},
+    config::{self, CURRENT_SCHEMA_VERSION, ClientConfig, Overrides, ResolvedConfig},
     runtime::shutdown_signal,
+    selector::SelectorPolicy,
     socks5,
     transport::HttpConnectTransport,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinSet};
 
 #[derive(Parser)]
 #[command(name = "qiankui", version, about = "Qiankui local proxy client")]
@@ -60,6 +60,10 @@ struct ProxyOptions {
     /// Connection timeout in milliseconds
     #[arg(long, global = true)]
     connect_timeout: Option<u64>,
+
+    /// Serve a single SOCKS5 listener for this relay group
+    #[arg(long, global = true)]
+    group: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -92,7 +96,7 @@ enum ConfigCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Display stored configuration with the token redacted
+    /// Display stored configuration with tokens redacted
     Show,
     /// Print the active configuration file path
     Path,
@@ -183,21 +187,15 @@ fn handle_config(
             println!("Saved configuration to {}", config_path.display());
         }
         ConfigCommand::Show => {
-            let config = ClientConfig::load(config_path)?;
+            if !config_path.exists() {
+                bail!(
+                    "config {} does not exist; run `qiankui config init --relay <url>`",
+                    config_path.display()
+                );
+            }
+            let config = ResolvedConfig::load(config_path, &Overrides::default())?;
             println!("Config: {}", config_path.display());
-            println!("Listen: {}", config.listen);
-            println!("Relay: {}", config.relay);
-            println!("Token: [redacted]");
-            match config.ca {
-                Some(path) => println!("CA: {}", path.display()),
-                None => println!("CA: system root certificates"),
-            }
-            println!("Connect timeout: {} ms", config.connect_timeout_ms);
-            if config.insecure {
-                println!("TLS verification: disabled (testing only)");
-            } else {
-                println!("TLS verification: enabled");
-            }
+            print!("{}", config.summary());
         }
         ConfigCommand::Path => println!("{}", config_path.display()),
     }
@@ -249,67 +247,74 @@ fn read_token(argument: Option<String>, token_stdin: bool) -> anyhow::Result<Str
 
 async fn run_proxy(config_path: &Path, options: ProxyOptions) -> anyhow::Result<()> {
     let config = resolve_config(config_path, options)?;
-    if config.insecure {
-        eprintln!("Warning: TLS certificate verification is disabled; use only for local testing.");
+    for relay in config.relays.iter().filter(|relay| relay.insecure) {
+        eprintln!(
+            "Warning: TLS certificate verification is disabled for relay {}; use only for local testing.",
+            relay.name
+        );
     }
 
-    let transport = Arc::new(build_transport(&config)?);
-    let listener = TcpListener::bind(&config.listen)
-        .await
-        .with_context(|| format!("could not listen on {}", config.listen))?;
-    println!(
-        "Qiankui listening on {} -> relay {}",
-        listener.local_addr()?,
-        config.relay
-    );
+    let groups = config.build_groups(&SelectorPolicy::default())?;
+    // Bind every listener before serving any, so a bad address fails the whole start.
+    let mut listeners = Vec::with_capacity(config.inbounds.len());
+    for inbound in &config.inbounds {
+        let listener = TcpListener::bind(&inbound.listen).await.with_context(|| {
+            format!(
+                "inbound {}: could not listen on {}",
+                inbound.name, inbound.listen
+            )
+        })?;
+        let group = groups[&inbound.group].clone();
+        println!(
+            "Qiankui {} listening on {} -> group {} [{}]",
+            inbound.kind,
+            listener.local_addr()?,
+            inbound.group,
+            group.member_names().collect::<Vec<_>>().join(", ")
+        );
+        listeners.push((inbound.name.clone(), listener, group));
+    }
 
+    let mut servers = JoinSet::new();
+    for (name, listener, group) in listeners {
+        servers.spawn(async move { (name, socks5::serve(listener, group).await) });
+    }
     tokio::select! {
-        result = socks5::serve(listener, transport) => result?,
-        _ = shutdown_signal() => println!("Qiankui stopped."),
+        Some(finished) = servers.join_next() => {
+            servers.abort_all();
+            let (name, result) = finished.context("inbound task failed")?;
+            result.with_context(|| format!("inbound {name} stopped"))?;
+            bail!("inbound {name} stopped unexpectedly");
+        }
+        _ = shutdown_signal() => {
+            servers.abort_all();
+            while servers.join_next().await.is_some() {}
+            println!("Qiankui stopped.");
+        }
     }
     Ok(())
 }
 
-fn resolve_config(path: &Path, options: ProxyOptions) -> anyhow::Result<ClientConfig> {
-    let stored = path
-        .exists()
-        .then(|| ClientConfig::load(path))
-        .transpose()?;
-    let relay = options
-        .relay
-        .or_else(|| stored.as_ref().map(|config| config.relay.clone()))
-        .with_context(|| {
-            format!(
-                "relay is required; run `qiankui config init --relay <url>` or pass --relay (looked for {})",
-                path.display()
-            )
-        })?;
-    let token = options
-        .token
-        .or_else(|| std::env::var("QIANKUI_TOKEN").ok())
-        .or_else(|| stored.as_ref().map(|config| config.token.clone()))
-        .context("token is required; initialize config, pass --token, or set QIANKUI_TOKEN")?;
-    let config = ClientConfig {
-        schema_version: stored
-            .as_ref()
-            .map_or(CURRENT_SCHEMA_VERSION, |config| config.schema_version),
-        relay,
-        token,
-        listen: options
-            .listen
-            .or_else(|| stored.as_ref().map(|config| config.listen.clone()))
-            .unwrap_or_else(|| "127.0.0.1:1080".to_owned()),
-        ca: options
-            .ca
-            .or_else(|| stored.as_ref().and_then(|config| config.ca.clone())),
-        insecure: options.insecure || stored.as_ref().is_some_and(|config| config.insecure),
-        connect_timeout_ms: options
-            .connect_timeout
-            .or_else(|| stored.as_ref().map(|config| config.connect_timeout_ms))
-            .unwrap_or(10_000),
+fn resolve_config(path: &Path, options: ProxyOptions) -> anyhow::Result<ResolvedConfig> {
+    resolve_config_with_env(path, options, std::env::var("QIANKUI_TOKEN").ok())
+}
+
+fn resolve_config_with_env(
+    path: &Path,
+    options: ProxyOptions,
+    env_token: Option<String>,
+) -> anyhow::Result<ResolvedConfig> {
+    let overrides = Overrides {
+        relay: options.relay,
+        token: options.token.or(env_token),
+        listen: options.listen,
+        ca: options.ca,
+        insecure: options.insecure,
+        connect_timeout_ms: options.connect_timeout,
+        group: options.group,
     };
-    config.validate()?;
-    Ok(config)
+    ResolvedConfig::load(path, &overrides)
+        .with_context(|| format!("could not load config {}", path.display()))
 }
 
 fn validate_transport(config: &ClientConfig) -> anyhow::Result<()> {
@@ -318,13 +323,13 @@ fn validate_transport(config: &ClientConfig) -> anyhow::Result<()> {
 }
 
 fn build_transport(config: &ClientConfig) -> anyhow::Result<HttpConnectTransport> {
-    HttpConnectTransport::new(
+    Ok(HttpConnectTransport::new(
         &config.relay,
         Token::parse(config.token.clone())?,
         config.ca.as_deref(),
         config.insecure,
         Duration::from_millis(config.connect_timeout_ms),
-    )
+    )?)
 }
 
 #[cfg(test)]
@@ -351,7 +356,7 @@ mod tests {
         let path = temporary.path().join("config.toml");
         stored_config(ca).save(&path, false)?;
 
-        let resolved = resolve_config(
+        let resolved = resolve_config_with_env(
             &path,
             ProxyOptions {
                 relay: Some("https://override.example:9443".to_owned()),
@@ -360,18 +365,58 @@ mod tests {
                 connect_timeout: Some(2_000),
                 ..ProxyOptions::default()
             },
+            None,
         )?;
-        assert_eq!(resolved.relay, "https://override.example:9443");
-        assert_eq!(resolved.listen, "127.0.0.1:2080");
-        assert_eq!(resolved.connect_timeout_ms, 2_000);
-        assert_eq!(resolved.token, "an-override-token-with-enough-bytes");
+        let relay = &resolved.relays[0];
+        assert_eq!(relay.endpoint, "https://override.example:9443");
+        assert_eq!(resolved.inbounds[0].listen, "127.0.0.1:2080");
+        assert_eq!(relay.connect_timeout, Duration::from_millis(2_000));
+        assert_eq!(relay.token.expose(), "an-override-token-with-enough-bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_relay_alone_does_not_reuse_the_stored_token() -> anyhow::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let ca = temporary.path().join("ca.pem");
+        fs::write(&ca, "not parsed until transport construction")?;
+        let path = temporary.path().join("config.toml");
+        stored_config(ca).save(&path, false)?;
+
+        let error = resolve_config_with_env(
+            &path,
+            ProxyOptions {
+                relay: Some("https://override.example:9443".to_owned()),
+                ..ProxyOptions::default()
+            },
+            None,
+        )
+        .expect_err("stored token must not be sent to a new relay");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("--token"), "{rendered}");
+        assert!(!rendered.contains("a-stored-token-with-enough-bytes"));
+
+        // The environment token counts as an explicit choice.
+        let resolved = resolve_config_with_env(
+            &path,
+            ProxyOptions {
+                relay: Some("https://override.example:9443".to_owned()),
+                ..ProxyOptions::default()
+            },
+            Some("an-environment-token-with-bytes".to_owned()),
+        )?;
+        assert_eq!(
+            resolved.relays[0].token.expose(),
+            "an-environment-token-with-bytes"
+        );
         Ok(())
     }
 
     #[test]
     fn missing_config_explains_how_to_initialize() {
-        let error = resolve_config(Path::new("/does/not/exist"), ProxyOptions::default())
-            .expect_err("missing relay must fail");
-        assert!(error.to_string().contains("config init"));
+        let error =
+            resolve_config_with_env(Path::new("/does/not/exist"), ProxyOptions::default(), None)
+                .expect_err("missing relay must fail");
+        assert!(format!("{error:#}").contains("config init"));
     }
 }

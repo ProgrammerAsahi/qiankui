@@ -1,0 +1,902 @@
+//! Relay groups with per-member circuit breakers.
+//!
+//! A [`RelayGroup`] holds relay members in priority order. Each member has its own
+//! health state machine (`Healthy -> Suspect -> Open -> HalfOpen -> Healthy`), kept
+//! per group so that one group's view of a shared relay never affects another group.
+//!
+//! Opening a stream tries members in priority order and fails over only for errors that
+//! are [retryable before data](TransportError::is_retryable_before_data). A group never
+//! borrows members from another group: when all of its members fail, it rejects the
+//! request (or, only if configured, dials the target directly).
+
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Mutex,
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
+
+use crate::{
+    Target,
+    error::{TARGET_DIAL_STAGE, TransportError},
+    transport::{BoxedStream, Carrier, OpenContext, StreamOpener},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HealthState {
+    Healthy,
+    Suspect,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectorPolicy {
+    /// Consecutive relay failures that mark a member suspect (deprioritized).
+    pub suspect_threshold: u32,
+    /// Consecutive relay failures that open the breaker.
+    pub open_threshold: u32,
+    /// Cooldown after the first opening; doubled on every re-opening.
+    pub base_cooldown: Duration,
+    /// Upper bound for the cooldown, including jitter.
+    pub max_cooldown: Duration,
+    /// Extra cooldown of up to this percentage, derived deterministically per member.
+    pub jitter_percent: u32,
+    /// Minimum time a member stays in a degraded state before it may improve.
+    pub min_state_hold: Duration,
+    /// Concurrent probes admitted while half-open.
+    pub half_open_probes: u32,
+    /// Consecutive successful probes needed to close the breaker again.
+    pub recovery_successes: u32,
+}
+
+impl Default for SelectorPolicy {
+    fn default() -> Self {
+        Self {
+            suspect_threshold: 1,
+            open_threshold: 3,
+            base_cooldown: Duration::from_secs(10),
+            max_cooldown: Duration::from_secs(120),
+            jitter_percent: 20,
+            min_state_hold: Duration::from_secs(2),
+            half_open_probes: 1,
+            recovery_successes: 2,
+        }
+    }
+}
+
+impl SelectorPolicy {
+    pub fn validate(&self) -> Result<(), TransportError> {
+        let invalid = |message: &str| Err(TransportError::InvalidConfig(message.to_owned()));
+        if self.suspect_threshold == 0 || self.open_threshold < self.suspect_threshold {
+            return invalid("selector thresholds require 1 <= suspect_threshold <= open_threshold");
+        }
+        if self.base_cooldown.is_zero() || self.max_cooldown < self.base_cooldown {
+            return invalid("selector cooldowns require 0 < base_cooldown <= max_cooldown");
+        }
+        if self.half_open_probes == 0 || self.recovery_successes == 0 {
+            return invalid("selector half-open probes and recovery successes must be positive");
+        }
+        if self.jitter_percent > 100 {
+            return invalid("selector jitter must be at most 100 percent");
+        }
+        Ok(())
+    }
+}
+
+/// What a group does when none of its members can carry a request.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupFailurePolicy {
+    /// Fail the request. Traffic never leaves through another group or directly.
+    #[default]
+    Reject,
+    /// Dial the target directly from this machine (fail-open; reveals the local IP).
+    Direct,
+}
+
+/// How a member may be used for the next attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    Normal,
+    Probe,
+}
+
+/// Circuit-breaker state for one member of one group.
+#[derive(Debug)]
+pub struct HealthTracker {
+    state: HealthState,
+    since: Instant,
+    consecutive_failures: u32,
+    consecutive_successes: u32,
+    openings: u32,
+    open_until: Instant,
+    probes_in_flight: u32,
+    last_failed_epoch: Option<u64>,
+    jitter_seed: u64,
+}
+
+impl HealthTracker {
+    pub fn new(jitter_seed: u64, now: Instant) -> Self {
+        Self {
+            state: HealthState::Healthy,
+            since: now,
+            consecutive_failures: 0,
+            consecutive_successes: 0,
+            openings: 0,
+            open_until: now,
+            probes_in_flight: 0,
+            last_failed_epoch: None,
+            jitter_seed,
+        }
+    }
+
+    pub fn state(&self) -> HealthState {
+        self.state
+    }
+
+    fn enter(&mut self, state: HealthState, now: Instant) {
+        self.state = state;
+        self.since = now;
+    }
+
+    /// Whether the member may be used now, without reserving anything.
+    pub fn is_available(&self, policy: &SelectorPolicy, now: Instant) -> bool {
+        match self.state {
+            HealthState::Healthy | HealthState::Suspect => true,
+            HealthState::Open => now >= self.open_until,
+            HealthState::HalfOpen => self.probes_in_flight < policy.half_open_probes,
+        }
+    }
+
+    /// Reserves an attempt. Probes must be finished with a report or [`Self::release`].
+    pub fn try_admit(&mut self, policy: &SelectorPolicy, now: Instant) -> Option<Admission> {
+        match self.state {
+            HealthState::Healthy | HealthState::Suspect => Some(Admission::Normal),
+            HealthState::Open if now < self.open_until => None,
+            HealthState::Open => {
+                self.enter(HealthState::HalfOpen, now);
+                self.consecutive_successes = 0;
+                self.probes_in_flight = 1;
+                Some(Admission::Probe)
+            }
+            HealthState::HalfOpen if self.probes_in_flight < policy.half_open_probes => {
+                self.probes_in_flight += 1;
+                Some(Admission::Probe)
+            }
+            HealthState::HalfOpen => None,
+        }
+    }
+
+    /// Releases a probe slot without recording an outcome.
+    pub fn release(&mut self, admission: Admission) {
+        if admission == Admission::Probe {
+            self.probes_in_flight = self.probes_in_flight.saturating_sub(1);
+        }
+    }
+
+    pub fn record_success(&mut self, admission: Admission, policy: &SelectorPolicy, now: Instant) {
+        self.release(admission);
+        self.consecutive_failures = 0;
+        self.last_failed_epoch = None;
+        match self.state {
+            HealthState::Healthy => {
+                // A long healthy stretch forgets earlier openings.
+                if now.saturating_duration_since(self.since) >= policy.max_cooldown {
+                    self.openings = 0;
+                }
+            }
+            HealthState::Suspect => {
+                if now.saturating_duration_since(self.since) >= policy.min_state_hold {
+                    self.enter(HealthState::Healthy, now);
+                }
+            }
+            HealthState::HalfOpen => {
+                self.consecutive_successes += 1;
+                if self.consecutive_successes >= policy.recovery_successes
+                    && now.saturating_duration_since(self.since) >= policy.min_state_hold
+                {
+                    self.consecutive_successes = 0;
+                    self.enter(HealthState::Healthy, now);
+                }
+            }
+            // A stream admitted before the breaker opened succeeded late; it is not
+            // enough to close the breaker early.
+            HealthState::Open => {}
+        }
+    }
+
+    /// Records a failure. Returns whether it counted against the member.
+    ///
+    /// Failures that do not implicate the relay are ignored, as are repeated failures
+    /// reported for the same `session_epoch` (one dead session is one fault).
+    pub fn record_failure(
+        &mut self,
+        admission: Admission,
+        error: &TransportError,
+        session_epoch: Option<u64>,
+        policy: &SelectorPolicy,
+        now: Instant,
+    ) -> bool {
+        self.release(admission);
+        if !error.counts_against_relay() {
+            return false;
+        }
+        if let Some(epoch) = session_epoch {
+            if self.last_failed_epoch == Some(epoch) {
+                return false;
+            }
+            self.last_failed_epoch = Some(epoch);
+        }
+        self.consecutive_successes = 0;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        match self.state {
+            HealthState::HalfOpen => self.open(policy, now),
+            HealthState::Open => {}
+            HealthState::Healthy | HealthState::Suspect => {
+                if self.consecutive_failures >= policy.open_threshold {
+                    self.open(policy, now);
+                } else if self.consecutive_failures >= policy.suspect_threshold
+                    && self.state == HealthState::Healthy
+                {
+                    self.enter(HealthState::Suspect, now);
+                }
+            }
+        }
+        true
+    }
+
+    fn open(&mut self, policy: &SelectorPolicy, now: Instant) {
+        self.openings = self.openings.saturating_add(1);
+        let cooldown = self.cooldown(policy).max(policy.min_state_hold);
+        self.open_until = now + cooldown;
+        self.probes_in_flight = 0;
+        self.enter(HealthState::Open, now);
+    }
+
+    /// Exponential cooldown with deterministic, bounded jitter.
+    pub fn cooldown(&self, policy: &SelectorPolicy) -> Duration {
+        let exponent = self.openings.saturating_sub(1).min(16);
+        let base = policy
+            .base_cooldown
+            .saturating_mul(1 << exponent)
+            .min(policy.max_cooldown);
+        let mut hasher = DefaultHasher::new();
+        (self.jitter_seed, self.openings).hash(&mut hasher);
+        let percent = if policy.jitter_percent == 0 {
+            0
+        } else {
+            hasher.finish() % (u64::from(policy.jitter_percent) + 1)
+        };
+        let jitter = base.mul_f64(percent as f64 / 100.0);
+        (base + jitter).min(policy.max_cooldown)
+    }
+}
+
+struct Member<C> {
+    name: String,
+    opener: C,
+    health: Mutex<HealthTracker>,
+}
+
+/// A prioritized set of relays that serves one route.
+pub struct RelayGroup<C = Carrier> {
+    name: String,
+    members: Vec<Member<C>>,
+    policy: SelectorPolicy,
+    on_failure: GroupFailurePolicy,
+}
+
+impl<C> RelayGroup<C> {
+    pub fn new(
+        name: impl Into<String>,
+        members: Vec<(String, C)>,
+        policy: SelectorPolicy,
+        on_failure: GroupFailurePolicy,
+    ) -> Result<Self, TransportError> {
+        let name = name.into();
+        policy.validate()?;
+        if members.is_empty() {
+            return Err(TransportError::InvalidConfig(format!(
+                "group {name} has no members"
+            )));
+        }
+        let now = Instant::now();
+        let members = members
+            .into_iter()
+            .map(|(member, opener)| {
+                let mut hasher = DefaultHasher::new();
+                (&name, &member).hash(&mut hasher);
+                Member {
+                    health: Mutex::new(HealthTracker::new(hasher.finish(), now)),
+                    name: member,
+                    opener,
+                }
+            })
+            .collect();
+        Ok(Self {
+            name,
+            members,
+            policy,
+            on_failure,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn on_failure(&self) -> GroupFailurePolicy {
+        self.on_failure
+    }
+
+    pub fn member_names(&self) -> impl Iterator<Item = &str> {
+        self.members.iter().map(|member| member.name.as_str())
+    }
+
+    pub fn health(&self, member: &str) -> Option<HealthState> {
+        self.members
+            .iter()
+            .find(|candidate| candidate.name == member)
+            .map(|member| member.tracker().state())
+    }
+
+    /// Reports a failure observed after a stream was opened, such as a session drop.
+    pub fn report_failure(
+        &self,
+        member: &str,
+        error: &TransportError,
+        session_epoch: Option<u64>,
+    ) -> bool {
+        self.members
+            .iter()
+            .find(|candidate| candidate.name == member)
+            .is_some_and(|member| {
+                member.tracker().record_failure(
+                    Admission::Normal,
+                    error,
+                    session_epoch,
+                    &self.policy,
+                    Instant::now(),
+                )
+            })
+    }
+
+    /// Available member indices in priority order.
+    ///
+    /// Suspect members keep their place so that they either recover or accumulate
+    /// failures until the breaker opens; open members are skipped until their
+    /// cooldown ends, and a recovered primary then takes traffic back from its backup.
+    fn plan(&self, now: Instant) -> Vec<usize> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.tracker().is_available(&self.policy, now))
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
+impl<C> Member<C> {
+    fn tracker(&self) -> std::sync::MutexGuard<'_, HealthTracker> {
+        self.health.lock().expect("relay health lock poisoned")
+    }
+}
+
+/// An admitted attempt; releases its probe slot if dropped without a report.
+struct Attempt<'a, C> {
+    member: &'a Member<C>,
+    policy: &'a SelectorPolicy,
+    admission: Option<Admission>,
+}
+
+impl<C> Attempt<'_, C> {
+    fn succeeded(mut self) {
+        if let Some(admission) = self.admission.take() {
+            self.member
+                .tracker()
+                .record_success(admission, self.policy, Instant::now());
+        }
+    }
+
+    fn failed(mut self, error: &TransportError) {
+        if let Some(admission) = self.admission.take() {
+            self.member.tracker().record_failure(
+                admission,
+                error,
+                None,
+                self.policy,
+                Instant::now(),
+            );
+        }
+    }
+}
+
+impl<C> Drop for Attempt<'_, C> {
+    fn drop(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            self.member.tracker().release(admission);
+        }
+    }
+}
+
+impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
+    async fn open_tcp(
+        &self,
+        target: Target,
+        ctx: &OpenContext,
+    ) -> Result<BoxedStream, TransportError> {
+        let mut last_error = None;
+        for index in self.plan(Instant::now()) {
+            if Instant::now() >= ctx.deadline {
+                last_error = Some(TransportError::DeadlineExceeded {
+                    stage: "relay_selection",
+                });
+                break;
+            }
+            let member = &self.members[index];
+            let Some(admission) = member.tracker().try_admit(&self.policy, Instant::now()) else {
+                continue;
+            };
+            let attempt = Attempt {
+                member,
+                policy: &self.policy,
+                admission: Some(admission),
+            };
+            match member.opener.open_tcp(target.clone(), ctx).await {
+                Ok(stream) => {
+                    attempt.succeeded();
+                    return Ok(stream);
+                }
+                Err(error) => {
+                    attempt.failed(&error);
+                    if !error.is_retryable_before_data() {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        match self.on_failure {
+            GroupFailurePolicy::Reject => Err(last_error.unwrap_or_else(|| {
+                TransportError::RelayConnectFailed(format!(
+                    "no relay in group {} is available",
+                    self.name
+                ))
+            })),
+            GroupFailurePolicy::Direct => dial_direct(&target, ctx.deadline).await,
+        }
+    }
+}
+
+async fn dial_direct(target: &Target, deadline: Instant) -> Result<BoxedStream, TransportError> {
+    let host = target.host_str();
+    let addrs = match timeout_at(
+        deadline,
+        tokio::net::lookup_host((host.as_ref(), target.port())),
+    )
+    .await
+    {
+        Err(_) => {
+            return Err(TransportError::DeadlineExceeded {
+                stage: TARGET_DIAL_STAGE,
+            });
+        }
+        Ok(Err(_)) => return Err(TransportError::TargetDnsFailed),
+        Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
+    };
+    for address in addrs {
+        match timeout_at(deadline, TcpStream::connect(address)).await {
+            Err(_) => {
+                return Err(TransportError::DeadlineExceeded {
+                    stage: TARGET_DIAL_STAGE,
+                });
+            }
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(Box::new(stream));
+            }
+            Ok(Err(_)) => {}
+        }
+    }
+    Err(TransportError::TargetConnectFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    fn policy() -> SelectorPolicy {
+        SelectorPolicy {
+            min_state_hold: Duration::from_secs(1),
+            jitter_percent: 0,
+            ..SelectorPolicy::default()
+        }
+    }
+
+    fn relay_error() -> TransportError {
+        TransportError::RelayConnectFailed("refused".into())
+    }
+
+    fn fail(tracker: &mut HealthTracker, policy: &SelectorPolicy, now: Instant) -> bool {
+        let admission = tracker.try_admit(policy, now).expect("member admits");
+        tracker.record_failure(admission, &relay_error(), None, policy, now)
+    }
+
+    fn succeed(tracker: &mut HealthTracker, policy: &SelectorPolicy, now: Instant) {
+        let admission = tracker.try_admit(policy, now).expect("member admits");
+        tracker.record_success(admission, policy, now);
+    }
+
+    #[test]
+    fn walks_the_full_state_machine() {
+        let policy = policy();
+        let start = Instant::now();
+        let mut tracker = HealthTracker::new(7, start);
+        assert_eq!(tracker.state(), HealthState::Healthy);
+
+        fail(&mut tracker, &policy, start);
+        assert_eq!(tracker.state(), HealthState::Suspect);
+        fail(&mut tracker, &policy, start);
+        assert_eq!(tracker.state(), HealthState::Suspect);
+        fail(&mut tracker, &policy, start);
+        assert_eq!(tracker.state(), HealthState::Open);
+
+        // Open members admit nothing until the cooldown elapses.
+        let during = start + Duration::from_secs(9);
+        assert_eq!(tracker.try_admit(&policy, during), None);
+
+        let after = start + Duration::from_secs(10);
+        assert_eq!(tracker.try_admit(&policy, after), Some(Admission::Probe));
+        assert_eq!(tracker.state(), HealthState::HalfOpen);
+        // Only one concurrent probe.
+        assert_eq!(tracker.try_admit(&policy, after), None);
+        tracker.record_success(Admission::Probe, &policy, after);
+        assert_eq!(tracker.state(), HealthState::HalfOpen);
+
+        let later = after + Duration::from_secs(1);
+        succeed(&mut tracker, &policy, later);
+        assert_eq!(tracker.state(), HealthState::Healthy);
+    }
+
+    #[test]
+    fn failed_probe_reopens_with_a_longer_cooldown() {
+        let policy = policy();
+        let start = Instant::now();
+        let mut tracker = HealthTracker::new(1, start);
+        for _ in 0..3 {
+            fail(&mut tracker, &policy, start);
+        }
+        assert_eq!(tracker.cooldown(&policy), Duration::from_secs(10));
+
+        let probe_time = start + Duration::from_secs(10);
+        fail(&mut tracker, &policy, probe_time);
+        assert_eq!(tracker.state(), HealthState::Open);
+        assert_eq!(tracker.cooldown(&policy), Duration::from_secs(20));
+        assert_eq!(
+            tracker.try_admit(&policy, probe_time + Duration::from_secs(19)),
+            None
+        );
+        assert_eq!(
+            tracker.try_admit(&policy, probe_time + Duration::from_secs(20)),
+            Some(Admission::Probe)
+        );
+
+        // The cooldown never exceeds the configured maximum.
+        tracker.openings = 30;
+        assert_eq!(tracker.cooldown(&policy), policy.max_cooldown);
+    }
+
+    #[test]
+    fn jitter_is_deterministic_and_bounded() {
+        let policy = SelectorPolicy {
+            jitter_percent: 20,
+            ..SelectorPolicy::default()
+        };
+        let now = Instant::now();
+        for seed in 0..64 {
+            let mut tracker = HealthTracker::new(seed, now);
+            tracker.openings = 1;
+            let cooldown = tracker.cooldown(&policy);
+            assert!(cooldown >= policy.base_cooldown, "{cooldown:?}");
+            assert!(
+                cooldown <= policy.base_cooldown.mul_f64(1.2),
+                "{cooldown:?}"
+            );
+            assert_eq!(cooldown, tracker.cooldown(&policy));
+        }
+    }
+
+    #[test]
+    fn session_epochs_deduplicate_failures() {
+        let policy = policy();
+        let now = Instant::now();
+        let mut tracker = HealthTracker::new(0, now);
+        let error = TransportError::SessionClosed;
+        assert!(tracker.record_failure(Admission::Normal, &error, Some(42), &policy, now));
+        for _ in 0..100 {
+            assert!(!tracker.record_failure(Admission::Normal, &error, Some(42), &policy, now));
+        }
+        assert_eq!(tracker.state(), HealthState::Suspect);
+        assert_eq!(tracker.consecutive_failures, 1);
+
+        assert!(tracker.record_failure(Admission::Normal, &error, Some(43), &policy, now));
+        assert_eq!(tracker.consecutive_failures, 2);
+    }
+
+    #[test]
+    fn target_and_policy_errors_never_trip_the_breaker() {
+        let policy = policy();
+        let now = Instant::now();
+        let mut tracker = HealthTracker::new(0, now);
+        for error in [
+            TransportError::PolicyDenied,
+            TransportError::TargetDnsFailed,
+            TransportError::TargetConnectFailed,
+            TransportError::DeadlineExceeded {
+                stage: TARGET_DIAL_STAGE,
+            },
+            TransportError::AuthenticationRejected,
+            TransportError::Cancelled,
+        ] {
+            for _ in 0..10 {
+                assert!(!tracker.record_failure(Admission::Normal, &error, None, &policy, now));
+            }
+        }
+        assert_eq!(tracker.state(), HealthState::Healthy);
+    }
+
+    #[test]
+    fn holds_degraded_states_to_avoid_flapping() {
+        let policy = policy();
+        let start = Instant::now();
+        let mut tracker = HealthTracker::new(0, start);
+        fail(&mut tracker, &policy, start);
+        assert_eq!(tracker.state(), HealthState::Suspect);
+        // An immediate success does not restore the member yet.
+        succeed(&mut tracker, &policy, start + Duration::from_millis(100));
+        assert_eq!(tracker.state(), HealthState::Suspect);
+        succeed(&mut tracker, &policy, start + Duration::from_secs(1));
+        assert_eq!(tracker.state(), HealthState::Healthy);
+
+        // Half-open recovery also respects the hold period.
+        let policy = SelectorPolicy {
+            min_state_hold: Duration::from_secs(5),
+            ..policy
+        };
+        let mut tracker = HealthTracker::new(0, start);
+        for _ in 0..3 {
+            fail(&mut tracker, &policy, start);
+        }
+        let probe = start + Duration::from_secs(10);
+        succeed(&mut tracker, &policy, probe);
+        succeed(&mut tracker, &policy, probe + Duration::from_secs(1));
+        assert_eq!(tracker.state(), HealthState::HalfOpen);
+        succeed(&mut tracker, &policy, probe + Duration::from_secs(5));
+        assert_eq!(tracker.state(), HealthState::Healthy);
+    }
+
+    #[test]
+    fn released_probes_free_their_slot() {
+        let policy = policy();
+        let start = Instant::now();
+        let mut tracker = HealthTracker::new(0, start);
+        for _ in 0..3 {
+            fail(&mut tracker, &policy, start);
+        }
+        let after = start + Duration::from_secs(10);
+        let probe = tracker.try_admit(&policy, after).unwrap();
+        tracker.release(probe);
+        assert_eq!(tracker.try_admit(&policy, after), Some(Admission::Probe));
+    }
+
+    #[test]
+    fn rejects_invalid_policies() {
+        for policy in [
+            SelectorPolicy {
+                suspect_threshold: 0,
+                ..SelectorPolicy::default()
+            },
+            SelectorPolicy {
+                open_threshold: 0,
+                ..SelectorPolicy::default()
+            },
+            SelectorPolicy {
+                max_cooldown: Duration::from_secs(1),
+                ..SelectorPolicy::default()
+            },
+            SelectorPolicy {
+                half_open_probes: 0,
+                ..SelectorPolicy::default()
+            },
+        ] {
+            assert!(policy.validate().is_err(), "{policy:?}");
+        }
+        assert!(
+            RelayGroup::<Fake>::new("empty", Vec::new(), policy(), GroupFailurePolicy::Reject)
+                .is_err()
+        );
+    }
+
+    /// A scripted opener that always fails with one error (or succeeds when `None`).
+    struct Fake {
+        error: Option<TransportError>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Fake {
+        fn new(error: Option<TransportError>) -> (Self, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    error,
+                    calls: calls.clone(),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl StreamOpener for Fake {
+        async fn open_tcp(
+            &self,
+            _target: Target,
+            _ctx: &OpenContext,
+        ) -> Result<BoxedStream, TransportError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(Box::new(tokio::io::empty())),
+            }
+        }
+    }
+
+    fn target() -> Target {
+        Target::new("192.0.2.1", 443).unwrap()
+    }
+
+    fn ctx() -> OpenContext {
+        OpenContext::with_timeout(Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_the_backup_on_relay_errors() {
+        let (primary, primary_calls) = Fake::new(Some(relay_error()));
+        let (backup, backup_calls) = Fake::new(None);
+        let group = RelayGroup::new(
+            "default",
+            vec![("primary".into(), primary), ("backup".into(), backup)],
+            policy(),
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap();
+
+        for _ in 0..5 {
+            assert!(group.open_tcp(target(), &ctx()).await.is_ok());
+        }
+        // The primary opened after three failures and is no longer attempted.
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(group.health("primary"), Some(HealthState::Open));
+        assert_eq!(group.health("backup"), Some(HealthState::Healthy));
+    }
+
+    #[tokio::test]
+    async fn target_errors_propagate_without_failover() {
+        for error in [
+            TransportError::PolicyDenied,
+            TransportError::TargetDnsFailed,
+            TransportError::TargetConnectFailed,
+            TransportError::AuthenticationRejected,
+            TransportError::TlsIdentityFailed("unknown issuer".into()),
+        ] {
+            let (primary, primary_calls) = Fake::new(Some(error.clone()));
+            let (backup, backup_calls) = Fake::new(None);
+            let group = RelayGroup::new(
+                "default",
+                vec![("primary".into(), primary), ("backup".into(), backup)],
+                policy(),
+                GroupFailurePolicy::Reject,
+            )
+            .unwrap();
+            for _ in 0..3 {
+                let result = group.open_tcp(target(), &ctx()).await;
+                assert_eq!(result.err(), Some(error.clone()));
+            }
+            assert_eq!(primary_calls.load(Ordering::SeqCst), 3);
+            assert_eq!(backup_calls.load(Ordering::SeqCst), 0, "{error:?}");
+            if error.counts_against_relay() {
+                // A relay-side identity failure opens the breaker; later requests then
+                // skip the primary, but no single request ever silently failed over.
+                assert_eq!(group.health("primary"), Some(HealthState::Open));
+            } else {
+                assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+                let result = group.open_tcp(target(), &ctx()).await;
+                assert_eq!(result.err(), Some(error.clone()));
+                assert_eq!(backup_calls.load(Ordering::SeqCst), 0, "{error:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_groups_reject_and_stay_isolated() {
+        let (jp, jp_calls) = Fake::new(None);
+        let (us, us_calls) = Fake::new(Some(relay_error()));
+        let jp = RelayGroup::new(
+            "jp",
+            vec![("jp-1".into(), jp)],
+            policy(),
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap();
+        let us = RelayGroup::new(
+            "us",
+            vec![("us-1".into(), us)],
+            policy(),
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap();
+
+        for _ in 0..5 {
+            let error = us.open_tcp(target(), &ctx()).await.err().unwrap();
+            assert!(error.counts_against_relay(), "{error:?}");
+        }
+        assert_eq!(us_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(jp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(us.health("us-1"), Some(HealthState::Open));
+
+        assert!(jp.open_tcp(target(), &ctx()).await.is_ok());
+        assert_eq!(jp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stops_failing_over_once_the_deadline_passes() {
+        let (primary, _) = Fake::new(Some(relay_error()));
+        let (backup, backup_calls) = Fake::new(None);
+        let group = RelayGroup::new(
+            "default",
+            vec![("primary".into(), primary), ("backup".into(), backup)],
+            policy(),
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap();
+        let expired = OpenContext {
+            deadline: Instant::now(),
+            route_id: None,
+        };
+        let error = group.open_tcp(target(), &expired).await.err().unwrap();
+        assert!(
+            matches!(error, TransportError::DeadlineExceeded { .. }),
+            "{error:?}"
+        );
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_policy_dials_the_target_itself() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (only, _) = Fake::new(Some(relay_error()));
+        let group = RelayGroup::new(
+            "fallback",
+            vec![("only".into(), only)],
+            policy(),
+            GroupFailurePolicy::Direct,
+        )
+        .unwrap();
+        let direct = Target::new("127.0.0.1", port).unwrap();
+        assert!(group.open_tcp(direct, &ctx()).await.is_ok());
+        assert!(listener.accept().await.is_ok());
+    }
+}

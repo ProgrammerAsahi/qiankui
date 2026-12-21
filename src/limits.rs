@@ -71,6 +71,8 @@ pub struct ClientLimits {
     pub max_inbound_connections: usize,
     /// Idle timeout for established streams.
     pub bridge_idle_timeout: Duration,
+    /// Overall budget for opening one upstream stream, across every relay attempted.
+    pub stream_open_timeout: Duration,
 }
 
 impl Default for ClientLimits {
@@ -78,6 +80,7 @@ impl Default for ClientLimits {
         Self {
             max_inbound_connections: 256,
             bridge_idle_timeout: DEFAULT_BRIDGE_IDLE_TIMEOUT,
+            stream_open_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -85,7 +88,11 @@ impl Default for ClientLimits {
 impl ClientLimits {
     pub fn validate(&self) -> Result<(), LimitsError> {
         check_count("max_inbound_connections", self.max_inbound_connections)?;
-        check_timeout(self.bridge_idle_timeout)
+        check_timeout(self.bridge_idle_timeout)?;
+        if self.stream_open_timeout.is_zero() {
+            return Err(LimitsError::InvalidOpenTimeout);
+        }
+        Ok(())
     }
 }
 
@@ -95,6 +102,8 @@ pub enum LimitsError {
     InvalidCount(&'static str),
     #[error("bridge idle timeout must be greater than zero")]
     InvalidTimeout,
+    #[error("stream open timeout must be greater than zero")]
+    InvalidOpenTimeout,
 }
 
 fn check_count(name: &'static str, value: usize) -> Result<(), LimitsError> {
