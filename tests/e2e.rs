@@ -16,6 +16,8 @@ use qiankui::{
     Target, TransportError,
     auth::Token,
     config::{InboundKind, Overrides, ResolvedConfig},
+    dns::{DnsListeners, DnsServer},
+    health::{HealthMonitor, HealthOptions, HealthPhase, Heartbeat},
     inbound::{DirectConnector, RoutedOpener, SelfListeners, TransparentHandler},
     limits::{ClientLimits, RelayLimits},
     policy::Policy,
@@ -2236,5 +2238,421 @@ group = "default"
     );
     let result = ResolvedConfig::from_toml_str(&insecure, None, &Overrides::default());
     assert_eq!(result.is_err(), cfg!(feature = "router"));
+    Ok(())
+}
+
+// ===== split DNS and health monitoring =====
+
+const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
+const TYPE_HTTPS: u16 = 65;
+
+fn dns_question(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&qtype.to_be_bytes());
+    query.extend_from_slice(&[0, 1]);
+    query
+}
+
+/// A UDP resolver that answers every question with `address` and counts the questions.
+async fn start_counting_dns(
+    address: [u8; 4],
+) -> anyhow::Result<(SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let listen = socket.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let task = tokio::spawn(async move {
+        let mut buffer = vec![0_u8; 4096];
+        while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Drop the EDNS record behind the question (name, type, and class).
+            let name = buffer[12..length].iter().position(|byte| *byte == 0);
+            let Some(question_end) = name.map(|end| 12 + end + 5) else {
+                continue;
+            };
+            buffer[10..12].fill(0);
+            let mut response = mock_answer(&buffer[..question_end]);
+            let end = response.len();
+            response[end - 4..].copy_from_slice(&address);
+            let _ = socket.send_to(&response, peer).await;
+        }
+    });
+    Ok((listen, hits, task))
+}
+
+/// Asks `server` over UDP and returns the response code and the answer's address, if any.
+async fn resolve_name(
+    server: SocketAddr,
+    name: &str,
+    qtype: u16,
+) -> anyhow::Result<(u8, Option<[u8; 4]>)> {
+    let query = dns_question(0x5151, name, qtype);
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    socket.connect(server).await?;
+    socket.send(&query).await?;
+    let mut buffer = vec![0_u8; 4096];
+    let length = timeout(STEP, socket.recv(&mut buffer)).await??;
+    let response = &buffer[..length];
+    anyhow::ensure!(length >= query.len(), "short response");
+    assert_eq!(response[..2], query[..2], "ID");
+    assert_eq!(response[12..query.len()], query[12..], "question");
+    let answers = u16::from_be_bytes([response[6], response[7]]);
+    let address = (answers > 0).then(|| response[length - 4..].try_into().unwrap());
+    Ok((response[3] & 0x0f, address))
+}
+
+/// Serves a relay on a port that an earlier relay may have used.
+async fn serve_config_on(
+    port: u16,
+    config: RelayConfig,
+) -> anyhow::Result<JoinHandle<std::io::Result<()>>> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    Ok(tokio::spawn(relay::serve(listener, Arc::new(config))))
+}
+
+#[tokio::test]
+async fn split_dns_never_leaks_proxied_names_to_domestic_resolvers() -> anyhow::Result<()> {
+    const LOCAL: [u8; 4] = [192, 168, 1, 9];
+    const DOMESTIC: [u8; 4] = [114, 114, 1, 1];
+    const REMOTE: [u8; 4] = [93, 184, 216, 34];
+    let pki = self_signed_pki()?;
+    let (local, local_hits, local_task) = start_counting_dns(LOCAL).await?;
+    let (domestic, domestic_hits, domestic_task) = start_counting_dns(DOMESTIC).await?;
+    let (remote, remote_hits, remote_task) = start_counting_dns(REMOTE).await?;
+    let relay_config = || anyhow::Ok(tls_relay_config(&pki, &[443])?.with_dns_upstream(remote));
+    let (relay_port, relay_task) = serve_config(relay_config()?).await?;
+
+    let config = ResolvedConfig::from_toml_str(
+        &format!(
+            r#"
+{}
+[[inbounds]]
+name = "lan"
+kind = "redirect"
+listen = "127.0.0.1:7892"
+group = "hk"
+
+[routing]
+direct_domains = ["cn.example"]
+reject_domains = ["ads.example"]
+
+[dns]
+listen = "127.0.0.1:0"
+local_upstream = "{local}"
+domestic_upstreams = ["{domestic}"]
+"#,
+            h2_relay_entry("hk", relay_port, &pki.certificate)
+        ),
+        None,
+        &Overrides::default(),
+    )?;
+    let spec = config.dns.as_ref().context("[dns] is configured")?;
+    let groups = config.build_groups(&SelectorPolicy::default())?;
+    let server = Arc::new(DnsServer::new(
+        spec.options.clone(),
+        config.build_router()?,
+        groups[&spec.relay_group].clone(),
+        None,
+    ));
+    let map = server.ip_map();
+    let listeners = DnsListeners::bind(&spec.listen).await?;
+    let address = listeners.local_addr()?;
+    let server_task = tokio::spawn(server.serve(listeners));
+    let hits = || {
+        [&local_hits, &domestic_hits, &remote_hits].map(|counter| counter.load(Ordering::SeqCst))
+    };
+
+    let answer = resolve_name(address, "printer.lan", TYPE_A).await?;
+    assert_eq!(answer, (0, Some(LOCAL)));
+    assert_eq!(hits(), [1, 0, 0]);
+
+    let answer = resolve_name(address, "cn.example", TYPE_A).await?;
+    assert_eq!(answer, (0, Some(DOMESTIC)));
+    assert_eq!(hits(), [1, 1, 0]);
+
+    const OVERSEAS: &str = "unknown-overseas.example";
+    let answer = resolve_name(address, OVERSEAS, TYPE_A).await?;
+    assert_eq!(answer, (0, Some(REMOTE)));
+    assert_eq!(hits(), [1, 1, 1]);
+
+    // Filtered types and rejected names are answered without asking anyone.
+    for qtype in [TYPE_AAAA, TYPE_HTTPS] {
+        assert_eq!(resolve_name(address, OVERSEAS, qtype).await?, (0, None));
+    }
+    assert_eq!(
+        resolve_name(address, "ads.example", TYPE_A).await?,
+        (3, None)
+    );
+    // Repeated questions are answered from the cache.
+    assert_eq!(
+        resolve_name(address, OVERSEAS, TYPE_A).await?,
+        (0, Some(REMOTE))
+    );
+    assert_eq!(hits(), [1, 1, 1]);
+
+    let named = |ip: [u8; 4]| map.lookup(ip.into()).map(|name| name.as_str().to_owned());
+    assert_eq!(named(REMOTE).as_deref(), Some(OVERSEAS));
+    assert_eq!(named(DOMESTIC).as_deref(), Some("cn.example"));
+
+    // While the relay is down, proxied names fail instead of leaking.
+    stop(relay_task).await;
+    let answer = resolve_name(address, "second.example", TYPE_A).await?;
+    assert_eq!(answer, (2, None), "SERVFAIL");
+    assert_eq!(hits(), [1, 1, 1]);
+
+    // The encrypted channel comes back by itself.
+    let relay_task = serve_config_on(relay_port, relay_config()?).await?;
+    let recovered = timeout(3 * STEP, async {
+        while resolve_name(address, "second.example", TYPE_A).await? != (0, Some(REMOTE)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    });
+    recovered.await.context("no recovery")??;
+    assert_eq!(hits()[1], 1, "domestic questions");
+
+    for task in [local_task, domestic_task, remote_task] {
+        task.abort();
+    }
+    stop(server_task).await;
+    stop(relay_task).await;
+    Ok(())
+}
+
+async fn wait_for_phase(monitor: &HealthMonitor, phase: HealthPhase) -> anyhow::Result<()> {
+    timeout(3 * STEP, async {
+        while monitor.phase() != phase {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("still {} instead of {phase}", monitor.phase()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_follows_the_relay() -> anyhow::Result<()> {
+    const INTERVAL: Duration = Duration::from_millis(50);
+    const RECOVER_THRESHOLD: u32 = 4;
+    let pki = self_signed_pki()?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[443])?).await?;
+    let group = group(vec![(
+        "hk",
+        Carrier::H2Stream(h2_transport(relay_port, &pki.certificate, 1)?),
+    )])?;
+    let inbound = TcpListener::bind("127.0.0.1:0").await?;
+    let beats = Arc::new(AtomicUsize::new(0));
+    let counter = beats.clone();
+    let monitor = HealthMonitor::start(
+        HealthOptions {
+            interval: INTERVAL,
+            probe_timeout: Duration::from_secs(2),
+            local_listeners: vec![inbound.local_addr()?],
+            fail_threshold: 3,
+            recover_threshold: RECOVER_THRESHOLD,
+            ..HealthOptions::default()
+        },
+        group,
+        tokio::runtime::Handle::current(),
+        Heartbeat::Callback(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })),
+        None,
+    )?;
+    let wait_for_beats = |target: usize| {
+        let beats = beats.clone();
+        timeout(STEP, async move {
+            while beats.load(Ordering::SeqCst) < target {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+
+    wait_for_phase(&monitor, HealthPhase::Healthy).await?;
+    wait_for_beats(3).await?;
+
+    stop(relay_task).await;
+    wait_for_phase(&monitor, HealthPhase::RelayDown).await?;
+    let stopped_at = beats.load(Ordering::SeqCst);
+    tokio::time::sleep(10 * INTERVAL).await;
+    assert_eq!(beats.load(Ordering::SeqCst), stopped_at);
+
+    // One success is not enough: the heartbeat waits for a stable relay.
+    let restarted = Instant::now();
+    let relay_task = serve_config_on(relay_port, tls_relay_config(&pki, &[443])?).await?;
+    wait_for_beats(stopped_at + 1).await?;
+    assert!(restarted.elapsed() >= INTERVAL * (RECOVER_THRESHOLD - 1));
+    wait_for_phase(&monitor, HealthPhase::Healthy).await?;
+    wait_for_beats(stopped_at + 3).await?;
+
+    tokio::task::spawn_blocking(|| monitor.stop()).await?;
+    stop(relay_task).await;
+    Ok(())
+}
+
+/// Runs the real binary: DNS, health, heartbeat command, `SIGHUP`, and `SIGTERM`.
+#[cfg(unix)]
+#[tokio::test]
+async fn client_binary_reloads_rules_and_stops_cleanly() -> anyhow::Result<()> {
+    use qiankui::status::{StatusSnapshot, read_snapshot};
+    use std::io::BufRead as _;
+
+    const REMOTE: [u8; 4] = [93, 184, 216, 34];
+    const DOMESTIC: [u8; 4] = [114, 114, 1, 1];
+
+    struct Client(std::process::Child);
+    impl Client {
+        fn signal(&self, name: &str) -> anyhow::Result<()> {
+            let status = std::process::Command::new("kill")
+                .args([name, &self.0.id().to_string()])
+                .status()?;
+            anyhow::ensure!(status.success(), "kill {name} failed");
+            Ok(())
+        }
+    }
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let pki = self_signed_pki()?;
+    let (domestic, _, domestic_task) = start_counting_dns(DOMESTIC).await?;
+    let (remote, _, remote_task) = start_counting_dns(REMOTE).await?;
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[443])?.with_dns_upstream(remote)).await?;
+    let directory = tempfile::tempdir()?;
+    let path = |name: &str| directory.path().join(name);
+    std::fs::write(path("domains.txt"), "cn.example\n")?;
+    std::fs::write(
+        path("config.toml"),
+        format!(
+            r#"
+{}
+[[inbounds]]
+name = "socks"
+listen = "127.0.0.1:0"
+group = "hk"
+
+[routing]
+direct_domain_file = "domains.txt"
+
+[dns]
+listen = "127.0.0.1:0"
+domestic_upstreams = ["{domestic}"]
+
+[health]
+interval_ms = 100
+probe_timeout_ms = 2000
+heartbeat_command = ["touch", "{}"]
+"#,
+            h2_relay_entry("hk", relay_port, &pki.certificate),
+            path("heartbeat").display()
+        ),
+    )?;
+    let mut client = Client(
+        std::process::Command::new(env!("CARGO_BIN_EXE_qiankui"))
+            .arg("--config")
+            .arg(path("config.toml"))
+            .arg("--status-file")
+            .arg(path("status.toml"))
+            .env_remove("QIANKUI_TOKEN")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    // The client announces the port it got; the pipe stays open until it has stopped.
+    let output = client.0.stdout.take().context("stdout is piped")?;
+    let announced = tokio::task::spawn_blocking(move || {
+        let mut lines = std::io::BufReader::new(output).lines();
+        let address = lines.by_ref().map_while(Result::ok).find_map(|line| {
+            let rest = line.strip_prefix("Qiankui dns listening on ")?;
+            rest.split(' ').next()?.parse::<SocketAddr>().ok()
+        });
+        (address, lines)
+    });
+    let (dns_address, _output) = timeout(STEP, announced).await??;
+    let dns_address = dns_address.context("the client did not start its DNS server")?;
+    let status_matches = async |expected: &dyn Fn(&StatusSnapshot) -> bool| {
+        timeout(3 * STEP, async {
+            loop {
+                if let Ok(snapshot) = read_snapshot(&path("status.toml"))
+                    && expected(&snapshot)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    };
+    let logged = |text: &'static str| {
+        move |snapshot: &StatusSnapshot| {
+            snapshot
+                .recent_events
+                .iter()
+                .any(|event| event.message.contains(text))
+        }
+    };
+
+    timeout(STEP, async {
+        while !path("heartbeat").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("no heartbeat")?;
+    assert_eq!(
+        resolve_name(dns_address, "cn.example", TYPE_A).await?,
+        (0, Some(DOMESTIC))
+    );
+    assert_eq!(
+        resolve_name(dns_address, "new.example", TYPE_A).await?,
+        (0, Some(REMOTE))
+    );
+
+    // A broken file keeps the current rules; a good one replaces them.
+    std::fs::write(path("domains.txt"), "not a domain!\n")?;
+    client.signal("-HUP")?;
+    status_matches(&logged("reload failed, keeping the current rules"))
+        .await
+        .context("the failed reload is not reported")?;
+    std::fs::write(path("domains.txt"), "cn.example\nnew.example\n")?;
+    client.signal("-HUP")?;
+    status_matches(&logged("reloaded routing table"))
+        .await
+        .context("the reload is not reported")?;
+    assert_eq!(
+        resolve_name(dns_address, "new.example", TYPE_A).await?,
+        (0, Some(DOMESTIC))
+    );
+    status_matches(&|snapshot| snapshot.health_phase == Some(HealthPhase::Healthy))
+        .await
+        .context("the status does not show the health phase")?;
+
+    client.signal("-TERM")?;
+    let exit = timeout(STEP, async {
+        loop {
+            if let Some(status) = client.0.try_wait()? {
+                break anyhow::Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the client did not stop")??;
+    assert!(exit.success(), "{exit}");
+    assert!(!read_snapshot(&path("status.toml"))?.running);
+
+    domestic_task.abort();
+    remote_task.abort();
+    stop(relay_task).await;
     Ok(())
 }

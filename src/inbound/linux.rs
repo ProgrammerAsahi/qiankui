@@ -194,7 +194,14 @@ where
         let original = match original.and_then(|address| handler.check_destination(address)) {
             Ok(address) => address,
             Err(error) => {
-                handler.warn_once(&format!("refused a connection from {peer}: {error}"));
+                // This machine connecting to the listener itself is a health check, not a
+                // broken firewall rule.
+                let own = stream
+                    .local_addr()
+                    .is_ok_and(|local| local.ip() == peer.ip());
+                if !own {
+                    handler.warn_once(&format!("refused a connection from {peer}: {error}"));
+                }
                 continue;
             }
         };

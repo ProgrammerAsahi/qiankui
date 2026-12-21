@@ -16,7 +16,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, sleep, timeout_at},
+};
 
 use crate::{
     Target,
@@ -579,6 +582,99 @@ impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
                     }
                 })),
         }
+    }
+}
+
+impl RelayGroup {
+    /// Whether any member can carry `cmd = DNS` streams.
+    pub fn supports_dns(&self) -> bool {
+        self.members
+            .iter()
+            .any(|member| matches!(member.opener, Carrier::H2Stream(_)))
+    }
+
+    /// Opens a DNS stream through the first available `h2-stream` member.
+    ///
+    /// Each member gets an equal share of the time left, so an unresponsive primary does
+    /// not keep its backup from being tried. [`GroupFailurePolicy::Direct`] never
+    /// applies: a DNS query has no direct equivalent that would keep it private.
+    pub async fn open_dns(&self, ctx: &OpenContext) -> Result<BoxedStream, TransportError> {
+        let candidates: Vec<_> = self
+            .plan(Instant::now())
+            .into_iter()
+            .filter_map(|index| match &self.members[index].opener {
+                Carrier::H2Stream(transport) => Some((&self.members[index], transport)),
+                Carrier::H1Connect(_) => None,
+            })
+            .collect();
+        let mut last_error = None;
+        for (tried, (member, transport)) in candidates.iter().enumerate() {
+            let Some(admission) = member.tracker().try_admit(&self.policy, Instant::now()) else {
+                continue;
+            };
+            let attempt = Attempt {
+                member,
+                policy: &self.policy,
+                admission: Some(admission),
+            };
+            let share = ctx.remaining() / (candidates.len() - tried) as u32;
+            let member_ctx = OpenContext {
+                deadline: Instant::now() + share,
+                ..ctx.clone()
+            };
+            match transport.open_dns_detailed(&member_ctx).await {
+                Ok(stream) => {
+                    attempt.succeeded();
+                    return Ok(stream);
+                }
+                Err(OpenError {
+                    error,
+                    session_epoch,
+                }) => {
+                    attempt.failed(&error, session_epoch);
+                    // An older relay without DNS support does not rule out the next one.
+                    if !error.is_retryable_before_data()
+                        && !matches!(error, TransportError::UnsupportedCapability(_))
+                    {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| self.unavailable()))
+    }
+
+    /// Checks end to end that at least one member that new streams may use right now
+    /// answers. Never affects the circuit breakers.
+    ///
+    /// Members are probed in priority order with a staggered start, so an unresponsive
+    /// primary leaves enough time for its backup.
+    pub async fn probe(&self, ctx: &OpenContext) -> Result<Duration, TransportError> {
+        let candidates = self.plan(Instant::now());
+        let stagger = ctx.remaining() / (candidates.len() as u32 + 1);
+        let mut attempts = JoinSet::new();
+        for (position, index) in candidates.into_iter().enumerate() {
+            let carrier = self.members[index].opener.clone();
+            let ctx = ctx.clone();
+            attempts.spawn(async move {
+                sleep(stagger * position as u32).await;
+                carrier.probe(&ctx).await
+            });
+        }
+        let mut last_error = None;
+        while let Some(finished) = attempts.join_next().await {
+            match finished {
+                Ok(Ok(elapsed)) => return Ok(elapsed),
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => last_error = Some(TransportError::Cancelled),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| self.unavailable()))
+    }
+
+    fn unavailable(&self) -> TransportError {
+        TransportError::RelayConnectFailed(format!("no relay in group {} is available", self.name))
     }
 }
 

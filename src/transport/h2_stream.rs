@@ -403,10 +403,14 @@ impl H2StreamTransport {
     /// Opens a `cmd = DNS` stream that carries length-prefixed DNS messages
     /// (see [`crate::protocol::write_dns_frame`] and [`crate::protocol::read_dns_frame`]).
     pub async fn open_dns(&self, ctx: &OpenContext) -> Result<BoxedStream, TransportError> {
-        let stream = self
-            .open(&Command::Dns, ctx, false, STATUS_STAGE)
+        self.open_dns_detailed(ctx)
             .await
-            .map_err(|failure| failure.error)?;
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::open_dns`], but a failure also names the session it belongs to.
+    pub async fn open_dns_detailed(&self, ctx: &OpenContext) -> Result<BoxedStream, OpenError> {
+        let stream = self.open(&Command::Dns, ctx, false, STATUS_STAGE).await?;
         Ok(Box::new(stream))
     }
 

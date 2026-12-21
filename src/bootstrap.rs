@@ -427,7 +427,8 @@ async fn query_server(
     }))
 }
 
-fn random_id() -> u16 {
+/// An unpredictable DNS message ID.
+pub(crate) fn random_id() -> u16 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));

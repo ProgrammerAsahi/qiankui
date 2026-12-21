@@ -4,9 +4,13 @@
 
 > Hidden ways converge; different paths reach the same destination.
 
-Qiankui is a small, self-hosted private networking relay written in Rust. A local client accepts SOCKS5 connections, forwards each TCP stream through TLS 1.3 and HTTP `CONNECT`, and asks a remote relay to connect to the destination after authenticating the client.
+Qiankui is a small, modular, self-hosted private networking relay written in Rust. It supports both desktop SOCKS5 usage and Linux transparent router gateway deployment (`REDIRECT` / `TPROXY`), multiplexing TCP streams and encrypted DNS queries (`cmd=DNS`) over HTTP/2 (`h2-stream`) or legacy HTTP/1.1 `CONNECT` with standard TLS 1.3 and replaceable transports.
 
-Version 0.1.0 deliberately keeps the system small and inspectable. It supports TCP, one TLS connection per proxied stream, a single bearer token, and a replaceable transport boundary. It does not yet provide UDP, TUN, system-wide routing, PAC rules, multiplexing, or a control plane.
+Highlights:
+- **Pluggable transports without custom cryptography**: `h2-stream` multiplexed full-duplex carrier (designed for a real Caddy HTTPS front door on port `443` or standalone TLS) plus legacy `h1-connect`.
+- **Multi-relay groups & circuit-breaker failover**: per-group health tracking, session-epoch fault deduplication, and strict isolation for fixed-region exits.
+- **Router gateway ready**: lean static `musl` router builds (`< 10 MiB`), compact CIDR/domain split routing, TLS SNI / HTTP Host sniffing, strict non-leaking split-horizon DNS, `SIGHUP` hot reload, and kernel-enforced fail-open scripts for Asuswrt-Merlin ([Router guide](docs/ROUTER.md)).
+- **Hardened security boundaries**: multi-credential constant-time authentication, zero-RTT disabled, layered concurrency limits, and default SSRF/private-address egress protection.
 
 ## Architecture
 
@@ -175,8 +179,10 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 
 Qiankui does not depend on a specific cloud provider. The repository contains two deployment paths:
 
-- A conventional Linux host with a systemd unit: [Deployment guide](docs/DEPLOYMENT.md)
+- A conventional Linux host with Caddy front-door (`--h2c`) or standalone systemd TLS: [Deployment guide](docs/DEPLOYMENT.md)
 - Multi-region Azure Container Apps with shared ACR, Key Vault, managed identities, and GitHub OIDC: [Azure guide](docs/AZURE.md)
+- Linux / Asuswrt-Merlin transparent router gateway with split DNS and kernel fail-open: [Router guide](docs/ROUTER.md)
+- Wire protocol specification (`v2` `h2-stream`, `cmd=TCP/DNS/PING`): [Protocol specification](docs/PROTOCOL.md)
 
 The Azure layout builds the relay image once, then deploys it to every configured region. Shared resources live in `qiankui-shared`; regional resources use `qiankui-<region>` and `qiankui-infra-<region>` naming.
 
@@ -225,11 +231,14 @@ The name **Qiankui (潜逵)** comes from Guo Pu's *Rhapsody on the Yangtze* (《
 
 ## Roadmap
 
-1. Harden resource bounds, multi-credential rotation, structured error taxonomy, and explicit multi-relay groups (`v0.2` M1).
-2. Add HTTP/2 multiplexed transport (`h2-stream`), dedicated encrypted DNS stream (`cmd=DNS`), Caddy reverse-proxy front-door integration, and cross-architecture musl builds (`v0.2` M2; see [Protocol specification](docs/PROTOCOL.md)).
-3. Add Linux transparent router gateway (`REDIRECT`/`TPROXY`), lightweight CIDR/domain split routing, anti-pollution split DNS, and kernel-enforced fail-open circuit breaker (`v0.3`).
-4. **To-Do (`v0.4+`)**: Add native datagram transport (HTTP/3 / MASQUE) and general UDP proxying (for real-time voice, calls, and gaming), plus optional WebSocket/CDN carrier and traffic padding without inventing custom cryptography.
-5. Add graphical desktop clients and richer multi-node orchestration after the core gateway is mature.
+- **Completed (`v0.2` / `v0.3` core)**:
+  - Layered concurrency limits, strongly-typed targets, multi-credential rotation, structured errors, independent bootstrap DNS, and per-group circuit-breaker failover.
+  - HTTP/2 multiplexed `h2-stream` carrier, dedicated encrypted `cmd=DNS` & `cmd=PING` streams, Caddy `h2c` front-door templates, `SIGHUP` certificate & rule hot reload, `qiankui status` observability, and `x86_64`/`aarch64` static `musl` CI & release artifacts.
+  - Linux transparent router gateway (`REDIRECT`/`TPROXY`), compact CIDR/domain split routing, TLS SNI / HTTP Host sniffer, strict non-leaking split-horizon DNS, independent OS health thread, and Asuswrt-Merlin fail-open scripts.
+- **To-Do (`v0.4+`)**:
+  - Native datagram transport (HTTP/3 / MASQUE) and general UDP proxying (for real-time voice, calls, and gaming) without inventing custom cryptography.
+  - Optional WebSocket / CDN carrier and stream-start traffic padding.
+  - Graphical desktop clients and richer multi-node orchestration.
 
 ## License
 

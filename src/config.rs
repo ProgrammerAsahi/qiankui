@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -15,9 +15,12 @@ use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::{
+    DomainName,
     auth::Token,
     bootstrap::{BootstrapOptions, BootstrapResolver},
+    dns::{self, DnsOptions},
     error::TransportError,
+    health,
     routing::{
         CidrTable, DomainRuleSet, DomainRuleSetBuilder, IpCidr, RouteAction, Router, RoutingTable,
         SourceRule, read_rule_file,
@@ -39,6 +42,23 @@ const MAX_SNIFF_TIMEOUT_MS: u64 = 10_000;
 /// How often relay host names are resolved again to keep relay traffic direct.
 const RELAY_ADDRESS_REFRESH: Duration = Duration::from_secs(300);
 const RELAY_ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DNS_CACHE_ENTRIES: usize = 1_000_000;
+const MAX_DNS_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MIN_HEALTH_MS: u64 = 100;
+const MAX_HEALTH_INTERVAL_MS: u64 = 60_000;
+const MAX_HEALTH_TIMEOUT_MS: u64 = 30_000;
+const MAX_HEALTH_THRESHOLD: u32 = 1_000;
+/// Well-known public resolvers in mainland China and elsewhere. A reloaded address list
+/// must agree with the running one about them, or it is most likely the wrong file.
+const RELOAD_SENTINELS: [IpAddr; 4] = [
+    IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)),
+    IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+];
+/// A running list with at least this many entries may not lose more than half of them in
+/// one reload.
+const RELOAD_SHRINK_FLOOR: usize = 100;
 /// Schema version written by this build. Unknown fields are ignored on load so an older
 /// binary can still read a config written by a newer one.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -493,6 +513,11 @@ impl RoutingSpec {
         Ok(builder)
     }
 
+    /// Whether anything can be reloaded without a restart.
+    pub fn has_rule_files(&self) -> bool {
+        self.direct_cidr_file.is_some() || self.direct_domain_file.is_some()
+    }
+
     fn validate(&self, group_names: &HashSet<&str>) -> anyhow::Result<()> {
         for rule in &self.rules {
             if let RouteAction::Group(group) = &rule.action
@@ -548,6 +573,180 @@ impl RoutingSpec {
     }
 }
 
+/// The `[dns]` section.
+#[derive(Clone, Debug)]
+pub struct DnsSpec {
+    pub listen: String,
+    /// The group whose `h2-stream` relays resolve proxied names.
+    pub relay_group: String,
+    pub options: DnsOptions,
+}
+
+impl DnsSpec {
+    fn resolve(raw: RawDns, default_group: &str, mark: Option<u32>) -> anyhow::Result<Self> {
+        let defaults = DnsOptions::new(raw.domestic_upstreams);
+        let local_domains = raw
+            .local_domains
+            .iter()
+            .map(|name| {
+                DomainName::parse(name.strip_prefix('.').unwrap_or(name))
+                    .with_context(|| format!("local_domains entry {name:?}"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
+            listen: raw.listen.unwrap_or_else(|| dns::DEFAULT_LISTEN.to_owned()),
+            relay_group: raw.relay_group.unwrap_or_else(|| default_group.to_owned()),
+            options: DnsOptions {
+                local_upstream: raw.local_upstream.unwrap_or(defaults.local_upstream),
+                local_domains,
+                filter_aaaa_for_proxy: raw
+                    .filter_aaaa_for_proxy
+                    .unwrap_or(defaults.filter_aaaa_for_proxy),
+                filter_https_rr_for_proxy: raw
+                    .filter_https_rr_for_proxy
+                    .unwrap_or(defaults.filter_https_rr_for_proxy),
+                cache_max_entries: raw.cache_max_entries.unwrap_or(defaults.cache_max_entries),
+                cache_max_bytes: raw.cache_max_bytes.unwrap_or(defaults.cache_max_bytes),
+                outbound_mark: mark,
+                ..defaults
+            },
+        })
+    }
+
+    fn validate(&self, config: &ResolvedConfig) -> anyhow::Result<()> {
+        validate_listen(&self.listen)?;
+        let options = &self.options;
+        if options.domestic_upstreams.is_empty() {
+            bail!("domestic_upstreams must list at least one DNS server");
+        }
+        let upstreams = || {
+            options
+                .domestic_upstreams
+                .iter()
+                .chain([&options.local_upstream])
+        };
+        if upstreams().any(|upstream| upstream.port() == 0) {
+            bail!("DNS servers need a port, such as 192.0.2.1:53");
+        }
+        if let Ok(listen) = self.listen.parse::<SocketAddr>()
+            && let Some(upstream) = upstreams().find(|upstream| {
+                upstream.port() == listen.port()
+                    && (upstream.ip() == listen.ip()
+                        || (listen.ip().is_unspecified() && upstream.ip().is_loopback()))
+            })
+        {
+            bail!("upstream {upstream} is this DNS server itself");
+        }
+        if let Some(inbound) = config.inbounds.iter().find(|inbound| {
+            !is_ephemeral(&self.listen) && inbound.listen.eq_ignore_ascii_case(&self.listen)
+        }) {
+            bail!(
+                "listen address {} is already used by inbound {}",
+                self.listen,
+                inbound.name
+            );
+        }
+        for (field, value, max) in [
+            (
+                "cache_max_entries",
+                options.cache_max_entries,
+                MAX_DNS_CACHE_ENTRIES,
+            ),
+            (
+                "cache_max_bytes",
+                options.cache_max_bytes,
+                MAX_DNS_CACHE_BYTES,
+            ),
+        ] {
+            if !(1..=max).contains(&value) {
+                bail!("{field} must be between 1 and {max}");
+            }
+        }
+        let group = config
+            .group(&self.relay_group)
+            .with_context(|| format!("relay_group {} is not defined", self.relay_group))?;
+        let encrypted = group
+            .members
+            .iter()
+            .filter_map(|member| config.relay(member))
+            .any(|relay| relay.transport == TransportKind::H2Stream);
+        if !encrypted {
+            bail!(
+                "relay_group {} needs at least one relay with transport = \"h2-stream\"",
+                self.relay_group
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The `[health]` section.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HealthSpec {
+    pub interval: Duration,
+    pub probe_timeout: Duration,
+    pub wan_check_addr: Option<SocketAddr>,
+    /// The group whose relays are probed.
+    pub relay_group: String,
+    pub fail_threshold: u32,
+    pub recover_threshold: u32,
+    /// Program and arguments run after every round of checks that finds the client
+    /// healthy.
+    pub heartbeat_command: Option<Vec<String>>,
+}
+
+impl HealthSpec {
+    fn resolve(raw: RawHealth, default_group: &str) -> Self {
+        let millis = |value: Option<u64>, default| value.map_or(default, Duration::from_millis);
+        Self {
+            interval: millis(raw.interval_ms, health::DEFAULT_INTERVAL),
+            probe_timeout: millis(raw.probe_timeout_ms, health::DEFAULT_PROBE_TIMEOUT),
+            wan_check_addr: raw.wan_check_addr,
+            relay_group: raw.relay_group.unwrap_or_else(|| default_group.to_owned()),
+            fail_threshold: raw.fail_threshold.unwrap_or(health::DEFAULT_FAIL_THRESHOLD),
+            recover_threshold: raw
+                .recover_threshold
+                .unwrap_or(health::DEFAULT_RECOVER_THRESHOLD),
+            heartbeat_command: raw.heartbeat_command,
+        }
+    }
+
+    fn validate(&self, group_names: &HashSet<&str>) -> anyhow::Result<()> {
+        for (field, value, max) in [
+            ("interval_ms", self.interval, MAX_HEALTH_INTERVAL_MS),
+            (
+                "probe_timeout_ms",
+                self.probe_timeout,
+                MAX_HEALTH_TIMEOUT_MS,
+            ),
+        ] {
+            if !(u128::from(MIN_HEALTH_MS)..=u128::from(max)).contains(&value.as_millis()) {
+                bail!("{field} must be between {MIN_HEALTH_MS} and {max}");
+            }
+        }
+        for (field, value) in [
+            ("fail_threshold", self.fail_threshold),
+            ("recover_threshold", self.recover_threshold),
+        ] {
+            if !(1..=MAX_HEALTH_THRESHOLD).contains(&value) {
+                bail!("{field} must be between 1 and {MAX_HEALTH_THRESHOLD}");
+            }
+        }
+        if self.wan_check_addr.is_some_and(|addr| addr.port() == 0) {
+            bail!("wan_check_addr needs a port, such as 192.0.2.1:443");
+        }
+        if !group_names.contains(self.relay_group.as_str()) {
+            bail!("relay_group {} is not defined", self.relay_group);
+        }
+        if let Some(command) = &self.heartbeat_command
+            && command.first().is_none_or(|program| program.is_empty())
+        {
+            bail!("heartbeat_command must name a program");
+        }
+        Ok(())
+    }
+}
+
 fn resolve_rule(raw: RawRule) -> anyhow::Result<RuleSpec> {
     let matches = match (raw.source_cidr, raw.domain) {
         (Some(cidr), None) => RuleMatch::Source(cidr.parse()?),
@@ -573,6 +772,10 @@ pub struct ResolvedConfig {
     /// `None` when there is no `[routing]` section; SOCKS5 inbounds then relay
     /// everything.
     pub routing: Option<RoutingSpec>,
+    /// `None` when there is no `[dns]` section; no DNS server runs then.
+    pub dns: Option<DnsSpec>,
+    /// `None` when there is no `[health]` section; no monitor runs then.
+    pub health: Option<HealthSpec>,
 }
 
 #[derive(Default, Deserialize)]
@@ -591,6 +794,34 @@ struct RawConfig {
     #[serde(default)]
     inbounds: Vec<RawInbound>,
     routing: Option<RawRouting>,
+    dns: Option<RawDns>,
+    health: Option<RawHealth>,
+}
+
+#[derive(Deserialize)]
+struct RawDns {
+    listen: Option<String>,
+    local_upstream: Option<SocketAddr>,
+    #[serde(default)]
+    local_domains: Vec<String>,
+    #[serde(default)]
+    domestic_upstreams: Vec<SocketAddr>,
+    relay_group: Option<String>,
+    filter_aaaa_for_proxy: Option<bool>,
+    filter_https_rr_for_proxy: Option<bool>,
+    cache_max_entries: Option<usize>,
+    cache_max_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RawHealth {
+    interval_ms: Option<u64>,
+    probe_timeout_ms: Option<u64>,
+    wan_check_addr: Option<SocketAddr>,
+    relay_group: Option<String>,
+    fail_threshold: Option<u32>,
+    recover_threshold: Option<u32>,
+    heartbeat_command: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -698,6 +929,7 @@ impl ResolvedConfig {
             .map(|routing| RoutingSpec::resolve(routing, base_dir))
             .transpose()
             .context("[routing]")?;
+        let (dns, health) = (raw.dns.take(), raw.health.take());
         let structured =
             !raw.relays.is_empty() || !raw.groups.is_empty() || !raw.inbounds.is_empty();
         let mut config = if structured {
@@ -711,6 +943,15 @@ impl ResolvedConfig {
             }
         }
         config.routing = routing;
+        // `--group` turns the client into a plain SOCKS5 proxy for one group.
+        if overrides.group.is_none() {
+            let default_group = config.default_group().to_owned();
+            config.dns = dns
+                .map(|dns| DnsSpec::resolve(dns, &default_group, config.outbound_mark()))
+                .transpose()
+                .context("[dns]")?;
+            config.health = health.map(|health| HealthSpec::resolve(health, &default_group));
+        }
         config.apply_inbound_overrides(overrides)?;
         config.validate()?;
         Ok(config)
@@ -786,6 +1027,8 @@ impl ResolvedConfig {
                 DEFAULT_NAME,
             )],
             routing: None,
+            dns: None,
+            health: None,
         })
     }
 
@@ -865,6 +1108,8 @@ impl ResolvedConfig {
             groups,
             inbounds,
             routing: None,
+            dns: None,
+            health: None,
         })
     }
 
@@ -893,6 +1138,13 @@ impl ResolvedConfig {
             }
         }
         Ok(())
+    }
+
+    /// The group used where the config names none: `default`, or else the first one.
+    fn default_group(&self) -> &str {
+        self.group(DEFAULT_NAME)
+            .or(self.groups.first())
+            .map_or(DEFAULT_NAME, |group| &group.name)
     }
 
     pub fn relay(&self, name: &str) -> Option<&RelaySpec> {
@@ -1047,8 +1299,9 @@ impl ResolvedConfig {
                     inbound.name
                 );
             }
-            let ephemeral = inbound.listen.rsplit(':').next() == Some("0");
-            if !ephemeral && !listens.insert(inbound.listen.to_ascii_lowercase()) {
+            if !is_ephemeral(&inbound.listen)
+                && !listens.insert(inbound.listen.to_ascii_lowercase())
+            {
                 bail!(
                     "listen address {} is used by more than one inbound",
                     inbound.listen
@@ -1057,6 +1310,12 @@ impl ResolvedConfig {
         }
         if let Some(routing) = &self.routing {
             routing.validate(&group_names).context("[routing]")?;
+        }
+        if let Some(dns) = &self.dns {
+            dns.validate(self).context("[dns]")?;
+        }
+        if let Some(health) = &self.health {
+            health.validate(&group_names).context("[health]")?;
         }
         Ok(())
     }
@@ -1068,11 +1327,12 @@ impl ResolvedConfig {
             .and_then(|routing| routing.outbound_mark)
     }
 
-    /// Whether any inbound needs a [`Router`].
+    /// Whether any inbound or the DNS server needs a [`Router`].
     ///
     /// Without a `[routing]` section, SOCKS5 inbounds use their group for everything.
     pub fn uses_routing(&self) -> bool {
         self.routing.is_some()
+            || self.dns.is_some()
             || self
                 .inbounds
                 .iter()
@@ -1081,6 +1341,49 @@ impl ResolvedConfig {
 
     /// Loads the rule files and builds the router shared by every routed inbound.
     pub fn build_router(&self) -> anyhow::Result<Router> {
+        self.build_table().map(Router::new)
+    }
+
+    /// Reads the rule files again and replaces the table in `router`, all or nothing.
+    ///
+    /// On any error, including files that parse but look truncated or mixed up compared
+    /// with the running table, `router` keeps its current table. Relay addresses found so
+    /// far are kept, so this must not run concurrently with a change to them, such as
+    /// [`Self::track_relay_addresses`] on another thread.
+    pub fn reload_router(&self, router: &Router) -> anyhow::Result<()> {
+        let current = router.snapshot();
+        let table = self
+            .build_table()?
+            .with_relay_ips(current.relay_ips().iter().copied());
+        if let Some(routing) = &self.routing {
+            if let Some(path) = &routing.direct_cidr_file {
+                let (inside, outside): (Vec<_>, Vec<_>) = RELOAD_SENTINELS
+                    .into_iter()
+                    .partition(|ip| current.direct_cidrs().contains(*ip));
+                let required = minimum_after_reload(current.direct_cidrs().len());
+                table
+                    .direct_cidrs()
+                    .validate_sentinels(&inside, &outside, required)
+                    .with_context(|| format!("direct_cidr_file {}", path.display()))?;
+            }
+            if let Some(path) = &routing.direct_domain_file {
+                let inline = routing.inline_domains()?.build().len();
+                let listed = |table: &RoutingTable| table.domains().len().saturating_sub(inline);
+                let (found, before) = (listed(&table), listed(&current));
+                let required = minimum_after_reload(before).min(before);
+                if found < required {
+                    bail!(
+                        "direct_domain_file {}: found {found} rules, expected at least {required}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        router.reload(table);
+        Ok(())
+    }
+
+    fn build_table(&self) -> anyhow::Result<RoutingTable> {
         let mut table = RoutingTable::new(DEFAULT_NAME)
             .with_relay_ips(self.relays.iter().flat_map(RelaySpec::fixed_ips));
         for inbound in &self.inbounds {
@@ -1103,7 +1406,7 @@ impl ResolvedConfig {
                 .with_domains(routing.load_domains().context("[routing]")?)
                 .with_direct_cidrs(routing.load_direct_cidrs().context("[routing]")?);
         }
-        Ok(Router::new(table))
+        Ok(table)
     }
 
     /// Keeps the relay addresses in `router` current for relays configured by host
@@ -1307,6 +1610,42 @@ impl ResolvedConfig {
                 let _ = writeln!(out, "  Outbound mark: {mark:#x}");
             }
         }
+        if let Some(dns) = &self.dns {
+            let options = &dns.options;
+            let _ = writeln!(out, "DNS:");
+            let _ = writeln!(out, "  Listen: {}", dns.listen);
+            let _ = writeln!(out, "  Local names: {}", options.local_upstream);
+            if !options.local_domains.is_empty() {
+                let names: Vec<_> = options
+                    .local_domains
+                    .iter()
+                    .map(DomainName::as_str)
+                    .collect();
+                let _ = writeln!(out, "  Extra local domains: {}", names.join(", "));
+            }
+            let _ = writeln!(
+                out,
+                "  Direct names: {}",
+                join_addrs(&options.domestic_upstreams)
+            );
+            let _ = writeln!(out, "  Other names: encrypted, group {}", dns.relay_group);
+        }
+        if let Some(health) = &self.health {
+            let _ = writeln!(
+                out,
+                "Health: group {} every {} ms (down after {} failures, up after {} successes)",
+                health.relay_group,
+                health.interval.as_millis(),
+                health.fail_threshold,
+                health.recover_threshold
+            );
+            if let Some(address) = health.wan_check_addr {
+                let _ = writeln!(out, "  WAN check: {address}");
+            }
+            if let Some(program) = health.heartbeat_command.as_ref().and_then(|c| c.first()) {
+                let _ = writeln!(out, "  Heartbeat command: {program}");
+            }
+        }
         out
     }
 }
@@ -1427,6 +1766,19 @@ fn validate_listen(listen: &str) -> anyhow::Result<()> {
         bail!("listen address is invalid");
     }
     Ok(())
+}
+
+fn is_ephemeral(listen: &str) -> bool {
+    listen.ends_with(":0")
+}
+
+/// How many entries a list that has `current` ones must keep to be reloaded.
+fn minimum_after_reload(current: usize) -> usize {
+    if current >= RELOAD_SHRINK_FLOOR {
+        current / 2
+    } else {
+        1
+    }
 }
 
 fn join_addrs(addrs: &[SocketAddr]) -> String {
@@ -2301,6 +2653,249 @@ action = "group:us"
         assert!(config.legacy && config.uses_routing());
         let relay_ip: IpAddr = "203.0.113.9".parse()?;
         assert_eq!(config.build_router()?.snapshot().relay_ips(), [relay_ip]);
+        Ok(())
+    }
+
+    /// A config whose groups are `web` (h1 only) and `main` (with an h2-stream relay).
+    fn gateway_config(sections: &str) -> String {
+        format!(
+            "[[relays]]\nname = \"a\"\nendpoint = \"https://a.example\"\ntoken = \"{TOKEN_A}\"\n\
+             [[relays]]\nname = \"b\"\ntransport = \"h2-stream\"\nendpoint = \"https://b.example\"\n\
+             token = \"{TOKEN_B}\"\n\
+             [[groups]]\nname = \"web\"\nmembers = [\"a\"]\n\
+             [[groups]]\nname = \"main\"\nmembers = [\"a\", \"b\"]\n\
+             [[inbounds]]\nname = \"lan\"\nlisten = \"127.0.0.1:1080\"\ngroup = \"main\"\n\
+             {sections}"
+        )
+    }
+
+    #[test]
+    fn dns_and_health_sections_have_working_defaults() -> anyhow::Result<()> {
+        let config = resolve(
+            &gateway_config(
+                "[dns]\ndomestic_upstreams = [\"192.0.2.53:53\"]\nrelay_group = \"main\"\n[health]\n",
+            ),
+            &Overrides::default(),
+        )?;
+        assert!(config.uses_routing() && config.routing.is_none());
+        let dns = config.dns.as_ref().unwrap();
+        assert_eq!(dns.listen, "127.0.0.1:5354");
+        assert_eq!(dns.options.local_upstream, "127.0.0.1:53".parse()?);
+        assert!(dns.options.filter_aaaa_for_proxy && dns.options.filter_https_rr_for_proxy);
+        assert_eq!(dns.options.cache_max_entries, 2048);
+        assert_eq!(dns.options.cache_max_bytes, 1_048_576);
+        assert_eq!(
+            config.health,
+            Some(HealthSpec {
+                interval: Duration::from_millis(5_000),
+                probe_timeout: Duration::from_millis(3_000),
+                wan_check_addr: None,
+                relay_group: "web".to_owned(),
+                fail_threshold: 6,
+                recover_threshold: 12,
+                heartbeat_command: None,
+            })
+        );
+
+        let without = resolve(&gateway_config(""), &Overrides::default())?;
+        assert!(without.dns.is_none() && without.health.is_none());
+        assert!(!without.uses_routing());
+        Ok(())
+    }
+
+    #[test]
+    fn dns_and_health_sections_accept_every_field() -> anyhow::Result<()> {
+        let text = gateway_config(
+            r#"
+[routing]
+outbound_mark = 0x51
+
+[dns]
+listen = "192.168.1.1:5354"
+local_upstream = "192.168.1.1:53"
+local_domains = [".corp.example", "Office.Example"]
+domestic_upstreams = ["192.0.2.53:53", "192.0.2.54:53"]
+relay_group = "main"
+filter_aaaa_for_proxy = false
+filter_https_rr_for_proxy = false
+cache_max_entries = 10
+cache_max_bytes = 4096
+
+[health]
+interval_ms = 1000
+probe_timeout_ms = 500
+wan_check_addr = "192.0.2.1:443"
+relay_group = "main"
+fail_threshold = 2
+recover_threshold = 3
+heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
+"#,
+        );
+        let config = resolve(&text, &Overrides::default())?;
+        let dns = config.dns.as_ref().unwrap();
+        assert_eq!(
+            dns.options
+                .local_domains
+                .iter()
+                .map(DomainName::as_str)
+                .collect::<Vec<_>>(),
+            ["corp.example", "office.example"]
+        );
+        assert_eq!(dns.options.outbound_mark, Some(0x51));
+        assert!(!dns.options.filter_aaaa_for_proxy && !dns.options.filter_https_rr_for_proxy);
+        let health = config.health.as_ref().unwrap();
+        assert_eq!((health.fail_threshold, health.recover_threshold), (2, 3));
+        let summary = config.summary();
+        for expected in [
+            "Listen: 192.168.1.1:5354",
+            "Extra local domains: corp.example, office.example",
+            "Direct names: 192.0.2.53:53, 192.0.2.54:53",
+            "Other names: encrypted, group main",
+            "Health: group main every 1000 ms",
+            "WAN check: 192.0.2.1:443",
+            "Heartbeat command: /opt/gateway.sh",
+        ] {
+            assert!(summary.contains(expected), "{expected}: {summary}");
+        }
+
+        // `--group` asks for one plain SOCKS5 listener and nothing else.
+        let single = resolve(
+            &text,
+            &Overrides {
+                group: Some("web".to_owned()),
+                ..Overrides::default()
+            },
+        )?;
+        assert!(single.dns.is_none() && single.health.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_dns_and_health_sections() {
+        let upstream = "domestic_upstreams = [\"192.0.2.53:53\"]\nrelay_group = \"main\"";
+        for (section, expected) in [
+            (
+                "[dns]\nrelay_group = \"main\"".to_owned(),
+                "domestic_upstreams",
+            ),
+            (
+                "[dns]\ndomestic_upstreams = [\"192.0.2.53:53\"]".to_owned(),
+                "h2-stream",
+            ),
+            (
+                "[dns]\ndomestic_upstreams = [\"192.0.2.53:53\"]\nrelay_group = \"nope\""
+                    .to_owned(),
+                "relay_group nope is not defined",
+            ),
+            (
+                format!("[dns]\n{upstream}\nlisten = \"127.0.0.1:53\""),
+                "this DNS server itself",
+            ),
+            (
+                format!("[dns]\n{upstream}\nlisten = \"0.0.0.0:53\""),
+                "this DNS server itself",
+            ),
+            (
+                format!("[dns]\n{upstream}\nlisten = \"127.0.0.1:1080\""),
+                "already used by inbound lan",
+            ),
+            (
+                format!("[dns]\n{upstream}\nlocal_domains = [\"bad name\"]"),
+                "local_domains",
+            ),
+            (
+                format!("[dns]\n{upstream}\ncache_max_entries = 0"),
+                "cache_max_entries",
+            ),
+            ("[health]\ninterval_ms = 0".to_owned(), "interval_ms"),
+            (
+                "[health]\nprobe_timeout_ms = 60000".to_owned(),
+                "probe_timeout_ms",
+            ),
+            ("[health]\nfail_threshold = 0".to_owned(), "fail_threshold"),
+            (
+                "[health]\nrecover_threshold = 0".to_owned(),
+                "recover_threshold",
+            ),
+            (
+                "[health]\nrelay_group = \"nope\"".to_owned(),
+                "relay_group nope is not defined",
+            ),
+            (
+                "[health]\nheartbeat_command = []".to_owned(),
+                "heartbeat_command",
+            ),
+        ] {
+            let error =
+                resolve(&gateway_config(&section), &Overrides::default()).expect_err(&section);
+            let rendered = format!("{error:#}");
+            assert!(rendered.contains(expected), "{section}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn reloading_replaces_the_rules_or_keeps_the_old_ones() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (cidrs, domains) = (
+            directory.path().join("cn.txt"),
+            directory.path().join("domains.txt"),
+        );
+        let list = |count: usize| -> String {
+            (0..count)
+                .map(|index| format!("100.{}.{}.0/24\n", 64 + index / 128, index % 128 * 2))
+                .chain(["114.114.0.0/16\n".to_owned()])
+                .collect()
+        };
+        let names = |count: usize| -> String {
+            (0..count)
+                .map(|index| format!("site{index}.example\n"))
+                .collect()
+        };
+        fs::write(&cidrs, list(200))?;
+        fs::write(&domains, names(200))?;
+        let config = ResolvedConfig::from_toml_str(
+            &routed_config(
+                "[routing]\ndirect_cidr_file = \"cn.txt\"\ndirect_domain_file = \"domains.txt\"\n\
+                 direct_domains = [\"inline.example\"]\n",
+            ),
+            Some(directory.path()),
+            &Overrides::default(),
+        )?;
+        assert!(config.routing.as_ref().unwrap().has_rule_files());
+        let router = config.build_router()?;
+        let discovered: IpAddr = "203.0.113.77".parse()?;
+        router.set_relay_ips([discovered]);
+        let sizes = || {
+            let table = router.snapshot();
+            (table.direct_cidrs().len(), table.domains().len())
+        };
+        assert_eq!(sizes(), (201, 201));
+
+        fs::write(&cidrs, list(150))?;
+        fs::write(&domains, names(300))?;
+        config.reload_router(&router)?;
+        assert_eq!(sizes(), (151, 301));
+        assert_eq!(router.snapshot().relay_ips(), [discovered]);
+
+        let foreign = format!("{}8.8.8.0/24\n", list(150));
+        let missing = list(150).replace("114.114.0.0/16", "9.9.9.0/24");
+        for (bad_cidrs, bad_domains, expected) in [
+            ("", names(300), "cn.txt"),
+            ("<html>", names(300), "cn.txt"),
+            (list(20).as_str(), names(300), "expected at least 75"),
+            (foreign.as_str(), names(300), "8.8.8.8"),
+            (missing.as_str(), names(300), "114.114.114.114"),
+            (list(150).as_str(), String::new(), "domains.txt"),
+            (list(150).as_str(), names(100), "expected at least 150"),
+            (list(150).as_str(), "bad name!".to_owned(), "domains.txt"),
+        ] {
+            fs::write(&cidrs, bad_cidrs)?;
+            fs::write(&domains, bad_domains)?;
+            let error = config.reload_router(&router).expect_err(expected);
+            let rendered = format!("{error:#}");
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+            assert_eq!(sizes(), (151, 301), "{expected}");
+        }
         Ok(())
     }
 

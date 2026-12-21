@@ -1,0 +1,717 @@
+#!/bin/sh
+# Transparent gateway for Asuswrt-Merlin and similar Linux routers: firewall rules with a
+# kernel-side dead man's switch, a small process manager, and A/B upgrades.
+#
+#   apply              Create or refresh the ipsets and firewall rules (idempotent)
+#   remove             Remove everything that `apply` created
+#   heartbeat          Renew the dead man's switch; run by the health monitor only
+#   status             Show rules, switch, process, and slots
+#   start|stop|restart Manage the qiankui process
+#   reload             Load changed address and domain lists without a restart
+#   upgrade <new-bin>  Install into the inactive slot, start it, and wait for `commit`
+#   commit             Keep the upgraded binary
+#   rollback           Return to the previous binary now
+#
+# Interception only happens while the ipset `qiankui_alive` has entries. They expire on
+# their own, so a crashed, hung, or disconnected qiankui gives the LAN its ordinary
+# connection back without any process having to clean up.
+#
+# This script never touches the OUTPUT chain or the configuration of dnsmasq.
+#
+# In "A && B || die", die is meant to run when either command fails.
+# shellcheck disable=SC2015
+set -u
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
+export PATH
+
+# ----- Settings: put overrides into $QK_DIR/qiankui.conf -----
+
+: "${QK_DIR:=/jffs/addons/qiankui}"
+: "${QK_CONF:=$QK_DIR/qiankui.conf}"
+if [ -r "$QK_CONF" ]; then
+    # shellcheck source=/dev/null
+    . "$QK_CONF"
+fi
+: "${QK_RUN:=/tmp/qiankui}"                  # Runtime state; RAM-backed on routers
+: "${QK_CONFIG:=$QK_DIR/config.toml}"        # Client configuration
+: "${QK_CN_FILE:=$QK_DIR/domestic-cidrs.txt}" # Addresses that always stay direct
+: "${QK_LAN_IF:=br0}"
+: "${QK_MODE:=redirect}"                     # redirect or tproxy
+: "${QK_TCP_PORT:=7892}"                     # Port of the redirect or tproxy inbound
+: "${QK_DNS_PORT:=5354}"                     # Port of [dns] listen
+: "${QK_TCP_DPORTS:=}"                       # Such as 80,443; empty intercepts every port
+: "${QK_RELAY_IPS:=}"                        # Relay IPv4 addresses, separated by spaces
+: "${QK_BYPASS_NETS:=}"                      # More IPv4 networks that stay direct
+: "${QK_ALIVE_TIMEOUT:=15}"                  # Seconds without a heartbeat until fail-open
+: "${QK_COMMIT_SECS:=300}"                   # Seconds to confirm an upgrade
+: "${QK_TPROXY_MARK:=0x1000000}"             # One mark bit that nothing else uses
+: "${QK_TPROXY_TABLE:=251}"                  # Unused routing table for tproxy mode
+
+SET_ALIVE=qiankui_alive
+SET_CN=qiankui_cn
+SET_BYPASS=qiankui_bypass
+CHAINS='QIANKUI_TCP QIANKUI_DNS QIANKUI_UDP'
+TABLES='nat mangle filter'
+# Private, loopback, link-local, multicast, and other addresses that are never public.
+RESERVED_NETS='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12
+192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24
+203.0.113.0/24 224.0.0.0/4 240.0.0.0/4'
+
+SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
+PID_FILE=$QK_RUN/qiankui.pid
+TIMER_FILE=$QK_RUN/rollback-timer.pid
+CURRENT_FILE=$QK_DIR/current
+PENDING_FILE=$QK_DIR/pending
+LOCK=$QK_RUN/lock
+
+say() {
+    echo "qiankui: $*"
+    if [ ! -t 1 ] && command -v logger >/dev/null 2>&1; then
+        logger -t qiankui "$*" 2>/dev/null
+    fi
+    return 0
+}
+
+die() {
+    say "error: $*" >&2
+    exit 1
+}
+
+# ----- Validation and locking -----
+
+is_number() {
+    case $1 in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+}
+
+check_port() {
+    if ! is_number "$2" || [ "$2" -lt 1 ] || [ "$2" -gt 65535 ]; then
+        die "$1 must be a port number"
+    fi
+}
+
+check_settings() {
+    case $QK_LAN_IF in
+        '' | *[!A-Za-z0-9._-]*) die "QK_LAN_IF is not an interface name" ;;
+    esac
+    case $QK_MODE in
+        redirect | tproxy) ;;
+        *) die "QK_MODE must be redirect or tproxy" ;;
+    esac
+    check_port QK_TCP_PORT "$QK_TCP_PORT"
+    check_port QK_DNS_PORT "$QK_DNS_PORT"
+    case $QK_TCP_DPORTS in
+        *[!0-9,:]*) die "QK_TCP_DPORTS must look like 80,443" ;;
+    esac
+    is_number "$QK_ALIVE_TIMEOUT" && [ "$QK_ALIVE_TIMEOUT" -ge 1 ] ||
+        die "QK_ALIVE_TIMEOUT must be a number of seconds"
+    is_number "$QK_COMMIT_SECS" && [ "$QK_COMMIT_SECS" -ge 1 ] ||
+        die "QK_COMMIT_SECS must be a number of seconds"
+}
+
+make_run_dir() {
+    [ -d "$QK_RUN" ] || (umask 077 && mkdir -p "$QK_RUN") || die "cannot create $QK_RUN"
+}
+
+unlock() {
+    rm -rf "$LOCK.d"
+}
+
+# Serializes every command that changes something. Background processes must close
+# descriptor 9, or they would keep holding the lock.
+lock() {
+    make_run_dir
+    lock_tries=0
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$LOCK" || die "cannot open $LOCK"
+        until flock -n 9; do
+            lock_tries=$((lock_tries + 1))
+            [ "$lock_tries" -lt 60 ] || die "another command is still running"
+            sleep 1
+        done
+        return 0
+    fi
+    until mkdir "$LOCK.d" 2>/dev/null; do
+        lock_owner=$(cat "$LOCK.d/pid" 2>/dev/null)
+        lock_tries=$((lock_tries + 1))
+        # The owner writes its PID right after creating the directory.
+        if [ "$lock_tries" -gt 2 ] && ! kill -0 "${lock_owner:-0}" 2>/dev/null; then
+            rm -rf "$LOCK.d"
+            continue
+        fi
+        [ "$lock_tries" -lt 60 ] || die "another command is still running"
+        sleep 1
+    done
+    echo $$ >"$LOCK.d/pid"
+    trap unlock EXIT
+    trap 'exit 1' HUP INT TERM
+}
+
+# ----- Firewall -----
+
+# Old iptables releases have no -w option.
+IPT_WAIT=
+detect_iptables() {
+    command -v iptables >/dev/null 2>&1 || die "iptables was not found"
+    command -v ipset >/dev/null 2>&1 || die "ipset was not found"
+    if iptables -w -t nat -S PREROUTING >/dev/null 2>&1; then
+        IPT_WAIT=-w
+    fi
+}
+
+ipt() {
+    # shellcheck disable=SC2086
+    iptables $IPT_WAIT "$@"
+}
+
+# Broadcom's flow cache forwards known flows without asking netfilter again. Flushing it
+# makes them pass the new rules; conntrack entries stay.
+flush_flow_cache() {
+    for fc_tool in /bin/fc /sbin/fc /usr/bin/fc /usr/sbin/fc \
+        /bin/fcctl /sbin/fcctl /usr/bin/fcctl /usr/sbin/fcctl; do
+        if [ -x "$fc_tool" ]; then
+            "$fc_tool" flush >/dev/null 2>&1
+            return 0
+        fi
+    done
+}
+
+set_exists() {
+    ipset list -n "$1" >/dev/null 2>&1
+}
+
+set_size() {
+    ipset save "$1" 2>/dev/null | grep -c '^add '
+}
+
+is_alive() {
+    ipset test "$SET_ALIVE" 1.0.0.1 >/dev/null 2>&1 &&
+        ipset test "$SET_ALIVE" 129.0.0.1 >/dev/null 2>&1
+}
+
+# Prints the IPv4 entries of a list with comments and IPv6 entries removed. Fails if any
+# other line is not an address.
+read_networks() {
+    awk '
+        { sub(/#.*/, ""); gsub(/[ \t\r]/, "") }
+        $0 == "" || /^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(\/[0-9]+)?$/ { next }
+        {
+            count = split($0, parts, "/")
+            octets = split(parts[1], octet, ".")
+            good = count <= 2 && octets == 4
+            for (i = 1; i <= octets; i++)
+                good = good && octet[i] ~ /^[0-9]+$/ && octet[i] <= 255
+            # A /0 would send everything past the rules.
+            if (count == 2)
+                good = good && parts[2] ~ /^[0-9]+$/ && parts[2] >= 1 && parts[2] <= 32
+            if (!good) { bad = NR; exit }
+            print
+        }
+        END { if (bad) { print "line " bad " is not a network" > "/dev/stderr"; exit 1 } }
+    ' "$1"
+}
+
+# replace_set <name> <file with networks>: swaps in a complete new set, or changes nothing.
+replace_set() {
+    ipset destroy "$1_new" 2>/dev/null
+    {
+        echo "create $1_new hash:net family inet hashsize 1024 maxelem 262144"
+        sed "s/^/add $1_new /" "$2"
+    } >"$2.restore"
+    if ipset -exist restore <"$2.restore" &&
+        ipset -exist create "$1" hash:net family inet hashsize 1024 maxelem 262144 &&
+        ipset swap "$1_new" "$1"; then
+        ipset destroy "$1_new"
+        rm -f "$2.restore"
+        return 0
+    fi
+    ipset destroy "$1_new" 2>/dev/null
+    rm -f "$2.restore"
+    return 1
+}
+
+load_domestic_set() {
+    cn_list=$QK_RUN/domestic.$$
+    cn_problem=
+    if [ ! -r "$QK_CN_FILE" ]; then
+        cn_problem="$QK_CN_FILE is missing"
+    elif ! read_networks "$QK_CN_FILE" >"$cn_list"; then
+        cn_problem="$QK_CN_FILE is invalid"
+    else
+        cn_new=$(wc -l <"$cn_list")
+        cn_old=0
+        ! set_exists "$SET_CN" || cn_old=$(set_size "$SET_CN")
+        if [ "$cn_new" -lt 1 ]; then
+            cn_problem="$QK_CN_FILE has no IPv4 networks"
+        elif [ "$cn_old" -ge 100 ] && [ "$cn_new" -lt $((cn_old / 2)) ]; then
+            cn_problem="$QK_CN_FILE shrank from $cn_old to $cn_new networks"
+        elif ! replace_set "$SET_CN" "$cn_list"; then
+            cn_problem="$QK_CN_FILE could not be loaded"
+        fi
+    fi
+    rm -f "$cn_list"
+    [ -n "$cn_problem" ] || return 0
+    set_exists "$SET_CN" || die "$cn_problem"
+    say "warning: $cn_problem; keeping the $(set_size "$SET_CN") networks in use" >&2
+}
+
+own_addresses() {
+    ip -4 -o addr show "$@" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "inet") { sub(/\/.*/, "", $(i + 1)); print $(i + 1) } }'
+}
+
+load_bypass_set() {
+    bypass_list=$QK_RUN/bypass.$$
+    for network in $RESERVED_NETS $QK_RELAY_IPS $QK_BYPASS_NETS $(own_addresses); do
+        echo "$network"
+    done >"$bypass_list.raw"
+    if read_networks "$bypass_list.raw" >"$bypass_list" &&
+        replace_set "$SET_BYPASS" "$bypass_list"; then
+        rm -f "$bypass_list" "$bypass_list.raw"
+        return 0
+    fi
+    rm -f "$bypass_list" "$bypass_list.raw"
+    die "check QK_RELAY_IPS and QK_BYPASS_NETS: only IPv4 addresses and networks are allowed"
+}
+
+# Deletes the chains and whatever refers to them, including leftovers of other settings.
+remove_rules() {
+    for table in $TABLES; do
+        for chain in $CHAINS; do
+            ipt -t "$table" -S 2>/dev/null | sed -n "s/^-A \(.* -j $chain\) *$/\1/p" |
+                while read -r rule; do
+                    # shellcheck disable=SC2086
+                    ipt -t "$table" -D $rule
+                done
+            ipt -t "$table" -F "$chain" 2>/dev/null
+            ipt -t "$table" -X "$chain" 2>/dev/null
+        done
+    done
+    if command -v ip >/dev/null 2>&1; then
+        while ip rule del fwmark "$QK_TPROXY_MARK/$QK_TPROXY_MARK" lookup "$QK_TPROXY_TABLE" \
+            2>/dev/null; do :; done
+        if [ "$QK_MODE" = tproxy ]; then
+            ip route flush table "$QK_TPROXY_TABLE" 2>/dev/null
+        fi
+    fi
+    return 0
+}
+
+# new_chain <table> <chain>: creates a chain that does nothing without a heartbeat.
+new_chain() {
+    ipt -t "$1" -N "$2" &&
+        ipt -t "$1" -A "$2" -m set ! --match-set "$SET_ALIVE" dst -j RETURN
+}
+
+# bypass <table> <chain>: leaves local, relay, and domestic destinations alone.
+bypass() {
+    ipt -t "$1" -A "$2" -m set --match-set "$SET_BYPASS" dst -j RETURN &&
+        ipt -t "$1" -A "$2" -m set --match-set "$SET_CN" dst -j RETURN
+}
+
+# intercept_tcp <table> <chain> <target and its options>
+intercept_tcp() {
+    tcp_table=$1
+    tcp_chain=$2
+    shift 2
+    if [ -n "$QK_TCP_DPORTS" ]; then
+        ipt -t "$tcp_table" -A "$tcp_chain" -p tcp -m multiport --dports "$QK_TCP_DPORTS" -j "$@"
+    else
+        ipt -t "$tcp_table" -A "$tcp_chain" -p tcp -j "$@"
+    fi
+}
+
+add_dns_rules() {
+    new_chain nat QIANKUI_DNS || return 1
+    # Devices usually ask the router itself, whose address is in the bypass set.
+    for address in $(own_addresses dev "$QK_LAN_IF"); do
+        for protocol in udp tcp; do
+            ipt -t nat -A QIANKUI_DNS -d "$address" -p "$protocol" --dport 53 \
+                -j REDIRECT --to-ports "$QK_DNS_PORT" || return 1
+        done
+    done
+    ipt -t nat -A QIANKUI_DNS -m set --match-set "$SET_BYPASS" dst -j RETURN || return 1
+    for protocol in udp tcp; do
+        ipt -t nat -A QIANKUI_DNS -p "$protocol" --dport 53 \
+            -j REDIRECT --to-ports "$QK_DNS_PORT" || return 1
+    done
+}
+
+add_tcp_rules() {
+    if [ "$QK_MODE" = redirect ]; then
+        new_chain nat QIANKUI_TCP && bypass nat QIANKUI_TCP &&
+            intercept_tcp nat QIANKUI_TCP REDIRECT --to-ports "$QK_TCP_PORT"
+        return
+    fi
+    new_chain mangle QIANKUI_TCP && bypass mangle QIANKUI_TCP &&
+        # The mangle table comes first, so leave DNS to QIANKUI_DNS.
+        ipt -t mangle -A QIANKUI_TCP -p tcp --dport 53 -j RETURN &&
+        intercept_tcp mangle QIANKUI_TCP TPROXY --on-port "$QK_TCP_PORT" \
+            --tproxy-mark "$QK_TPROXY_MARK/$QK_TPROXY_MARK" &&
+        ip route replace local 0.0.0.0/0 dev lo table "$QK_TPROXY_TABLE" &&
+        ip rule add fwmark "$QK_TPROXY_MARK/$QK_TPROXY_MARK" lookup "$QK_TPROXY_TABLE"
+}
+
+# Applications fall back from QUIC to TCP at once when it is rejected.
+add_udp_rules() {
+    new_chain filter QIANKUI_UDP && bypass filter QIANKUI_UDP &&
+        ipt -t filter -A QIANKUI_UDP -p udp --dport 443 \
+            -j REJECT --reject-with icmp-port-unreachable
+}
+
+# The jumps come last, so packets only ever see complete chains.
+add_jumps() {
+    tcp_table=nat
+    [ "$QK_MODE" = redirect ] || tcp_table=mangle
+    ipt -t "$tcp_table" -I PREROUTING -i "$QK_LAN_IF" -p tcp -j QIANKUI_TCP &&
+        ipt -t nat -I PREROUTING -i "$QK_LAN_IF" -p tcp --dport 53 -j QIANKUI_DNS &&
+        ipt -t nat -I PREROUTING -i "$QK_LAN_IF" -p udp --dport 53 -j QIANKUI_DNS &&
+        # The kernel only accepts REJECT in INPUT, FORWARD, and OUTPUT.
+        ipt -t filter -I FORWARD -i "$QK_LAN_IF" -p udp --dport 443 -j QIANKUI_UDP
+}
+
+load_sets() {
+    # The match has to exist before the first rule refers to it. Entries stay as they are:
+    # only a heartbeat turns the interception on.
+    ipset -exist create "$SET_ALIVE" hash:net family inet timeout "$QK_ALIVE_TIMEOUT" ||
+        die "ipset hash:net with timeouts is not supported here"
+    load_bypass_set
+    load_domestic_set
+}
+
+cmd_apply() {
+    [ -n "$QK_RELAY_IPS" ] ||
+        say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
+    load_sets
+    remove_rules
+    if add_dns_rules && add_tcp_rules && add_udp_rules && add_jumps; then
+        flush_flow_cache
+        say "rules applied ($QK_MODE on $QK_LAN_IF, $(set_size "$SET_CN") domestic networks)"
+        return 0
+    fi
+    remove_rules
+    flush_flow_cache
+    die "could not install the rules; removed them again, traffic is direct"
+}
+
+cmd_remove() {
+    remove_rules
+    for set in "$SET_ALIVE" "$SET_CN" "$SET_BYPASS"; do
+        ipset destroy "${set}_new" 2>/dev/null
+        ! set_exists "$set" || ipset destroy "$set" || say "warning: ipset $set is in use" >&2
+    done
+    flush_flow_cache
+    say "rules removed"
+}
+
+# Runs every few seconds without the lock, so it must stay small and quick.
+cmd_heartbeat() {
+    was_alive=1
+    is_alive || was_alive=0
+    for half in 0.0.0.0/1 128.0.0.0/1; do
+        ipset -exist add "$SET_ALIVE" "$half" timeout "$QK_ALIVE_TIMEOUT" 2>/dev/null ||
+            # Not logged here, since this would repeat every few seconds.
+            { echo "ipset $SET_ALIVE is missing; run apply first" >&2 && exit 1; }
+    done
+    if [ "$was_alive" = 0 ]; then
+        flush_flow_cache
+        say "interception is active"
+    fi
+}
+
+fail_open_now() {
+    if set_exists "$SET_ALIVE"; then
+        ipset flush "$SET_ALIVE"
+        flush_flow_cache
+    fi
+}
+
+# ----- Process -----
+
+# Whether the PID in file $1 runs a command line that contains $2.
+is_running() {
+    [ -r "$1" ] || return 1
+    read -r running_pid <"$1" || return 1
+    is_number "$running_pid" && [ -r "/proc/$running_pid/cmdline" ] || return 1
+    tr '\0' ' ' <"/proc/$running_pid/cmdline" 2>/dev/null | grep -qF -- "$2"
+}
+
+daemon_running() {
+    is_running "$PID_FILE" "$QK_DIR/slot-"
+}
+
+current_slot() {
+    current=$(cat "$CURRENT_FILE" 2>/dev/null)
+    case $current in
+        a | b) echo "$current" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Atomic, so a power loss leaves the old or the new content.
+write_state() {
+    echo "$2" >"$1.tmp" && mv "$1.tmp" "$1" && sync
+}
+
+start_daemon() {
+    ! daemon_running || return 0
+    slot=$(current_slot) || die "nothing is installed; run: $0 upgrade <binary>"
+    # HUP is ignored only until the client installs its own handler for it.
+    (
+        trap '' HUP
+        cd /
+        exec "$QK_DIR/slot-$slot/qiankui" --config "$QK_CONFIG" \
+            --status-file "$QK_RUN/status.toml" run
+    ) </dev/null >"$QK_RUN/qiankui.log" 2>&1 9>&- &
+    echo $! >"$PID_FILE"
+    sleep 2
+    if daemon_running; then
+        say "started slot $slot"
+        return 0
+    fi
+    say "slot $slot did not start: $(tail -n 1 "$QK_RUN/qiankui.log")" >&2
+    return 1
+}
+
+stop_daemon() {
+    fail_open_now
+    if daemon_running; then
+        kill "$running_pid" 2>/dev/null
+        stop_tries=0
+        while daemon_running; do
+            stop_tries=$((stop_tries + 1))
+            [ "$stop_tries" -ne 10 ] || kill -9 "$running_pid" 2>/dev/null
+            [ "$stop_tries" -lt 15 ] || die "process $running_pid does not stop"
+            sleep 1
+        done
+        # A last heartbeat may have arrived in between.
+        fail_open_now
+        say "stopped"
+    fi
+    rm -f "$PID_FILE"
+}
+
+cmd_start() {
+    if [ -f "$PENDING_FILE" ] && ! timer_running; then
+        say "the last upgrade was never committed; returning to the previous binary"
+        restore_previous
+        stop_daemon
+    fi
+    start_daemon
+}
+
+cmd_reload() {
+    load_domestic_set
+    flush_flow_cache
+    if daemon_running; then
+        kill -HUP "$running_pid"
+        say "lists reloaded; see \"status\" for the result"
+    fi
+}
+
+# ----- Upgrades -----
+
+timer_running() {
+    is_running "$TIMER_FILE" "$(basename "$SELF")"
+}
+
+# Returns to the previous slot after QK_COMMIT_SECS unless the upgrade is committed.
+start_timer() {
+    (
+        sleeper=
+        trap '[ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null; exit 0' TERM
+        trap '' HUP
+        sleep "$QK_COMMIT_SECS" &
+        sleeper=$!
+        wait "$sleeper"
+        exec "$SELF" auto-rollback "$1"
+    ) </dev/null >/dev/null 2>&1 9>&- &
+    echo $! >"$TIMER_FILE"
+}
+
+stop_timer() {
+    if timer_running && [ "$running_pid" != $$ ]; then
+        kill "$running_pid" 2>/dev/null
+    fi
+    rm -f "$TIMER_FILE"
+}
+
+# Selects the slot recorded by the pending upgrade. The file reads "<previous> <token>".
+restore_previous() {
+    read -r previous _ <"$PENDING_FILE" || die "$PENDING_FILE is unreadable"
+    write_state "$CURRENT_FILE" "$previous" && rm -f "$PENDING_FILE" ||
+        die "cannot write to $QK_DIR"
+}
+
+cmd_upgrade() {
+    new_binary=${1:-}
+    [ -f "$new_binary" ] || die "usage: $0 upgrade <new-bin>"
+    [ ! -f "$PENDING_FILE" ] || die "an upgrade is pending; run commit or rollback first"
+    previous=$(current_slot) || previous=
+    target=a
+    [ "$previous" != a ] || target=b
+
+    # The inactive slot is replaced only by a complete, working binary.
+    staged=$QK_DIR/slot-$target/qiankui.new
+    mkdir -p "$QK_DIR/slot-$target" && cp "$new_binary" "$staged" && chmod 755 "$staged" || {
+        rm -f "$staged"
+        die "could not copy the binary; is $QK_DIR full?"
+    }
+    version=$("$staged" --version 2>/dev/null) || {
+        rm -f "$staged"
+        die "$new_binary does not run on this device"
+    }
+    if ! "$staged" --config "$QK_CONFIG" config show >/dev/null 2>"$QK_RUN/check.log"; then
+        rm -f "$staged"
+        die "the new binary rejects $QK_CONFIG: $(tail -n 1 "$QK_RUN/check.log")"
+    fi
+    mv "$staged" "$QK_DIR/slot-$target/qiankui" && sync || die "cannot write to $QK_DIR"
+
+    if [ -z "$previous" ]; then
+        write_state "$CURRENT_FILE" "$target" || die "cannot write to $QK_DIR"
+        say "installed $version in slot $target"
+        start_daemon
+        return
+    fi
+    token=$$-$(date +%s)
+    write_state "$PENDING_FILE" "$previous $token" || die "cannot write to $QK_DIR"
+    # Armed first, so that nothing below can leave a broken upgrade in place.
+    start_timer "$token"
+    write_state "$CURRENT_FILE" "$target" || die "cannot write to $QK_DIR"
+    stop_daemon
+    if ! start_daemon; then
+        do_rollback
+        die "$version did not start; slot $previous is active again"
+    fi
+    say "running $version from slot $target"
+    say "check that everything works, then run: $0 commit"
+    say "without it, slot $previous returns in $QK_COMMIT_SECS seconds"
+}
+
+cmd_commit() {
+    [ -f "$PENDING_FILE" ] || die "no upgrade is pending"
+    daemon_running || die "the upgraded client is not running; run rollback instead"
+    rm -f "$PENDING_FILE" && sync
+    stop_timer
+    say "slot $(current_slot) is permanent now"
+}
+
+do_rollback() {
+    stop_timer
+    if [ -f "$PENDING_FILE" ]; then
+        restore_previous
+    else
+        case $(current_slot) in
+            a) other=b ;;
+            b) other=a ;;
+            *) die "nothing is installed" ;;
+        esac
+        [ -x "$QK_DIR/slot-$other/qiankui" ] || die "there is no previous binary"
+        write_state "$CURRENT_FILE" "$other" || die "cannot write to $QK_DIR"
+    fi
+    stop_daemon
+    start_daemon || die "slot $(current_slot) did not start; traffic is direct"
+    say "rolled back to slot $(current_slot)"
+}
+
+cmd_auto_rollback() {
+    read -r _ pending_token 2>/dev/null <"$PENDING_FILE" || return 0
+    [ "$pending_token" = "$1" ] || return 0
+    say "the upgrade was not committed in time"
+    do_rollback
+}
+
+# ----- Status -----
+
+cmd_status() {
+    if is_alive; then
+        echo "Interception: active"
+    else
+        echo "Interception: off, traffic is direct (no heartbeat)"
+    fi
+    for chain in $CHAINS; do
+        found=missing
+        for table in $TABLES; do
+            ! ipt -t "$table" -S 2>/dev/null | grep -q -- "-j $chain *$" || found="in $table"
+        done
+        echo "Chain $chain: $found"
+    done
+    for set in "$SET_CN" "$SET_BYPASS"; do
+        if set_exists "$set"; then
+            echo "Set $set: $(set_size "$set") networks"
+        else
+            echo "Set $set: missing"
+        fi
+    done
+    slot=$(current_slot) || slot=none
+    if daemon_running; then
+        echo "Process: $running_pid, slot $slot"
+    else
+        echo "Process: not running, slot $slot"
+    fi
+    if [ -f "$PENDING_FILE" ]; then
+        echo "Upgrade: waiting for commit"
+    fi
+    if [ "$slot" != none ] && [ -f "$QK_RUN/status.toml" ]; then
+        echo
+        "$QK_DIR/slot-$slot/qiankui" --status-file "$QK_RUN/status.toml" status
+    fi
+    return 0
+}
+
+usage() {
+    echo "Usage: $0 <command>"
+    sed -n 's/^#   /  /p' "$SELF"
+}
+
+command=${1:-}
+[ $# -eq 0 ] || shift
+case $command in
+    apply | remove | reload)
+        check_settings
+        detect_iptables
+        lock
+        "cmd_$command"
+        ;;
+    heartbeat) cmd_heartbeat ;;
+    status)
+        detect_iptables
+        cmd_status
+        ;;
+    start | commit)
+        check_settings
+        lock
+        "cmd_$command"
+        ;;
+    stop)
+        lock
+        stop_daemon
+        ;;
+    restart)
+        check_settings
+        lock
+        stop_daemon
+        cmd_start
+        ;;
+    rollback)
+        check_settings
+        lock
+        do_rollback
+        ;;
+    upgrade)
+        check_settings
+        lock
+        cmd_upgrade "$@"
+        ;;
+    auto-rollback)
+        lock
+        cmd_auto_rollback "${1:-}"
+        ;;
+    help | -h | --help) usage ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

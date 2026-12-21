@@ -146,6 +146,17 @@ impl Carrier {
             Self::H2Stream(transport) => transport.relay_authority(),
         }
     }
+
+    /// Checks end to end that the relay answers, and returns how long it took.
+    ///
+    /// `h2-stream` relays echo an authenticated `PING`; `h1-connect` relays only have to
+    /// complete a TLS handshake.
+    pub async fn probe(&self, ctx: &OpenContext) -> Result<Duration, TransportError> {
+        match self {
+            Self::H1Connect(transport) => transport.probe(ctx).await,
+            Self::H2Stream(transport) => transport.ping(ctx).await,
+        }
+    }
 }
 
 impl From<HttpConnectTransport> for Carrier {

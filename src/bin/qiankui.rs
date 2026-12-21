@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{self, Read},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -17,12 +18,15 @@ use qiankui::update::{self, UpdateStatus};
 use qiankui::{
     TransportError,
     auth::Token,
-    config::{self, CURRENT_SCHEMA_VERSION, ClientConfig, Overrides, ResolvedConfig},
+    config::{self, CURRENT_SCHEMA_VERSION, ClientConfig, HealthSpec, Overrides, ResolvedConfig},
+    dns::{DnsListeners, DnsServer},
+    health::{HealthMonitor, HealthOptions, Heartbeat, SharedPhase},
     inbound::{
         self, DEFAULT_DIRECT_TIMEOUT, DirectDialer, RoutedOpener, SelfListeners, TransparentHandler,
     },
     limits::ClientLimits,
-    runtime::shutdown_signal,
+    routing::{Router, RoutingTable},
+    runtime::{HangupSignal, shutdown_signal},
     selector::{RelayGroup, SelectorPolicy},
     socket, socks5,
     status::{
@@ -293,6 +297,7 @@ struct StatusReporter {
     active: Arc<AtomicUsize>,
     groups: Vec<Arc<RelayGroup>>,
     inbounds: Vec<InboundStatus>,
+    health: Option<SharedPhase>,
     last_groups: Vec<GroupStatus>,
     last_error: Option<String>,
 }
@@ -316,6 +321,7 @@ impl StatusReporter {
             updated_at_unix: status::unix_now(),
             uptime_secs: self.started.elapsed().as_secs(),
             active_connections: self.active.load(Ordering::Relaxed) as u64,
+            health_phase: self.health.as_ref().map(SharedPhase::get),
             groups,
             inbounds: self.inbounds.clone(),
             recent_events: self.log.entries(),
@@ -339,6 +345,64 @@ impl StatusReporter {
             }
         }
     }
+}
+
+fn describe_table(table: &RoutingTable) -> String {
+    format!(
+        "routing table: {} direct ranges, {} domain rules, {} KiB",
+        table.direct_cidrs().len(),
+        table.domains().len(),
+        table.approx_bytes().div_ceil(1024)
+    )
+}
+
+/// Handles `SIGHUP`: loads the rule files again. A broken file changes nothing.
+fn reload_rules(config: &ResolvedConfig, router: Option<&Router>, log: &RingLog) {
+    let rule_files = config
+        .routing
+        .as_ref()
+        .is_some_and(|routing| routing.has_rule_files());
+    let Some(router) = router.filter(|_| rule_files) else {
+        log.info("SIGHUP: no rule files to reload");
+        return;
+    };
+    match config.reload_router(router) {
+        Ok(()) => log.info(&format!("reloaded {}", describe_table(&router.snapshot()))),
+        Err(error) => {
+            let message = format!("reload failed, keeping the current rules: {error:#}");
+            eprintln!("{message}");
+            log.error(&message);
+        }
+    }
+}
+
+/// Starts the health monitor on its own thread.
+fn start_health(
+    spec: &HealthSpec,
+    mark: Option<u32>,
+    local_listeners: Vec<SocketAddr>,
+    group: Arc<RelayGroup>,
+    log: Arc<RingLog>,
+) -> anyhow::Result<HealthMonitor> {
+    HealthMonitor::start(
+        HealthOptions {
+            interval: spec.interval,
+            probe_timeout: spec.probe_timeout,
+            wan_check_addr: spec.wan_check_addr,
+            local_listeners,
+            fail_threshold: spec.fail_threshold,
+            recover_threshold: spec.recover_threshold,
+            outbound_mark: mark,
+        },
+        group,
+        tokio::runtime::Handle::current(),
+        match &spec.heartbeat_command {
+            Some(command) => Heartbeat::Command(command.clone()),
+            None => Heartbeat::Disabled,
+        },
+        Some(log),
+    )
+    .context("could not start the health monitor")
 }
 
 async fn run_proxy(
@@ -389,6 +453,23 @@ async fn run_proxy(
         .iter()
         .map(|(_, listener, _)| listener.local_addr())
         .collect::<io::Result<Vec<_>>>()?;
+    let dns_listeners = match &config.dns {
+        Some(dns) => {
+            let bound = DnsListeners::bind(&dns.listen)
+                .await
+                .with_context(|| format!("dns: could not listen on {}", dns.listen))?;
+            println!(
+                "Qiankui dns listening on {} -> group {}",
+                bound.local_addr()?,
+                dns.relay_group
+            );
+            Some((dns, bound))
+        }
+        None => None,
+    };
+    // Installed before the client reports that it runs: the default action of an
+    // unhandled SIGHUP ends the process.
+    let mut hangup = HangupSignal::new().context("could not install SIGHUP handler")?;
 
     let log = Arc::new(RingLog::default());
     let active = Arc::new(AtomicUsize::new(0));
@@ -408,14 +489,23 @@ async fn run_proxy(
         });
     }
     if let Some(router) = &router {
-        let table = router.snapshot();
-        log.info(&format!(
-            "routing table: {} direct ranges, {} domain rules, {} KiB",
-            table.direct_cidrs().len(),
-            table.domains().len(),
-            table.approx_bytes().div_ceil(1024)
-        ));
+        log.info(&describe_table(&router.snapshot()));
     }
+    let health = match &config.health {
+        Some(spec) => {
+            // An idle connection to a SOCKS5 listener is harmless, so prefer those.
+            let mut local: Vec<_> = listeners
+                .iter()
+                .zip(&addresses)
+                .map(|((inbound, _, _), address)| (inbound.kind.is_transparent(), *address))
+                .collect();
+            local.sort_by_key(|(transparent, _)| *transparent);
+            let local = local.into_iter().map(|(_, address)| address).collect();
+            let group = groups[&spec.relay_group].clone();
+            Some(start_health(spec, mark, local, group, log.clone())?)
+        }
+        None => None,
+    };
     let mut reporter = status_file.map(|path| {
         let mut group_names: Vec<_> = groups.keys().collect();
         group_names.sort();
@@ -430,6 +520,7 @@ async fn run_proxy(
                 .map(|name| groups[name].clone())
                 .collect(),
             inbounds,
+            health: health.as_ref().map(HealthMonitor::shared_phase),
             last_groups: Vec::new(),
             last_error: None,
         }
@@ -444,7 +535,25 @@ async fn run_proxy(
     }
 
     let mut servers = JoinSet::new();
-    let self_listeners = SelfListeners::new(addresses);
+    let mut own_addresses = addresses;
+    let mut dns_map = None;
+    if let (Some((dns, bound)), Some(router)) = (dns_listeners, &router) {
+        let address = bound.local_addr()?;
+        own_addresses.push(address);
+        log.info(&format!(
+            "dns listening on {address} -> group {}",
+            dns.relay_group
+        ));
+        let server = Arc::new(DnsServer::new(
+            dns.options.clone(),
+            router.clone(),
+            groups[&dns.relay_group].clone(),
+            Some(log.clone()),
+        ));
+        dns_map = Some(server.ip_map());
+        servers.spawn(async move { ("dns".to_owned(), server.serve(bound).await) });
+    }
+    let self_listeners = SelfListeners::new(own_addresses);
     let dialer =
         Arc::new(DirectDialer::new(DEFAULT_DIRECT_TIMEOUT, self_listeners.clone()).with_mark(mark));
     for (spec, listener, group) in listeners {
@@ -456,13 +565,16 @@ async fn run_proxy(
             .map(|router| RoutedOpener::new(&name, router, groups.clone(), dialer.clone()));
         match opener {
             Some(opener) if spec.kind.is_transparent() => {
-                let handler = TransparentHandler::new(
+                let mut handler = TransparentHandler::new(
                     opener,
                     self_listeners.clone(),
                     spec.sniff_timeout,
                     limits,
                 )
                 .with_log(log.clone());
+                if let Some(map) = &dns_map {
+                    handler = handler.with_dns_map(map.clone());
+                }
                 let kind = spec.kind;
                 servers.spawn(async move {
                     let handler = Arc::new(handler);
@@ -487,7 +599,7 @@ async fn run_proxy(
         }
     }
     let relay_addresses = async {
-        if let Some(router) = router {
+        if let Some(router) = router.clone() {
             config.track_relay_addresses(router).await?;
         }
         std::future::pending::<Result<(), TransportError>>().await
@@ -503,14 +615,21 @@ async fn run_proxy(
             Some(finished) = servers.join_next() => {
                 servers.abort_all();
                 break Err(match finished {
-                    Err(error) => anyhow::Error::new(error).context("inbound task failed"),
+                    Err(error) => anyhow::Error::new(error).context("server task failed"),
                     Ok((name, Err(error))) => {
-                        anyhow::Error::new(error).context(format!("inbound {name} stopped"))
+                        anyhow::Error::new(error).context(format!("listener {name} stopped"))
                     }
-                    Ok((name, Ok(()))) => anyhow::anyhow!("inbound {name} stopped unexpectedly"),
+                    Ok((name, Ok(()))) => anyhow::anyhow!("listener {name} stopped unexpectedly"),
                 });
             }
             _ = ticker.tick(), if reporter.is_some() => {
+                if let Some(reporter) = &mut reporter {
+                    reporter.write(true);
+                }
+            }
+            // Runs between two polls of `relay_addresses`, so neither loses an update.
+            () = hangup.recv() => {
+                reload_rules(&config, router.as_ref(), &log);
                 if let Some(reporter) = &mut reporter {
                     reporter.write(true);
                 }
@@ -526,6 +645,11 @@ async fn run_proxy(
             }
         }
     };
+    // First, so that no heartbeat outlives the listeners for longer than necessary. The
+    // thread ends within moments; at most it has to kill a stuck heartbeat command.
+    if let Some(health) = health {
+        health.stop();
+    }
     match &outcome {
         Ok(()) => log.info("qiankui stopped"),
         Err(error) => log.error(&format!("{error:#}")),

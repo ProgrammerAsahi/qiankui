@@ -31,6 +31,7 @@ use tokio::{
 use crate::{
     Destination, Target,
     bridge::bridge_with_idle_timeout,
+    dns::DnsIpMap,
     error::{TARGET_DIAL_STAGE, TransportError},
     limits::ClientLimits,
     routing::{FlowContext, RouteAction, Router},
@@ -333,6 +334,7 @@ pub struct TransparentHandler<O, D = DirectDialer> {
     listeners: SelfListeners,
     sniff_timeout: Option<Duration>,
     limits: ClientLimits,
+    dns_map: Option<Arc<DnsIpMap>>,
     log: Option<Arc<RingLog>>,
     warned: AtomicBool,
 }
@@ -350,6 +352,7 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
             listeners,
             sniff_timeout,
             limits,
+            dns_map: None,
             log: None,
             warned: AtomicBool::new(false),
         }
@@ -358,6 +361,13 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
     /// Reports refused connections (once per handler) to `log`.
     pub fn with_log(mut self, log: Arc<RingLog>) -> Self {
         self.log = Some(log);
+        self
+    }
+
+    /// Uses the names that the split DNS server recently answered with an address to route
+    /// connections whose first bytes do not name a host.
+    pub fn with_dns_map(mut self, map: Arc<DnsIpMap>) -> Self {
+        self.dns_map = Some(map);
         self
     }
 
@@ -409,6 +419,14 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
         };
         let mut stream = PrefixedStream::new(sniffed.buffered, stream);
 
+        // Only a guess, since several names can share an address. A name the client sent
+        // itself takes precedence, and the relay still dials the original address.
+        let dns_domain = self
+            .dns_map
+            .as_ref()
+            .filter(|_| sniffed.domain.is_none())
+            .and_then(|map| map.lookup(dst_ip));
+
         // Naming the domain lets the relay resolve it near the exit.
         let relay_target = match &sniffed.domain {
             Some(domain) => Target::from_domain(domain.clone(), port),
@@ -421,7 +439,7 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
             dst_port: port.get(),
             inbound_name: self.opener.inbound.clone(),
             sniffed_domain: sniffed.domain,
-            dns_domain: None,
+            dns_domain,
             explicit_domain: None,
         };
         let ctx = OpenContext {
@@ -482,6 +500,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        DomainName,
         routing::{CidrTable, DomainRuleSet, RoutingTable, SourceRule},
         selector::{GroupFailurePolicy, RelayGroup, SelectorPolicy},
     };
@@ -696,6 +715,40 @@ mod tests {
             format!("jp:{get}")
         );
         assert_eq!(unsniffed.relayed(), [PUBLIC]);
+    }
+
+    #[tokio::test]
+    async fn dns_answers_name_flows_without_a_host_name() {
+        let map = Arc::new(DnsIpMap::default());
+        for (ip, name) in [
+            ("93.184.216.34", "cn.test"),
+            ("93.184.216.35", "video.test"),
+            ("93.184.216.36", "ads.test"),
+        ] {
+            map.insert(
+                ip.parse().unwrap(),
+                DomainName::parse(name).unwrap(),
+                Duration::from_secs(60),
+            );
+        }
+        let mut harness = Harness::new(Some(Duration::from_secs(2))).await;
+        let handler = Arc::into_inner(harness.handler).unwrap();
+        harness.handler = Arc::new(handler.with_dns_map(map));
+
+        assert_eq!(harness.exchange(LAN, PUBLIC, "\x01raw").await, "\x01raw");
+        assert_eq!(harness.direct(), [PUBLIC]);
+        // The name picks the group, but the relay dials the address the client chose.
+        let other = "93.184.216.35:80";
+        assert_eq!(harness.exchange(LAN, other, "\x01raw").await, "us:\x01raw");
+        assert_eq!(harness.relayed(), [other]);
+        let rejected = harness.exchange(LAN, "93.184.216.36:80", "\x01raw").await;
+        assert_eq!(rejected, "");
+
+        // A sniffed name wins over the DNS name of a shared address.
+        let get = request("site.test");
+        let reply = harness.exchange(LAN, PUBLIC, &get).await;
+        assert_eq!(reply, format!("jp:{get}"));
+        assert_eq!(harness.relayed(), ["site.test:80"]);
     }
 
     #[tokio::test]

@@ -4,9 +4,13 @@
 
 > 潜逵傍通，殊途同归。
 
-潜逵（Qiankui）是一个用 Rust 编写的小型、自托管私有网络中继。本地客户端监听 SOCKS5 连接，通过 TLS 1.3 与 HTTP `CONNECT` 转发每一条 TCP 流，由远端中继在校验身份凭证后向目标地址发起连接。
+潜逵（Qiankui）是一个用 Rust 编写的小型、模块化、自托管私有网络中继与透明网关。既支持桌面端 SOCKS5 使用，也支持在 Linux 路由器上以单二进制运行透明代理（`REDIRECT` / `TPROXY`），基于标准 TLS 1.3 通过 HTTP/2 多路复用（`h2-stream`）或兼容版 HTTP/1.1 `CONNECT` 转发 TCP 流与加密 DNS 查询（`cmd=DNS`）。
 
-v0.1.0 刻意保持结构精简、易于审查：仅支持 TCP、每条代理流使用独立 TLS 连接、单一 Bearer Token 鉴权，并预留可替换的传输层边界。当前版本暂未包含 UDP、TUN、系统级路由、分流规则、多路复用或控制面。
+核心特性：
+- **可插拔传输、绝不自造密码**：`h2-stream` 全双工多路复用承载（推荐前置真实 Caddy HTTPS 门面于 443 端口，也支持独立 TLS 静默回落），同时保留 `h1-connect` 兼容。
+- **多节点分组与熔断容灾**：按组隔离的健康状态机、同会话故障去重，以及固定国家出口的严格失败隔离（绝不跨区串流）。
+- **路由器透明网关就绪**：精简静态 `musl` 路由器构建（`< 10 MiB`）、低内存 CIDR/域名分流引擎、TLS SNI / HTTP Host 嗅探、严格不泄露防污染分流 DNS、`SIGHUP` 热重载，以及华硕梅林 15 秒死人开关内核级不失联脚本（详见 [路由器指南](docs/zh-CN/ROUTER.md)）。
+- **扎实的安全边界**：多具名凭据常量时间校验、强制禁用 TLS 0-RTT、分层并发准入上限，以及默认防私网/SSRF 出口策略。
 
 ## 架构
 
@@ -175,8 +179,10 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 
 潜逵不绑定特定云厂商，仓库提供两条现成部署路径：
 
-- 常规 Linux 服务器 + systemd 服务：[部署指南](docs/zh-CN/DEPLOYMENT.md)
+- 常规 Linux 服务器 + Caddy 门面（`--h2c`）或独立 TLS systemd 服务：[部署指南](docs/zh-CN/DEPLOYMENT.md)
 - 多区域 Azure Container Apps（共享 ACR、Key Vault、托管身份与 GitHub OIDC）：[Azure 部署指南](docs/zh-CN/AZURE.md)
+- Linux / 华硕梅林路由器透明代理、分流 DNS 与内核不失联方案：[路由器指南](docs/zh-CN/ROUTER.md)
+- `v2` 线上协议规范（`h2-stream`、`cmd=TCP/DNS/PING`）：[协议规范](docs/zh-CN/PROTOCOL.md)
 
 Azure 架构只构建一次中继镜像，再分发至所有已配置区域。共享资源位于 `qiankui-shared`，区域资源按 `qiankui-<region>` 与 `qiankui-infra-<region>` 命名。
 
@@ -225,11 +231,14 @@ target/release/qiankui-relay
 
 ## 路线图
 
-1. 加固资源上限、多凭据零停机轮换、结构化错误语义与显式多节点分组（`v0.2` M1）。
-2. 新增 HTTP/2 多路复用承载（`h2-stream`）、专用加密 DNS 流（`cmd=DNS`）、Caddy 门面反代集成与跨架构 musl 静态构建（`v0.2` M2，详见 [协议规范](docs/zh-CN/PROTOCOL.md)）。
-3. 实现 Linux 路由器透明代理（`REDIRECT`/`TPROXY`）、轻量 CIDR/域名分流、防污染分流 DNS 与内核级不失联熔断机制（`v0.3`）。
-4. **待办备选（`v0.4+`）**：在不自造密码学的前提下，引入原生数据报传输（HTTP/3 / MASQUE）与通用 UDP 代理（用于海外游戏、实时语音/通话等场景），以及可选 WebSocket/CDN 承载与流量填充。
-5. 待核心网关成熟后，推进桌面图形客户端与更丰富的多节点编排。
+- **已完成（`v0.2` / `v0.3` 核心能力）**：
+  - 分层并发上限、强类型目标、多凭据零停机轮换、结构化错误语义、独立 Bootstrap 解析器与按组隔离熔断故障转移。
+  - HTTP/2 多路复用承载（`h2-stream`）、专用加密 `cmd=DNS` / `cmd=PING` 流、Caddy `h2c` 门面模板、`SIGHUP` 证书与规则热重载、`qiankui status` 观测，以及 `x86_64`/`aarch64` 静态 `musl` CI 与发布流程。
+  - Linux 路由器透明代理（`REDIRECT`/`TPROXY`）、低内存 CIDR/域名分流引擎、TLS SNI / HTTP Host 嗅探、严格不泄露防污染分流 DNS、独立 OS 线程自检心跳与华硕梅林不失联脚本包。
+- **待办备选（`v0.4+`）**：
+  - 在不自造密码学的前提下，引入原生数据报传输（HTTP/3 / MASQUE）与通用 UDP 代理（用于海外游戏、实时语音/通话等场景）。
+  - 可选 WebSocket / CDN 承载与流首流量填充。
+  - 桌面图形客户端与更丰富的多节点编排。
 
 ## 许可证
 

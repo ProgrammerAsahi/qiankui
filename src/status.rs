@@ -19,7 +19,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::selector::RelayGroup;
+use crate::{health::HealthPhase, selector::RelayGroup};
 
 /// Environment variable that names the status file when `--status-file` is absent.
 pub const STATUS_FILE_ENV: &str = "QIANKUI_STATUS_FILE";
@@ -207,6 +207,9 @@ pub struct StatusSnapshot {
     pub updated_at_unix: u64,
     pub uptime_secs: u64,
     pub active_connections: u64,
+    /// `None` when health monitoring is not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_phase: Option<HealthPhase>,
     pub groups: Vec<GroupStatus>,
     pub inbounds: Vec<InboundStatus>,
     pub recent_events: Vec<LogEntry>,
@@ -235,6 +238,9 @@ impl StatusSnapshot {
             duration(age)
         );
         let _ = writeln!(out, "Active connections: {}", self.active_connections);
+        if let Some(phase) = self.health_phase {
+            let _ = writeln!(out, "Health: {phase}");
+        }
         if !self.inbounds.is_empty() {
             let _ = writeln!(out, "Inbounds:");
             for inbound in &self.inbounds {
@@ -389,6 +395,7 @@ mod tests {
             updated_at_unix: 1_100,
             uptime_secs: 100,
             active_connections: 3,
+            health_phase: Some(HealthPhase::Healthy),
             groups: vec![GroupStatus {
                 name: "default".to_owned(),
                 on_failure: "reject".to_owned(),
@@ -523,6 +530,7 @@ mod tests {
         assert!(rendered.contains("(pid 4242): running"), "{rendered}");
         assert!(rendered.contains("Uptime: 1m 40s"), "{rendered}");
         assert!(rendered.contains("Active connections: 3"), "{rendered}");
+        assert!(rendered.contains("Health: healthy"), "{rendered}");
         assert!(rendered.contains("singapore"), "{rendered}");
         assert!(rendered.contains("[12s ago] warn"), "{rendered}");
 
@@ -531,6 +539,16 @@ mod tests {
         let mut stopped = snapshot(Vec::new());
         stopped.running = false;
         assert!(stopped.render(9_999).contains("): stopped"));
+
+        let mut unmonitored = snapshot(Vec::new());
+        unmonitored.health_phase = None;
+        assert!(!unmonitored.render(1_100).contains("Health:"));
+        let text = toml::to_string(&unmonitored).unwrap();
+        assert!(!text.contains("health_phase"), "{text}");
+        assert_eq!(
+            toml::from_str::<StatusSnapshot>(&text).unwrap(),
+            unmonitored
+        );
     }
 
     #[test]

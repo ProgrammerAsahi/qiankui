@@ -6,9 +6,10 @@ use std::{
 
 use tokio::{
     io::{AsyncWriteExt, BufReader},
+    net::TcpStream,
     time::{Instant, timeout_at},
 };
-use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
+use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 
 use super::tls::{RelayEndpoint, build_connector, classify_tls_error, connect_any, invalid};
 use crate::{
@@ -134,23 +135,7 @@ impl HttpConnectTransport {
         ctx: &OpenContext,
     ) -> Result<BoxedStream, TransportError> {
         let relay_deadline = ctx.deadline.min(Instant::now() + self.connect_timeout);
-        let addrs = self
-            .resolver
-            .resolve(&self.relay_host, self.relay_port, relay_deadline)
-            .await?;
-        let tcp = connect_any(&addrs, relay_deadline, self.outbound_mark).await?;
-
-        let tls = match timeout_at(
-            relay_deadline,
-            self.connector.connect(self.server_name.clone(), tcp),
-        )
-        .await
-        {
-            Err(_) => return Err(TransportError::DeadlineExceeded { stage: "relay_tls" }),
-            Ok(Err(error)) => return Err(classify_tls_error(&error)),
-            Ok(Ok(tls)) => tls,
-        };
-        let mut stream = BufReader::new(tls);
+        let mut stream = BufReader::new(self.connect_tls(relay_deadline).await?);
 
         let authority = target.authority();
         let request = format!(
@@ -207,6 +192,37 @@ impl HttpConnectTransport {
             }),
             status => Err(TransportError::UnexpectedResponse { status }),
         }
+    }
+}
+
+impl HttpConnectTransport {
+    /// Resolves and connects to the relay, and verifies its TLS identity.
+    async fn connect_tls(&self, deadline: Instant) -> Result<TlsStream<TcpStream>, TransportError> {
+        let addrs = self
+            .resolver
+            .resolve(&self.relay_host, self.relay_port, deadline)
+            .await?;
+        let tcp = connect_any(&addrs, deadline, self.outbound_mark).await?;
+        match timeout_at(
+            deadline,
+            self.connector.connect(self.server_name.clone(), tcp),
+        )
+        .await
+        {
+            Err(_) => Err(TransportError::DeadlineExceeded { stage: "relay_tls" }),
+            Ok(Err(error)) => Err(classify_tls_error(&error)),
+            Ok(Ok(tls)) => Ok(tls),
+        }
+    }
+
+    /// Checks that the relay completes a TLS handshake, and returns how long it took.
+    ///
+    /// The credential is not verified, because HTTP `CONNECT` has no probe request.
+    pub async fn probe(&self, ctx: &OpenContext) -> Result<Duration, TransportError> {
+        let started = Instant::now();
+        let deadline = ctx.deadline.min(started + self.connect_timeout);
+        self.connect_tls(deadline).await?;
+        Ok(started.elapsed())
     }
 }
 
