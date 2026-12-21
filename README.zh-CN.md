@@ -1,0 +1,236 @@
+# Qiankui (潜逵)
+
+[English](README.md) | **简体中文**
+
+> 潜逵傍通，殊途同归。
+
+潜逵（Qiankui）是一个用 Rust 编写的小型、自托管私有网络中继。本地客户端监听 SOCKS5 连接，通过 TLS 1.3 与 HTTP `CONNECT` 转发每一条 TCP 流，由远端中继在校验身份凭证后向目标地址发起连接。
+
+v0.1.0 刻意保持结构精简、易于审查：仅支持 TCP、每条代理流使用独立 TLS 连接、单一 Bearer Token 鉴权，并预留可替换的传输层边界。当前版本暂未包含 UDP、TUN、系统级路由、分流规则、多路复用或控制面。
+
+## 架构
+
+```text
+本地应用
+  | SOCKS5
+  v
+qiankui                         运行在本地设备
+  | TLS 1.3 + HTTP CONNECT
+  v
+qiankui-relay                   运行在 Azure Container Apps 或自有服务器
+  | TCP
+  v
+目标服务
+```
+
+客户端只需 `qiankui`，服务器只需 `qiankui-relay`。两个二进制程序在运行时均不依赖 Cargo 或 Rust 工具链。
+
+当前客户端是应用级 SOCKS5 代理，而非全局或智能分流代理。请为需要走代理的应用配置 `127.0.0.1:1080`；未配置该代理的应用继续走默认网络。
+
+## 安装
+
+目前预编译客户端仅支持 Apple Silicon Mac：
+
+```sh
+brew install ProgrammerAsahi/qiankui/qiankui
+```
+
+也可以从 [GitHub Releases](https://github.com/ProgrammerAsahi/qiankui/releases) 直接下载 `qiankui-aarch64-apple-darwin`。客户端发布包不包含服务端二进制。
+
+检查更新：
+
+```sh
+qiankui update --check
+```
+
+直接从 GitHub 下载安装的客户端可以自更新：
+
+```sh
+qiankui update
+```
+
+通过 Homebrew 安装的版本仍由 Homebrew 管理。检测到新版本时，客户端会提示执行：
+
+```sh
+brew upgrade ProgrammerAsahi/qiankui/qiankui
+```
+
+更新清单使用 Minisign 签名。客户端会依次校验清单签名、文件大小、SHA-256 摘要以及新二进制自报的版本号，全部通过后才原子替换当前可执行文件。完整发布流程见 [发布指南](docs/zh-CN/RELEASE.md)。
+
+## 快速开始
+
+### 使用内置 Azure 部署
+
+如果已通过仓库自带的 Azure 基础设施完成部署，且当前 Azure 账号具备读取对应 Key Vault 的权限，可以用脚本一步完成本地配置：
+
+```sh
+az login
+deploy/azure/configure-client.sh --region japaneast
+```
+
+脚本会自动发现对应区域的 Container App 地址，从 Key Vault 拉取私有 CA 证书和中继 Token，并写入 `~/.config/qiankui/config.toml`（全程不会在终端打印 Token）。当前脚本会从源码编译安装客户端，因此需要本机具备 Git 和锁定版本的 Rust 工具链。
+
+启动本地代理：
+
+```sh
+qiankui
+```
+
+在另一个终端测试连通性：
+
+```sh
+curl --proxy socks5h://127.0.0.1:1080 https://example.com
+```
+
+尽量使用 `socks5h://`，这样目标域名解析会由远端中继完成，而不是在本地解析。
+
+### 使用任意自建中继
+
+先执行一次初始化配置。如果不传 `--token`，程序会在隐藏输入模式下提示填写：
+
+```sh
+qiankui config init \
+  --relay https://relay.example.com:8443
+```
+
+如果中继使用的是私有 CA 签发的证书：
+
+```sh
+qiankui config init \
+  --relay https://relay.example.com:8443 \
+  --ca ~/.config/qiankui/relay-ca.pem
+```
+
+初始化完成后，日常启动只需运行：
+
+```sh
+qiankui
+```
+
+查看当前配置（自动隐藏 Token）及配置文件路径：
+
+```sh
+qiankui config show
+qiankui config path
+```
+
+默认配置文件路径为 `~/.config/qiankui/config.toml`，程序会自动将目录权限设为 `0700`、文件权限设为 `0600`。可通过 `--config` 或 `QIANKUI_CONFIG` 指定其他路径；命令行参数和 `QIANKUI_TOKEN` 可临时覆盖配置项，不会改写文件。
+
+## 客户端选项
+
+```text
+config init            创建或覆盖本地配置文件
+config show            查看配置（自动脱敏 Token）
+config path            打印配置文件路径
+run                    启动 SOCKS5 监听（默认子命令）
+update                 验证并安装更新的签名客户端版本
+update --check         仅检查更新，不下载安装
+--config <toml>        指定其他配置文件路径
+--listen <host:port>   SOCKS5 监听地址，默认 127.0.0.1:1080
+--relay <https-url>    中继服务地址
+--token <secret>       Bearer Token（优先使用配置文件或 QIANKUI_TOKEN）
+--ca <pem>             私有 CA 或自签名证书路径
+--insecure             关闭 TLS 证书校验（仅限本地临时调试）
+--connect-timeout <ms> 连接超时时间，默认 10000 毫秒
+```
+
+## 本地端到端测试
+
+生成临时开发证书：
+
+```sh
+make dev-cert
+```
+
+启动本地中继：
+
+```sh
+export QIANKUI_TOKEN='change-this-token-at-least-16-bytes'
+cargo run --bin qiankui-relay -- \
+  --listen 127.0.0.1:8443 \
+  --cert var/dev-cert.pem \
+  --key var/dev-key.pem \
+  --ports 80,443
+```
+
+在另一个终端启动客户端：
+
+```sh
+export QIANKUI_TOKEN='change-this-token-at-least-16-bytes'
+cargo run --bin qiankui -- \
+  --listen 127.0.0.1:1080 \
+  --relay https://127.0.0.1:8443 \
+  --ca var/dev-cert.pem
+```
+
+验证完整链路：
+
+```sh
+curl --proxy socks5h://127.0.0.1:1080 https://example.com
+```
+
+`--insecure` 仅用于短时本地联调，请勿用于常规运行。
+
+## 中继部署
+
+潜逵不绑定特定云厂商，仓库提供两条现成部署路径：
+
+- 常规 Linux 服务器 + systemd 服务：[部署指南](docs/zh-CN/DEPLOYMENT.md)
+- 多区域 Azure Container Apps（共享 ACR、Key Vault、托管身份与 GitHub OIDC）：[Azure 部署指南](docs/zh-CN/AZURE.md)
+
+Azure 架构只构建一次中继镜像，再分发至所有已配置区域。共享资源位于 `qiankui-shared`，区域资源按 `qiankui-<region>` 与 `qiankui-infra-<region>` 命名。
+
+服务端选项：
+
+```text
+--listen <host:port>   监听地址，默认 0.0.0.0:8443
+--cert <pem>           TLS 证书 PEM 路径
+--key <pem>            TLS 私钥 PEM 路径
+--token <secret>       Bearer Token，可通过 QIANKUI_TOKEN 传入
+--ports <list>         允许访问的目标端口，默认 80,443
+--allow-private        允许访问私网、回环和保留地址（默认禁止）
+--connect-timeout <ms> 出站连接超时时间，默认 10000 毫秒
+```
+
+## 安全边界
+
+中继始终强制校验 Token。默认仅允许访问 `80` 和 `443` 端口，并拒绝所有私网、回环、链路本地及保留地址，避免误暴露的中继沦为匿名开放代理或内网探测跳板。
+
+潜逵不记录目标域名，运行日志仅输出启停状态和运维所需的错误信息。
+
+请仅在你拥有或获得明确授权的系统与网络中部署中继，不要架设匿名开放中继，并遵守所在地法律法规与服务商条款。
+
+## 构建与测试
+
+开发构建需要 Rust 1.97.0：
+
+```sh
+make check
+make test
+make release
+```
+
+构建产物位于：
+
+```text
+target/release/qiankui
+target/release/qiankui-relay
+```
+
+服务端二进制需在与目标一致的操作系统和 CPU 架构上构建（或交叉编译）；macOS 产物无法直接运行在 Linux 服务器上。
+
+## 名称由来
+
+项目名 **潜逵（Qiankui）** 出自郭璞《江赋》“潜逵傍通”，意指潜藏于下、四通八达的隐秘通道。
+
+## 路线图
+
+1. 用 HTTP/2 `CONNECT` 多路复用替代当前的单流独立 TLS 连接。
+2. 稳定传输层能力接口与结构化错误语义。
+3. 增加短期凭证与自动证书轮换能力。
+4. 在不自造密码学的前提下探索 HTTP/3、MASQUE 与 UDP 支持。
+5. 待传输内核成熟后，推进透明代理 / TUN、图形客户端与多节点编排。
+
+## 许可证
+
+采用 [Apache License 2.0](LICENSE) 开源许可。

@@ -101,6 +101,6 @@ gh variable set AZURE_BASE_NAME \
   --env "$GITHUB_ENVIRONMENT" \
   --body "$BASE_NAME"
 
-printf 'GitHub %s 环境已接 Azure OIDC，且惟 main 可用；未造客户端密码。\n' "$GITHUB_ENVIRONMENT"
+printf 'Configured GitHub %s environment for Azure OIDC (main branch only; no client secret created).\n' "$GITHUB_ENVIRONMENT"
 gh secret list --repo "$GITHUB_REPOSITORY" --env "$GITHUB_ENVIRONMENT"
 gh variable list --repo "$GITHUB_REPOSITORY" --env "$GITHUB_ENVIRONMENT"

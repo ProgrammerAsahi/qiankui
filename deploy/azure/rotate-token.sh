@@ -118,7 +118,7 @@ while IFS= read -r region_slug; do
   matched=true
   resource_group="${BASE_NAME}-${region_slug}"
   app_name="${BASE_NAME}-relay-${region_slug}"
-  printf '易 %s 符节并重启置邮\n' "$region_slug"
+  printf 'Updating token secret and restarting relay (%s)\n' "$region_slug"
   az containerapp secret set \
     --resource-group "$resource_group" \
     --name "$app_name" \
@@ -144,4 +144,4 @@ if [[ "$matched" != true ]]; then
   exit 2
 fi
 
-printf '符节已易，所选 revision 皆已健康重启；请即运行 configure-client.sh 更新近端。\n'
+printf 'Relay token rotated and selected revisions are healthy. Run configure-client.sh to update local clients.\n'

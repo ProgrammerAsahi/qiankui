@@ -16,9 +16,10 @@ use tokio_rustls::{
 
 use crate::{
     Target,
-    fujie::{Policy, PolicyError, Token},
+    auth::Token,
+    bridge::bridge,
     http_head::read_header,
-    tongliu::bridge,
+    policy::{Policy, PolicyError},
 };
 
 #[derive(Clone)]

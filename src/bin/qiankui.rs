@@ -10,19 +10,19 @@ use std::{
 use anyhow::{Context, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use qiankui::{
-    fujie::Token,
-    gengxin::{self, UpdateStatus},
-    jiandu::{self, ClientConfig},
+    auth::Token,
+    config::{self, ClientConfig},
     runtime::shutdown_signal,
-    shutu::HttpConnectTransport,
     socks5,
+    transport::HttpConnectTransport,
+    update::{self, UpdateStatus},
 };
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
-#[command(name = "qiankui", version, about = "潜逵近端")]
+#[command(name = "qiankui", version, about = "Qiankui local proxy client")]
 struct Args {
-    /// 简牍所在；亦可取自 QIANKUI_CONFIG
+    /// Path to client config file (or set QIANKUI_CONFIG)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -35,43 +35,43 @@ struct Args {
 
 #[derive(Clone, Default, ClapArgs)]
 struct ProxyOptions {
-    /// SOCKS5 所守地址
+    /// Local SOCKS5 listen address
     #[arg(long, global = true)]
     listen: Option<String>,
 
-    /// 置邮 HTTPS 地址
+    /// Relay HTTPS endpoint URL
     #[arg(long, global = true)]
     relay: Option<String>,
 
-    /// 符节；宜用简牍或 QIANKUI_TOKEN，免现于命令史
+    /// Bearer token (prefer config file or QIANKUI_TOKEN over CLI flags)
     #[arg(long, global = true)]
     token: Option<String>,
 
-    /// 自署 CA 或证书 PEM
+    /// Custom CA or self-signed certificate PEM path
     #[arg(long, global = true)]
     ca: Option<PathBuf>,
 
-    /// 不验证 TLS 证书，仅供本地试验
+    /// Disable TLS certificate verification (local testing only)
     #[arg(long, global = true)]
     insecure: bool,
 
-    /// 连接限时，单位毫秒
+    /// Connection timeout in milliseconds
     #[arg(long, global = true)]
     connect_timeout: Option<u64>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// 依简牍起本地 SOCKS5；无子命令时亦行此令
+    /// Start the local SOCKS5 listener (default when no subcommand is given)
     Run,
-    /// 治本地简牍
+    /// Manage local client configuration
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// 察新章，验其署而自更新
+    /// Check for and install signed client updates
     Update {
-        /// 惟察有无新章，不下载安装
+        /// Check for an available update without installing it
         #[arg(long)]
         check: bool,
     },
@@ -79,19 +79,19 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// 新立简牍；缺符节时隐字问之
+    /// Create or replace the local configuration file
     Init {
-        /// 从标准输入读取符节
+        /// Read bearer token from standard input
         #[arg(long)]
         token_stdin: bool,
 
-        /// 覆写既有简牍
+        /// Overwrite an existing configuration file
         #[arg(long)]
         force: bool,
     },
-    /// 示简牍而隐其符节
+    /// Display stored configuration with the token redacted
     Show,
-    /// 示简牍所在
+    /// Print the active configuration file path
     Path,
 }
 
@@ -103,9 +103,9 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if updating {
-                eprintln!("潜逵更新未成：{error:#}");
+                eprintln!("Qiankui update failed: {error:#}");
             } else {
-                eprintln!("潜逵未起：{error:#}");
+                eprintln!("Qiankui failed to start: {error:#}");
             }
             ExitCode::FAILURE
         }
@@ -121,7 +121,7 @@ async fn dispatch(args: Args) -> anyhow::Result<()> {
     match command {
         Some(Command::Update { check }) => handle_update(check),
         command => {
-            let config_path = config.map(Ok).unwrap_or_else(jiandu::default_path)?;
+            let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
             match command {
                 Some(Command::Config { command }) => handle_config(command, &config_path, proxy),
                 Some(Command::Run) | None => run_proxy(&config_path, proxy).await,
@@ -132,22 +132,28 @@ async fn dispatch(args: Args) -> anyhow::Result<()> {
 }
 
 fn handle_update(check_only: bool) -> anyhow::Result<()> {
-    match gengxin::update(check_only)? {
+    match update::update(check_only)? {
         UpdateStatus::UpToDate { current, latest } if current == latest => {
-            println!("潜逵 {current} 已是最新。");
+            println!("qiankui {current} is already up to date.");
         }
         UpdateStatus::UpToDate { current, latest } => {
-            println!("本机为 {current}，较所署稳定章 {latest} 为新；未作改动。");
+            println!(
+                "Local version {current} is newer than the signed stable release {latest}; no changes made."
+            );
         }
         UpdateStatus::Available { current, latest } => {
-            println!("有新章 {latest}（今为 {current}）；署名与清单皆已验明。");
+            println!(
+                "Update available: {latest} (current: {current}); manifest signature verified."
+            );
         }
         UpdateStatus::ManagedByHomebrew { current, latest } => {
-            println!("有新章 {latest}（今为 {current}）。此本由 Homebrew 掌管，请行：");
+            println!(
+                "Update available: {latest} (current: {current}). This installation is managed by Homebrew; run:"
+            );
             println!("brew upgrade ProgrammerAsahi/qiankui/qiankui");
         }
         UpdateStatus::Updated { previous, current } => {
-            println!("潜逵已由 {previous} 更新至 {current}。");
+            println!("Updated qiankui from {previous} to {current}.");
         }
     }
     Ok(())
@@ -163,23 +169,23 @@ fn handle_config(
             let config = new_config(options, token_stdin)?;
             validate_transport(&config)?;
             config.save(config_path, force)?;
-            println!("简牍已书 {}", config_path.display());
+            println!("Saved configuration to {}", config_path.display());
         }
         ConfigCommand::Show => {
             let config = ClientConfig::load(config_path)?;
-            println!("简牍：{}", config_path.display());
-            println!("所守：{}", config.listen);
-            println!("置邮：{}", config.relay);
-            println!("符节：[已藏]");
+            println!("Config: {}", config_path.display());
+            println!("Listen: {}", config.listen);
+            println!("Relay: {}", config.relay);
+            println!("Token: [redacted]");
             match config.ca {
-                Some(path) => println!("信证：{}", path.display()),
-                None => println!("信证：系统根证书"),
+                Some(path) => println!("CA: {}", path.display()),
+                None => println!("CA: system root certificates"),
             }
-            println!("限时：{} 毫秒", config.connect_timeout_ms);
+            println!("Connect timeout: {} ms", config.connect_timeout_ms);
             if config.insecure {
-                println!("验信：已关闭（仅宜试验）");
+                println!("TLS verification: disabled (testing only)");
             } else {
-                println!("验信：已开启");
+                println!("TLS verification: enabled");
             }
         }
         ConfigCommand::Path => println!("{}", config_path.display()),
@@ -226,24 +232,28 @@ fn read_token(argument: Option<String>, token_stdin: bool) -> anyhow::Result<Str
     if let Some(value) = argument.or_else(|| std::env::var("QIANKUI_TOKEN").ok()) {
         return Ok(value);
     }
-    rpassword::prompt_password("符节（输入不显）：").context("could not read token")
+    rpassword::prompt_password("Bearer token (input hidden): ").context("could not read token")
 }
 
 async fn run_proxy(config_path: &Path, options: ProxyOptions) -> anyhow::Result<()> {
     let config = resolve_config(config_path, options)?;
     if config.insecure {
-        eprintln!("警：今未验置邮证书；此法惟宜本地试验。");
+        eprintln!("Warning: TLS certificate verification is disabled; use only for local testing.");
     }
 
     let transport = Arc::new(build_transport(&config)?);
     let listener = TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("could not listen on {}", config.listen))?;
-    println!("潜逵已守 {}；置邮 {}", listener.local_addr()?, config.relay);
+    println!(
+        "Qiankui listening on {} -> relay {}",
+        listener.local_addr()?,
+        config.relay
+    );
 
     tokio::select! {
         result = socks5::serve(listener, transport) => result?,
-        _ = shutdown_signal() => println!("潜逵奉止。"),
+        _ = shutdown_signal() => println!("Qiankui stopped."),
     }
     Ok(())
 }

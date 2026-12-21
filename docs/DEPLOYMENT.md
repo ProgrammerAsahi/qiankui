@@ -1,90 +1,92 @@
-# 潜逵部署之法
+# Deployment Guide
 
-本文分“近端”与“置邮”二处。近端在使用者电脑，置邮可在自有或获准使用之 Linux 服务器，亦可用项目所备的 Azure Container Apps。多区域容器部署详见 [Azure 置邮之法](AZURE.md)。
+**English** | [简体中文](zh-CN/DEPLOYMENT.md)
 
-## 一、职责分界
+This guide covers deploying `qiankui-relay` on a standard Linux server with systemd and connecting a local `qiankui` client. For multi-region Azure Container Apps deployment, see the [Azure Deployment Guide](AZURE.md).
 
-| 所在 | 二进制 | 职责 | 长期开放端口 |
+## 1. Component Boundaries
+
+| Host | Binary | Responsibility | Long-lived Listening Port |
 |---|---|---|---|
-| 本机 | `qiankui` | 监听本机 SOCKS5，将 TCP 请求送往置邮 | 默认仅 `127.0.0.1:1080` |
-| 服务器 | `qiankui-relay` | 终止 TLS、验证符节、连接获准目标 | 建议公网 TCP 443 |
-| 开发机/CI | Cargo 与源码 | 构建、测试 | 无 |
+| Local machine | `qiankui` | Accepts local SOCKS5 requests and forwards TCP streams to the relay | `127.0.0.1:1080` by default |
+| Remote server | `qiankui-relay` | Terminates TLS, authenticates the bearer token, and dials allowed targets | Public TCP `443` recommended |
+| Dev machine / CI | Cargo & source | Build and test | None |
 
-若用 Azure Container Apps，公网入口因平台之限改为 TCP `8443`；程序仍在容器内自行终止 TLS。
+On Azure Container Apps, the external TCP port is `8443` because Azure disallows `80` and `443` on external TCP ingress. The relay still terminates TLS inside the container.
 
-正式部署后，服务器不需要 Node.js，也不需要保存项目源码；若上传已构建的 Linux 二进制，亦不需要 Rust。
+Once deployed, the server does not need source code or a Rust toolchain if you upload a prebuilt Linux binary.
 
-## 二、服务器条件
+## 2. Server Prerequisites
 
-- 一台自有或明确获准使用的 Linux 主机。
-- 一个解析至该主机的域名，例如 `relay.example.com`。
-- 与域名匹配、由可信 CA 签发的证书和私钥。
-- 防火墙或安全组允许客户端访问所选 TCP 端口。
-- 至少一个非匿名、足够随机的符节。
+- A Linux host you own or are authorized to operate.
+- A domain name pointing to the host (for example, `relay.example.com`).
+- A TLS certificate and private key matching that domain, issued by a trusted CA.
+- Firewall or cloud security group rules permitting inbound TCP traffic on your chosen port.
+- A high-entropy bearer token (at least 16 bytes; 32 random hex bytes recommended).
 
-证书续期后须重启 `qiankui-relay`，方能载入新证书。可将此动作接入既有 ACME 客户端的 deploy hook。
+After renewing TLS certificates, restart `qiankui-relay` so it reloads the updated files. You can wire `systemctl restart qiankui-relay` into your ACME client's deploy hook.
 
-## 三、构建服务器二进制
+## 3. Build the Relay Binary
 
-macOS 二进制不可直接运行于 Linux。最简之法是在与目标相同架构的 Linux 环境构建：
+macOS binaries cannot run on Linux. Build `qiankui-relay` on a Linux machine (or CI runner) matching your server's CPU architecture:
 
 ```sh
 git clone https://github.com/ProgrammerAsahi/qiankui.git
 cd qiankui
-cargo build --release --locked --bin qiankui-relay
+cargo build --release --locked --no-default-features --bin qiankui-relay
 ```
 
-构建完成后，安装二进制：
+Install the binary:
 
 ```sh
 sudo install -m 0755 target/release/qiankui-relay /usr/local/bin/qiankui-relay
 ```
 
-也可在 Linux CI 构建后，仅把 `qiankui-relay` 成品传至服务器。发布前应核对成品哈希与构建来源。
+If you build in CI, upload only `qiankui-relay` and verify its SHA-256 digest before installing.
 
-## 四、建立运行身份
+## 4. Create the Service Account and Secrets
 
 ```sh
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin qiankui
 sudo install -d -m 0750 -o root -g qiankui /etc/qiankui
 ```
 
-将证书与私钥置于：
+Place the TLS certificate chain and private key at:
 
 ```text
 /etc/qiankui/cert.pem
 /etc/qiankui/key.pem
 ```
 
-私钥应仅准 root 与 `qiankui` 组读取：
+Restrict key permissions so only `root` and the `qiankui` group can read them:
 
 ```sh
 sudo chown root:qiankui /etc/qiankui/cert.pem /etc/qiankui/key.pem
 sudo chmod 0640 /etc/qiankui/cert.pem /etc/qiankui/key.pem
 ```
 
-生成符节：
+Generate a random bearer token:
 
 ```sh
 openssl rand -hex 32
 ```
 
-以所得值建立 `/etc/qiankui/qiankui.env`：
+Write `/etc/qiankui/qiankui.env`:
 
 ```text
-QIANKUI_TOKEN=将随机符节置于此
+QIANKUI_TOKEN=<your-generated-token>
 ```
 
-并限制权限：
+Lock down the environment file:
 
 ```sh
 sudo chown root:qiankui /etc/qiankui/qiankui.env
 sudo chmod 0640 /etc/qiankui/qiankui.env
 ```
 
-## 五、启用 systemd
+## 5. Enable the systemd Service
 
-项目附有 [`deploy/qiankui-relay.service`](../deploy/qiankui-relay.service)：
+Install the bundled unit file [`deploy/qiankui-relay.service`](../deploy/qiankui-relay.service):
 
 ```sh
 sudo install -m 0644 deploy/qiankui-relay.service /etc/systemd/system/qiankui-relay.service
@@ -93,52 +95,52 @@ sudo systemctl enable --now qiankui-relay
 sudo systemctl status qiankui-relay
 ```
 
-查阅日志：
+Inspect logs with:
 
 ```sh
 sudo journalctl -u qiankui-relay
 ```
 
-服务样例监听 TCP 443，并仅允许目标端口 80、443。若改用 8443，可移除 systemd 单元中的 `CAP_NET_BIND_SERVICE` 两行。
+The sample unit listens on TCP `443` and permits destination ports `80` and `443`. If you listen on `8443` instead, you can remove both `CAP_NET_BIND_SERVICE` lines from the unit file.
 
-## 六、本机运行
+## 6. Run the Local Client
 
-在本机源码目录构建：
+Build `qiankui` on your local machine (or install a release build):
 
 ```sh
 cargo build --release --locked --bin qiankui
 ```
 
-运行：
+Run directly with an environment variable:
 
 ```sh
-export QIANKUI_TOKEN='与服务器相同的符节'
+export QIANKUI_TOKEN='<same-token-as-server>'
 ./target/release/qiankui \
   --listen 127.0.0.1:1080 \
   --relay https://relay.example.com
 ```
 
-应用程序选择 SOCKS5 代理 `127.0.0.1:1080`。命令行试验宜用 `socks5h://`，使域名交由置邮解析：
+Point applications to SOCKS5 proxy `127.0.0.1:1080`. For CLI tests, prefer `socks5h://` so DNS resolution runs on the relay:
 
 ```sh
 curl --proxy socks5h://127.0.0.1:1080 https://example.com
 ```
 
-亦可一次写入本机简牍，此后径行 `qiankui`：
+Alternatively, save the client configuration once and launch with `qiankui`:
 
 ```sh
-qiankui config init --relay https://relay.example.com:8443
+qiankui config init --relay https://relay.example.com
 qiankui config show
 qiankui
 ```
 
-## 七、上线核对
+## 7. Production Checklist
 
-- 置邮未启用 `--allow-private`。
-- 符节不少于 16 字节，且不写入命令历史、仓库或进程参数。
-- 本机 SOCKS5 仅监听回环地址。
-- TLS 证书与域名匹配，近端未使用 `--insecure`。
-- 服务器没有开放匿名中继，目标端口列表取最小集合。
-- 云商安全组与主机防火墙只开放必要入口。
-- 已验证证书续期后的重启流程。
-- 已遵守主机所在地法律、服务商条款及网络所有者授权范围。
+- `--allow-private` is **not** enabled on the relay.
+- The bearer token is at least 16 bytes (ideally 32 random bytes) and never stored in Git, shell history, or CLI arguments.
+- The local SOCKS5 listener binds only to loopback (`127.0.0.1`).
+- The relay certificate matches its domain and the client does not use `--insecure`.
+- The relay enforces authentication and keeps `--ports` minimal.
+- Cloud security groups and host firewalls expose only the required listening port.
+- Certificate renewal triggers a clean `qiankui-relay` restart.
+- Deployment complies with applicable laws, provider terms, and network authorization policies.

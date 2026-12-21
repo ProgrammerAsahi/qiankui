@@ -2,10 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use qiankui::{
     Target,
-    fujie::{Policy, Token},
-    shutu::{HttpConnectTransport, Transport},
+    auth::Token,
+    policy::Policy,
+    relay::{self, RelayConfig},
     socks5,
-    zhiyou::{self, RelayConfig},
+    transport::{HttpConnectTransport, Transport},
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tokio::{
@@ -39,7 +40,7 @@ async fn socks5_round_trips_over_tls_connect() -> anyhow::Result<()> {
     )?);
     let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
     let relay_port = relay_listener.local_addr()?.port();
-    let relay_task = tokio::spawn(zhiyou::serve(relay_listener, relay_config));
+    let relay_task = tokio::spawn(relay::serve(relay_listener, relay_config));
 
     let relay_url = format!("https://127.0.0.1:{relay_port}");
     let transport = Arc::new(HttpConnectTransport::new(
@@ -93,13 +94,13 @@ async fn socks5_round_trips_over_tls_connect() -> anyhow::Result<()> {
     assert_eq!(response[0], 0x05);
     assert_eq!(response[1], 0x00);
 
-    let message = "潜逵初通".as_bytes();
+    let message = b"hello through qiankui";
     client.write_all(message).await?;
     let mut echoed = vec![0_u8; message.len()];
     client.read_exact(&mut echoed).await?;
     assert_eq!(echoed, message);
 
-    let final_message = "殊途同归".as_bytes();
+    let final_message = b"half-close round trip";
     client.write_all(final_message).await?;
     client.shutdown().await?;
     let mut echoed = vec![0_u8; final_message.len()];
@@ -119,7 +120,7 @@ async fn socks5_round_trips_over_tls_connect() -> anyhow::Result<()> {
     domain_client.read_exact(&mut response).await?;
     assert_eq!(response[1], 0x00);
 
-    let domain_message = "置邮析名".as_bytes();
+    let domain_message = "relay-side DNS payload: 潜逵".as_bytes();
     domain_client.write_all(domain_message).await?;
     let mut echoed = vec![0_u8; domain_message.len()];
     domain_client.read_exact(&mut echoed).await?;

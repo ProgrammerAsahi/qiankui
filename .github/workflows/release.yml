@@ -168,7 +168,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          title="潜逵 $GITHUB_REF_NAME"
+          title="Qiankui $GITHUB_REF_NAME"
           state="${{ steps.release_state.outputs.state }}"
           if [[ "$state" == "absent" ]]; then
             gh release create "$GITHUB_REF_NAME" dist/* \

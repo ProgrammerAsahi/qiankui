@@ -19,9 +19,9 @@ use url::Url;
 
 use crate::{
     Target,
-    fujie::Token,
+    auth::Token,
     http_head::read_header,
-    shutu::{BoxedStream, Transport},
+    transport::{BoxedStream, Transport},
 };
 
 #[derive(Clone)]

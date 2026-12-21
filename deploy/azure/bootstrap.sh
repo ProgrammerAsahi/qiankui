@@ -218,7 +218,7 @@ deploy_region() {
   infrastructure_resource_group="${BASE_NAME}-infra-${region_slug}"
   app_name="${BASE_NAME}-relay-${region_slug}"
 
-  printf '\n三、立区域资源（%s）\n' "$region_slug"
+  printf '\n[3/5] Provisioning regional resources (%s)\n' "$region_slug"
   az group create \
     --name "$regional_resource_group" \
     --location "$location" \
@@ -241,7 +241,7 @@ deploy_region() {
   environment_domain="$(region_output "$regional_resource_group" "$region_slug" environmentDefaultDomain)"
   relay_fqdn="$app_name.$environment_domain"
 
-  printf '四、为 %s 署 TLS 信证\n' "$region_slug"
+  printf '[4/5] Issuing regional TLS certificate (%s)\n' "$region_slug"
   issue_region_certificate "$region_slug" "$relay_fqdn"
   az deployment group create \
     --resource-group "$SHARED_RESOURCE_GROUP" \
@@ -254,7 +254,7 @@ deploy_region() {
       runtimeIdentityName="$RUNTIME_IDENTITY_NAME" \
     --output none
 
-  printf '五、起 %s 置邮\n' "$region_slug"
+  printf '[5/5] Deploying relay Container App (%s)\n' "$region_slug"
   deployed=false
   for attempt in $(seq 1 12); do
     if az deployment group create \
@@ -274,7 +274,7 @@ deploy_region() {
       deployed=true
       break
     fi
-    printf '待 RBAC 生效，稍后重试（%s/12）\n' "$attempt" >&2
+    printf 'Waiting for RBAC propagation, retrying (%s/12)\n' "$attempt" >&2
     sleep 15
   done
   if [[ "$deployed" != true ]]; then
@@ -297,7 +297,7 @@ deploy_region() {
     --query properties.latestRevisionName \
     --output tsv)"
   wait_for_revision "$regional_resource_group" "$app_name" "$revision"
-  printf '潜逵置邮已立（%s）：https://%s:8443\n' "$region_slug" "$actual_fqdn"
+  printf 'Qiankui relay deployed (%s): https://%s:8443\n' "$region_slug" "$actual_fqdn"
 }
 
 jq -e '
@@ -325,7 +325,7 @@ SHARED_LOCATION="$(jq -r '.sharedLocation' "$REGIONS_FILE")"
 az account show --output none
 BOOTSTRAP_PRINCIPAL_ID="$(az ad signed-in-user show --query id --output tsv)"
 
-printf '一、立共享资源组与共用资源（%s）\n' "$SHARED_RESOURCE_GROUP"
+printf '[1/5] Provisioning shared resource group and resources (%s)\n' "$SHARED_RESOURCE_GROUP"
 az group create \
   --name "$SHARED_RESOURCE_GROUP" \
   --location "$SHARED_LOCATION" \
@@ -349,7 +349,7 @@ KEY_VAULT_NAME="$(shared_output keyVaultName)"
 RUNTIME_IDENTITY_NAME="$(shared_output runtimeIdentityName)"
 GITHUB_PRINCIPAL_ID="$(shared_output githubPrincipalId)"
 
-printf '二、备共享符节、公证并构建 relay 镜像\n'
+printf '[2/5] Preparing shared token, private CA, and building relay image\n'
 wait_for_vault_access "$KEY_VAULT_NAME"
 if ! secret_exists "$KEY_VAULT_NAME" relay-token; then
   openssl rand -hex 32 | tr -d '\r\n' >"$TEMPORARY/relay-token"
@@ -409,9 +409,9 @@ done < <(jq -c --arg selected "$SELECTED_REGION" \
   '.regions[] | select($selected == "" or .slug == $selected)' \
   "$REGIONS_FILE")
 
-printf '\n继而运行：deploy/azure/configure-github.sh --github-repository %s\n' "$GITHUB_REPOSITORY"
+printf '\nNext: deploy/azure/configure-github.sh --github-repository %s\n' "$GITHUB_REPOSITORY"
 if [[ -n "$SELECTED_REGION" ]]; then
-  printf '再运行：deploy/azure/configure-client.sh --region %s\n' "$SELECTED_REGION"
+  printf 'Then: deploy/azure/configure-client.sh --region %s\n' "$SELECTED_REGION"
 else
-  printf '再运行：deploy/azure/configure-client.sh --region <slug>\n'
+  printf 'Then: deploy/azure/configure-client.sh --region <slug>\n'
 fi

@@ -8,12 +8,12 @@ use std::{
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::fujie::Token;
+use crate::auth::Token;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:1080";
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
-/// 近端所用之简牍。符节仅存于使用者本机，不应入库。
+/// Local client configuration. Tokens stay on the local machine and must not be committed.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {

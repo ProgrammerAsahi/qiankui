@@ -7,7 +7,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Target, TargetError, shutu::Transport, tongliu::bridge};
+use crate::{Target, TargetError, bridge::bridge, transport::Transport};
 
 #[derive(Debug, Error)]
 enum SocksError {

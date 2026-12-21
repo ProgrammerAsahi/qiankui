@@ -3,40 +3,41 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 use anyhow::{Context, bail};
 use clap::Parser;
 use qiankui::{
-    fujie::{Policy, Token, parse_allowed_ports},
+    auth::Token,
+    policy::{Policy, parse_allowed_ports},
+    relay::{self, RelayConfig},
     runtime::shutdown_signal,
-    zhiyou::{self, RelayConfig},
 };
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
-#[command(name = "qiankui-relay", version, about = "潜逵置邮")]
+#[command(name = "qiankui-relay", version, about = "Qiankui remote relay server")]
 struct Args {
-    /// TLS 所守地址
+    /// TLS listen address
     #[arg(long, default_value = "0.0.0.0:8443")]
     listen: String,
 
-    /// TLS 证书 PEM
+    /// TLS certificate PEM path
     #[arg(long)]
     cert: PathBuf,
 
-    /// TLS 私钥 PEM
+    /// TLS private key PEM path
     #[arg(long)]
     key: PathBuf,
 
-    /// 符节；亦可取自 QIANKUI_TOKEN
+    /// Bearer token (or set QIANKUI_TOKEN)
     #[arg(long)]
     token: Option<String>,
 
-    /// 所许目的端口
+    /// Comma-separated list of allowed destination ports
     #[arg(long, default_value = "80,443")]
     ports: String,
 
-    /// 允许私网、回环及保留地址
+    /// Allow private, loopback, and reserved destination addresses
     #[arg(long)]
     allow_private: bool,
 
-    /// 出口连接限时，单位毫秒
+    /// Outbound connection timeout in milliseconds
     #[arg(long, default_value_t = 10_000)]
     connect_timeout: u64,
 }
@@ -46,7 +47,7 @@ async fn main() -> ExitCode {
     match run(Args::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("置邮未起：{error:#}");
+            eprintln!("Qiankui relay failed to start: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -68,11 +69,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("could not listen on {}", args.listen))?;
 
-    println!("置邮已守 {}", listener.local_addr()?);
+    println!("Qiankui relay listening on {}", listener.local_addr()?);
     let mut ports: Vec<_> = allowed_ports.into_iter().collect();
     ports.sort_unstable();
     println!(
-        "所许目的端口：{}",
+        "Allowed destination ports: {}",
         ports
             .iter()
             .map(u16::to_string)
@@ -80,12 +81,14 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .join(",")
     );
     if args.allow_private {
-        eprintln!("警：今许私网与保留地址；惟宜受控试验。");
+        eprintln!(
+            "Warning: private and reserved destination addresses are allowed; use only for controlled testing."
+        );
     }
 
     tokio::select! {
-        result = zhiyou::serve(listener, config) => result?,
-        _ = shutdown_signal() => println!("置邮奉止。"),
+        result = relay::serve(listener, config) => result?,
+        _ = shutdown_signal() => println!("Qiankui relay stopped."),
     }
     Ok(())
 }

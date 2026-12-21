@@ -1,6 +1,6 @@
 # Qiankui (潜逵)
 
-**English** | [文言](README.wy.md)
+**English** | [简体中文](README.zh-CN.md)
 
 > Hidden ways converge; different paths reach the same destination.
 
@@ -219,15 +219,9 @@ target/release/qiankui-relay
 
 Build server binaries on the target operating system and architecture. A macOS binary cannot run on a Linux server.
 
-## Names
+## Name
 
-The source tree uses terms drawn from classical Chinese literature:
-
-- **Qiankui / 潜逵**: the project; from Guo Pu's *Rhapsody on the Yangtze*, “潜逵傍通”.
-- **Shutu / 殊途** (`src/shutu`): replaceable transport paths.
-- **Zhiyou / 置邮** (`src/zhiyou.rs`): the remote relay, named after ancient courier stations.
-- **Fujie / 符节** (`src/fujie`): authentication credentials and egress policy.
-- **Jing / 径** (`src/socks5.rs`): the local SOCKS5 entrance.
+The name **Qiankui (潜逵)** comes from Guo Pu's *Rhapsody on the Yangtze* (《江赋》), “潜逵傍通” — describing hidden passages that branch and connect through to their destination.
 
 ## Roadmap
 

@@ -1,22 +1,24 @@
-# 发章之法
+# Release Process
 
-近端 `qiankui` 以 GitHub Release 为章府，以 Minisign 为署，以 Homebrew tap 为常用取径。远端 `qiankui-relay` 仍由 Azure 流水线独立部署，二者不可混包。
+**English** | [简体中文](zh-CN/RELEASE.md)
 
-## 一章之物
+The `qiankui` client is published through immutable GitHub Releases with Minisign-signed update manifests and distributed via a Homebrew tap. The `qiankui-relay` server binary is deployed separately through the Azure pipeline (or built from source on Linux) and is never bundled into client packages.
 
-标签 `vX.Y.Z` 所发者有：
+## Release Artifacts
 
-- `qiankui-aarch64-apple-darwin`：供内置更新器直接取用。
-- `qiankui-vX.Y.Z-aarch64-apple-darwin.tar.gz`：供 Homebrew 取用。
-- `qiankui-update.json`：稳定章、目标、下载地址、字节数与 SHA-256。
-- `qiankui-update.json.minisig`：前项清单之 Minisign 署名。
-- `SHA256SUMS`：供人工复核诸物。
+Each `vX.Y.Z` tag publishes:
 
-今章仅发 macOS arm64。公钥在 `packaging/qiankui-release.pub`；私钥永不得入库。
+- `qiankui-aarch64-apple-darwin`: standalone binary for the built-in updater.
+- `qiankui-vX.Y.Z-aarch64-apple-darwin.tar.gz`: archive consumed by Homebrew.
+- `qiankui-update.json`: stable channel manifest containing target, download URL, byte size, and SHA-256 digest.
+- `qiankui-update.json.minisig`: Minisign signature for `qiankui-update.json`.
+- `SHA256SUMS`: checksum list for manual verification.
 
-## GitHub 之备
+Current releases target `aarch64-apple-darwin` (Apple Silicon macOS). The public verification key is committed at `packaging/qiankui-release.pub`; the private signing key must never be committed.
 
-仓库设 `release` Environment，并藏四项 Environment Secret：
+## GitHub Environment Setup
+
+Configure a `release` Environment restricted to `v*.*.*` tags with four Environment Secrets:
 
 ```text
 MINISIGN_SECRET_KEY
@@ -25,29 +27,31 @@ HOMEBREW_TAP_DEPLOY_KEY
 HOMEBREW_TAP_KEY_PASSWORD
 ```
 
-此 Environment 仅许 `v*.*.*` 标签取用。前二者署更新清单；后二者惟许写 `ProgrammerAsahi/homebrew-qiankui`。签名私钥宜加密离库备份，密码宜另存密码库。若失签名私钥，不可径易公钥；须先由旧钥所署版本引入新钥，再行轮换。
+The first two sign the update manifest. The latter two are a deploy key scoped strictly to `ProgrammerAsahi/homebrew-qiankui`. Back up the encrypted Minisign private key offline and store its password in a password manager. Never swap `packaging/qiankui-release.pub` directly if a key rotation is needed—ship a transition release signed by the old key that trusts the new key first.
 
-## 发章
+## Cutting a Release
 
-先使 `Cargo.toml` 版本与欲发标签一致，并令主分支 CI 通过：
+Ensure the version in `Cargo.toml` matches the target tag and that `CI` is green on `main`, then push an annotated tag:
 
 ```sh
 git tag -a v0.1.0 -m "qiankui v0.1.0"
 git push origin v0.1.0
 ```
 
-`Release Client` 流水线将复验版本、运行测试、在 GitHub arm64 macOS runner 构建、署清单、以草稿附齐诸物、发布不可变 Release，而后更新 Homebrew Formula。GitHub 又为整章及其资产自署证明；同版本既发，资产与标签皆不可改。若后段失利，重跑时只下载、验明既有章物，不覆写之。
+The `Release Client` workflow verifies the tag matches `Cargo.toml`, runs tests, builds on a GitHub `macos-14` arm64 runner, signs the update manifest, uploads all assets to a draft release, publishes it as an immutable release, waits for GitHub release attestation verification, and updates `Formula/qiankui.rb` in the Homebrew tap. If a downstream step fails after publication, re-running the workflow downloads and verifies existing assets rather than overwriting them.
 
-## 用者更新
+## Client Updates
 
-直接取 GitHub 客户端者可行：
+Clients installed directly from GitHub Releases can check and apply updates via:
 
 ```sh
 qiankui update --check
 qiankui update
 ```
 
-程序先验清单署名，再验二进制长度、SHA-256 与自报版本，最后在原目录原子替换。Homebrew 所装之本仍由 Homebrew 掌管：
+The updater verifies the Minisign signature, checks the downloaded binary size, SHA-256 digest, and `--version` output, and atomically replaces the executable in place.
+
+Homebrew installations remain managed by Homebrew:
 
 ```sh
 brew upgrade ProgrammerAsahi/qiankui/qiankui

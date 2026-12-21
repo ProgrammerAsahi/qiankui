@@ -61,7 +61,7 @@ RELAY_FQDN="$(az containerapp show \
   --query properties.configuration.ingress.fqdn \
   --output tsv)"
 
-printf '一、装近端命令\n'
+printf '[1/2] Installing qiankui client binary\n'
 cargo install \
   --path "$ROOT" \
   --bin qiankui \
@@ -70,7 +70,7 @@ cargo install \
   --quiet
 QIANKUI_BIN="$HOME/.cargo/bin/qiankui"
 
-printf '二、取公证与符节于 Key Vault\n'
+printf '[2/2] Fetching CA certificate and relay token from Key Vault\n'
 CONFIG_DIR="$HOME/.config/qiankui"
 CA_PATH="$CONFIG_DIR/azure-ca.pem"
 mkdir -p "$CONFIG_DIR"
@@ -95,4 +95,4 @@ printf '%s' "$TOKEN" \
       --force
 unset TOKEN
 
-printf '\n近端已备，所择区域为 %s。运行 `qiankui`，本机应用取 SOCKS5 127.0.0.1:1080。\n' "$REGION"
+printf '\nClient configured for region %s. Run `qiankui` and point applications to SOCKS5 127.0.0.1:1080.\n' "$REGION"
