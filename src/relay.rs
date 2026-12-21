@@ -195,6 +195,7 @@ async fn handle_connection(stream: TcpStream, config: Arc<RelayConfig>) {
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .is_err()
+        || stream.flush().await.is_err()
     {
         return;
     }

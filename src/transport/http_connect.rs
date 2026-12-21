@@ -171,23 +171,28 @@ impl HttpConnectTransport {
         }
     }
 
-    /// Opens a tunnelled TCP stream. Every stage shares one deadline: the earlier of
-    /// `ctx.deadline` and this relay's connect timeout.
+    /// Opens a tunnelled TCP stream.
+    ///
+    /// Reaching the relay (bootstrap DNS, TCP connect, TLS handshake, and writing the
+    /// CONNECT request) is bounded by the earlier of `ctx.deadline` and this relay's
+    /// connect timeout. Waiting for the relay's CONNECT response uses `ctx.deadline` so
+    /// the relay's own target-dial timeout (HTTP 504) can arrive first instead of
+    /// misattributing a slow destination to relay failure.
     pub async fn open_tcp(
         &self,
         target: Target,
         ctx: &OpenContext,
     ) -> Result<BoxedStream, TransportError> {
-        let deadline = ctx.deadline.min(Instant::now() + self.connect_timeout);
+        let relay_deadline = ctx.deadline.min(Instant::now() + self.connect_timeout);
         let addrs = self
             .resolver
-            .resolve(&self.relay_host, self.relay_port, deadline)
+            .resolve(&self.relay_host, self.relay_port, relay_deadline)
             .await?;
-        let tcp = connect_any(&addrs, deadline).await?;
+        let tcp = connect_any(&addrs, relay_deadline).await?;
         let _ = tcp.set_nodelay(true);
 
         let tls = match timeout_at(
-            deadline,
+            relay_deadline,
             self.connector.connect(self.server_name.clone(), tcp),
         )
         .await
@@ -206,7 +211,7 @@ impl HttpConnectTransport {
              Connection: keep-alive\r\n\r\n",
             self.token.expose()
         );
-        let written = timeout_at(deadline, async {
+        let written = timeout_at(relay_deadline, async {
             stream.write_all(request.as_bytes()).await?;
             stream.flush().await
         })
@@ -225,10 +230,10 @@ impl HttpConnectTransport {
             Ok(Ok(())) => {}
         }
 
-        let header = match timeout_at(deadline, read_header(&mut stream)).await {
+        let header = match timeout_at(ctx.deadline, read_header(&mut stream)).await {
             Err(_) => {
                 return Err(TransportError::DeadlineExceeded {
-                    stage: "relay_response",
+                    stage: TARGET_DIAL_STAGE,
                 });
             }
             Ok(Err(HeaderError::UnexpectedEof)) => {

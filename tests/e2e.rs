@@ -504,3 +504,82 @@ async fn custom_only_ca_mode_pins_the_private_ca() -> anyhow::Result<()> {
     echo_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn slow_or_blackholed_target_does_not_trip_healthy_relay() -> anyhow::Result<()> {
+    let pki = private_ca()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let token = Token::parse(TOKEN)?;
+
+    // Start a real relay whose outbound policy uses a 200ms dial timeout while the
+    // client's relay connect_timeout is only 100ms — previously the client's 100ms
+    // deadline fired before the relay's 504 and misclassified a slow destination as a
+    // relay failure.
+    let mut allowed = HashSet::new();
+    allowed.insert(echo_port);
+    allowed.insert(65_001);
+    let policy = Policy::new(allowed, true, Duration::from_millis(200))?;
+    let relay_config = Arc::new(RelayConfig::new(
+        &pki.certificate,
+        &pki.key,
+        token.clone(),
+        policy,
+    )?);
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let relay_port = relay_listener.local_addr()?.port();
+    let relay_task = tokio::spawn(relay::serve(relay_listener, relay_config));
+
+    let primary = Carrier::H1Connect(HttpConnectTransport::from_options(HttpConnectOptions {
+        ca_path: Some(pki.ca.clone()),
+        ca_mode: Some(CaMode::CustomOnly),
+        connect_timeout: Duration::from_millis(100),
+        ..HttpConnectOptions::new(format!("https://127.0.0.1:{relay_port}"), token.clone())
+    })?);
+    let backup = Carrier::H1Connect(HttpConnectTransport::from_options(HttpConnectOptions {
+        ca_path: Some(pki.ca.clone()),
+        ca_mode: Some(CaMode::CustomOnly),
+        connect_timeout: Duration::from_millis(100),
+        ..HttpConnectOptions::new("https://127.0.0.1:1".to_owned(), token)
+    })?);
+    let group = RelayGroup::new(
+        "default",
+        vec![("primary".into(), primary), ("backup".into(), backup)],
+        SelectorPolicy::default(),
+        GroupFailurePolicy::Reject,
+    )?;
+
+    // Trigger target-side response timeout (client ctx.deadline = 150ms < relay 200ms)
+    // across 4 attempts; primary must remain Healthy.
+    for _ in 0..4 {
+        let err = group
+            .open_tcp(
+                Target::new("192.0.2.1", 65_001)?,
+                &OpenContext::with_timeout(Duration::from_millis(150)),
+            )
+            .await
+            .err()
+            .expect("blackholed target must fail");
+        assert!(
+            !err.counts_against_relay(),
+            "unexpected relay fault: {err:?}"
+        );
+        assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+    }
+
+    // Primary must still serve a normal destination without tripping to backup.
+    let mut stream = group
+        .open_tcp(
+            Target::new("127.0.0.1", echo_port)?,
+            &OpenContext::with_timeout(Duration::from_secs(2)),
+        )
+        .await?;
+    stream.write_all(b"still-healthy").await?;
+    let mut echoed = [0_u8; 13];
+    timeout(STEP, stream.read_exact(&mut echoed)).await??;
+    assert_eq!(&echoed, b"still-healthy");
+    assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+
+    relay_task.abort();
+    echo_task.abort();
+    Ok(())
+}

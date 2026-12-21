@@ -187,7 +187,7 @@ pub const DEFAULT_NAME: &str = "default";
 const MAX_NAME_BYTES: usize = 64;
 
 /// Command-line and environment values layered over a stored config.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Overrides {
     pub relay: Option<String>,
     /// A token supplied explicitly (command line or environment).
@@ -198,6 +198,21 @@ pub struct Overrides {
     pub connect_timeout_ms: Option<u64>,
     /// Serve a single listener for this group instead of the configured inbounds.
     pub group: Option<String>,
+}
+
+impl fmt::Debug for Overrides {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Overrides")
+            .field("relay", &self.relay)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("listen", &self.listen)
+            .field("ca", &self.ca)
+            .field("insecure", &self.insecure)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("group", &self.group)
+            .finish()
+    }
 }
 
 impl Overrides {
@@ -653,6 +668,12 @@ impl ResolvedConfig {
                 }
                 _ => {}
             }
+            if relay.insecure && relay.ca_mode == Some(CaMode::CustomOnly) {
+                bail!(
+                    "{}: insecure = true cannot be combined with ca_mode = \"custom_only\"",
+                    context()
+                );
+            }
             if let Some(path) = &relay.ca
                 && !path.is_file()
             {
@@ -667,6 +688,12 @@ impl ResolvedConfig {
         let mut group_names = HashSet::new();
         for group in &self.groups {
             validate_name("group", &group.name)?;
+            if cfg!(feature = "router") && group.on_failure == GroupFailurePolicy::Direct {
+                bail!(
+                    "group {}: on_failure = \"direct\" is not permitted in router builds",
+                    group.name
+                );
+            }
             if !group_names.insert(group.name.as_str()) {
                 bail!("group name {} is defined more than once", group.name);
             }
@@ -1145,7 +1172,7 @@ members = ["tokyo", "osaka"]
 [[groups]]
 name = "us"
 members = ["virginia"]
-on_failure = "direct"
+on_failure = "reject"
 
 [[inbounds]]
 name = "jp"
@@ -1205,7 +1232,7 @@ group = "us"
         assert_eq!(config.group("jp").unwrap().members, ["tokyo", "osaka"]);
         assert_eq!(
             config.group("us").unwrap().on_failure,
-            GroupFailurePolicy::Direct
+            GroupFailurePolicy::Reject
         );
         assert_eq!(config.inbounds.len(), 2);
 
@@ -1215,6 +1242,26 @@ group = "us"
             ["tokyo", "osaka"]
         );
         Ok(())
+    }
+
+    #[test]
+    fn direct_failure_policy_is_blocked_only_in_router_builds() {
+        let raw = format!(
+            "[[relays]]\nname = \"a\"\nendpoint = \"https://a.example\"\ntoken = \"{TOKEN_A}\"\n\
+             [[groups]]\nname = \"g\"\nmembers = [\"a\"]\non_failure = \"direct\"\n\
+             [[inbounds]]\nname = \"i\"\nlisten = \"127.0.0.1:1080\"\ngroup = \"g\"\n"
+        );
+        let result = resolve(&raw, &Overrides::default());
+        if cfg!(feature = "router") {
+            let error = result.expect_err("router builds must reject direct fallback");
+            assert!(error.to_string().contains("router builds"), "{error}");
+        } else {
+            let config = result.expect("desktop builds allow explicit direct fallback");
+            assert_eq!(
+                config.group("g").unwrap().on_failure,
+                GroupFailurePolicy::Direct
+            );
+        }
     }
 
     #[test]

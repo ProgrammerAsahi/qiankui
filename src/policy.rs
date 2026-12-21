@@ -236,7 +236,7 @@ const BLOCKED_V4: [(u32, u32); 15] = [
 
 /// Non-public IPv6 ranges as `(network, mask)` pairs. IPv4-mapped and IPv4-compatible
 /// addresses are checked against [`BLOCKED_V4`] instead.
-const BLOCKED_V6: [(u128, u128); 11] = [
+const BLOCKED_V6: [(u128, u128); 14] = [
     v6_net(Ipv6Addr::UNSPECIFIED, 128),
     v6_net(Ipv6Addr::LOCALHOST, 128),
     v6_net(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
@@ -246,8 +246,11 @@ const BLOCKED_V6: [(u128, u128); 11] = [
     v6_net(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
     v6_net(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
     v6_net(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    v6_net(Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+    v6_net(Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 16),
     v6_net(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
     v6_net(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+    v6_net(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
 ];
 
 pub fn is_public_address(address: IpAddr) -> bool {
@@ -326,6 +329,9 @@ mod tests {
             "2001::1",
             "2001:1ff::1",
             "2002:c0a8:101::",
+            "3fff::1",
+            "5f00::1",
+            "fec0::1",
         ] {
             assert!(!is_public_address(address.parse().unwrap()), "{address}");
         }
@@ -338,7 +344,6 @@ mod tests {
             "2606:4700:4700::1111",
             "2001:200::1",
             "::ffff:1.1.1.1",
-            "fec0::1",
         ] {
             assert!(is_public_address(address.parse().unwrap()), "{address}");
         }

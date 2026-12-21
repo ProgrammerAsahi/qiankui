@@ -162,9 +162,15 @@ impl BootstrapResolver {
         }
 
         let lease = self.lease(&host)?;
-        let _guard = timeout_at(deadline, lease.flight.lock())
-            .await
-            .map_err(|_| TransportError::DeadlineExceeded { stage: STAGE })?;
+        let _guard = match timeout_at(deadline, lease.flight.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self
+                    .cached(&host, Instant::now(), true)
+                    .map(with_port)
+                    .ok_or(TransportError::DeadlineExceeded { stage: STAGE });
+            }
+        };
         // Another caller may have completed the query while this one waited.
         if let Some(addrs) = self.cached(&host, Instant::now(), false) {
             return Ok(with_port(addrs));
@@ -176,10 +182,21 @@ impl BootstrapResolver {
                 Ok(with_port(addrs))
             }
             Err(error) => self
-                .cached(&host, Instant::now(), true)
+                .extend_stale_grace(&host, Instant::now())
                 .map(with_port)
                 .ok_or(error),
         }
+    }
+
+    fn extend_stale_grace(&self, host: &str, now: Instant) -> Option<Vec<IpAddr>> {
+        let mut cache = self.cache.lock().expect("bootstrap cache lock poisoned");
+        let entry = cache.get_mut(host)?;
+        if now >= entry.stale_until {
+            return None;
+        }
+        let grace = self.options.min_ttl.max(Duration::from_secs(5));
+        entry.fresh_until = (now + grace).min(entry.stale_until);
+        Some(entry.addrs.clone())
     }
 
     fn cached(&self, host: &str, now: Instant, allow_stale: bool) -> Option<Vec<IpAddr>> {

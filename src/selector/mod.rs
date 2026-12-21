@@ -119,6 +119,7 @@ pub struct HealthTracker {
     probes_in_flight: u32,
     last_failed_epoch: Option<u64>,
     jitter_seed: u64,
+    identity_failed: bool,
 }
 
 impl HealthTracker {
@@ -133,11 +134,16 @@ impl HealthTracker {
             probes_in_flight: 0,
             last_failed_epoch: None,
             jitter_seed,
+            identity_failed: false,
         }
     }
 
     pub fn state(&self) -> HealthState {
         self.state
+    }
+
+    pub fn is_identity_failed(&self) -> bool {
+        self.identity_failed
     }
 
     fn enter(&mut self, state: HealthState, now: Instant) {
@@ -184,6 +190,7 @@ impl HealthTracker {
         self.release(admission);
         self.consecutive_failures = 0;
         self.last_failed_epoch = None;
+        self.identity_failed = false;
         match self.state {
             HealthState::Healthy => {
                 // A long healthy stretch forgets earlier openings.
@@ -197,6 +204,9 @@ impl HealthTracker {
                 }
             }
             HealthState::HalfOpen => {
+                if admission != Admission::Probe {
+                    return;
+                }
                 self.consecutive_successes += 1;
                 if self.consecutive_successes >= policy.recovery_successes
                     && now.saturating_duration_since(self.since) >= policy.min_state_hold
@@ -213,8 +223,9 @@ impl HealthTracker {
 
     /// Records a failure. Returns whether it counted against the member.
     ///
-    /// Failures that do not implicate the relay are ignored, as are repeated failures
-    /// reported for the same `session_epoch` (one dead session is one fault).
+    /// Failures that do not implicate the relay are ignored (and target-scoped protocol
+    /// responses during a HalfOpen probe prove the relay itself is alive), as are repeated
+    /// failures reported for the same `session_epoch` (one dead session is one fault).
     pub fn record_failure(
         &mut self,
         admission: Admission,
@@ -223,8 +234,20 @@ impl HealthTracker {
         policy: &SelectorPolicy,
         now: Instant,
     ) -> bool {
-        self.release(admission);
         if !error.counts_against_relay() {
+            if admission == Admission::Probe
+                && matches!(error.scope(), crate::error::ErrorScope::Target)
+            {
+                self.record_success(admission, policy, now);
+            } else {
+                self.release(admission);
+            }
+            return false;
+        }
+        self.release(admission);
+        // Ignore late Normal failures that arrive after the member has already entered
+        // HalfOpen so stale pre-breaker requests cannot re-open a fresh probe cycle.
+        if self.state == HealthState::HalfOpen && admission == Admission::Normal {
             return false;
         }
         if let Some(epoch) = session_epoch {
@@ -232,6 +255,9 @@ impl HealthTracker {
                 return false;
             }
             self.last_failed_epoch = Some(epoch);
+        }
+        if matches!(error, TransportError::TlsIdentityFailed(_)) {
+            self.identity_failed = true;
         }
         self.consecutive_successes = 0;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
@@ -463,14 +489,28 @@ impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
             }
         }
 
+        let any_identity_failed = self
+            .members
+            .iter()
+            .any(|member| member.tracker().is_identity_failed());
         match self.on_failure {
-            GroupFailurePolicy::Reject => Err(last_error.unwrap_or_else(|| {
-                TransportError::RelayConnectFailed(format!(
-                    "no relay in group {} is available",
-                    self.name
-                ))
-            })),
-            GroupFailurePolicy::Direct => dial_direct(&target, ctx.deadline).await,
+            GroupFailurePolicy::Direct if !any_identity_failed => {
+                dial_direct(&target, ctx.deadline).await
+            }
+            GroupFailurePolicy::Reject | GroupFailurePolicy::Direct => Err(last_error
+                .unwrap_or_else(|| {
+                    if any_identity_failed {
+                        TransportError::TlsIdentityFailed(format!(
+                            "group {} disabled after TLS identity failure; direct fallback refused",
+                            self.name
+                        ))
+                    } else {
+                        TransportError::RelayConnectFailed(format!(
+                            "no relay in group {} is available",
+                            self.name
+                        ))
+                    }
+                })),
         }
     }
 }
@@ -491,7 +531,12 @@ async fn dial_direct(target: &Target, deadline: Instant) -> Result<BoxedStream, 
         Ok(Err(_)) => return Err(TransportError::TargetDnsFailed),
         Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
     };
+    let mut permitted = false;
     for address in addrs {
+        if !crate::policy::is_public_address(address.ip()) {
+            continue;
+        }
+        permitted = true;
         match timeout_at(deadline, TcpStream::connect(address)).await {
             Err(_) => {
                 return Err(TransportError::DeadlineExceeded {
@@ -505,7 +550,11 @@ async fn dial_direct(target: &Target, deadline: Instant) -> Result<BoxedStream, 
             Ok(Err(_)) => {}
         }
     }
-    Err(TransportError::TargetConnectFailed)
+    if permitted {
+        Err(TransportError::TargetConnectFailed)
+    } else {
+        Err(TransportError::PolicyDenied)
+    }
 }
 
 #[cfg(test)]
@@ -884,9 +933,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_policy_dials_the_target_itself() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+    async fn direct_policy_rejects_private_targets_and_identity_failures() {
         let (only, _) = Fake::new(Some(relay_error()));
         let group = RelayGroup::new(
             "fallback",
@@ -895,8 +942,60 @@ mod tests {
             GroupFailurePolicy::Direct,
         )
         .unwrap();
-        let direct = Target::new("127.0.0.1", port).unwrap();
-        assert!(group.open_tcp(direct, &ctx()).await.is_ok());
-        assert!(listener.accept().await.is_ok());
+        let loopback = Target::new("127.0.0.1", 443).unwrap();
+        assert_eq!(
+            group.open_tcp(loopback, &ctx()).await.err(),
+            Some(TransportError::PolicyDenied)
+        );
+
+        let (mitm, _) = Fake::new(Some(TransportError::TlsIdentityFailed("bad cert".into())));
+        let identity_group = RelayGroup::new(
+            "identity-protected",
+            vec![("only".into(), mitm)],
+            policy(),
+            GroupFailurePolicy::Direct,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let err = identity_group.open_tcp(target(), &ctx()).await.err();
+            assert!(matches!(err, Some(TransportError::TlsIdentityFailed(_))));
+        }
+        assert_eq!(identity_group.health("only"), Some(HealthState::Open));
+        // Even once the breaker is open, Direct fallback must refuse to downgrade after
+        // a TLS identity failure.
+        let err = identity_group.open_tcp(target(), &ctx()).await.err();
+        assert!(matches!(err, Some(TransportError::TlsIdentityFailed(_))));
+    }
+
+    #[test]
+    fn half_open_probe_treats_target_errors_as_relay_alive_and_ignores_late_normal_faults() {
+        let p = SelectorPolicy {
+            open_threshold: 1,
+            recovery_successes: 1,
+            min_state_hold: Duration::ZERO,
+            base_cooldown: Duration::from_secs(5),
+            jitter_percent: 0,
+            ..policy()
+        };
+        let t0 = Instant::now();
+        let mut tracker = HealthTracker::new(7, t0);
+        let stale_normal = tracker.try_admit(&p, t0).unwrap();
+        assert_eq!(stale_normal, Admission::Normal);
+
+        // Open the breaker and advance past cooldown into HalfOpen.
+        tracker.record_failure(Admission::Normal, &relay_error(), None, &p, t0);
+        assert_eq!(tracker.state(), HealthState::Open);
+        let t1 = t0 + Duration::from_secs(6);
+        let probe = tracker.try_admit(&p, t1).unwrap();
+        assert_eq!(probe, Admission::Probe);
+        assert_eq!(tracker.state(), HealthState::HalfOpen);
+
+        // A late failure from a Normal request admitted before opening must not re-open HalfOpen.
+        assert!(!tracker.record_failure(stale_normal, &relay_error(), None, &p, t1));
+        assert_eq!(tracker.state(), HealthState::HalfOpen);
+
+        // A target-scoped error (e.g. HTTP 403/502/504) proves the relay is alive and recovers it.
+        assert!(!tracker.record_failure(probe, &TransportError::PolicyDenied, None, &p, t1));
+        assert_eq!(tracker.state(), HealthState::Healthy);
     }
 }
