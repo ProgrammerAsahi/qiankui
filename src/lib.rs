@@ -6,6 +6,7 @@ pub mod error;
 pub mod http_head;
 pub mod limits;
 pub mod policy;
+pub mod protocol;
 pub mod relay;
 pub mod runtime;
 pub mod selector;

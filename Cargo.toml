@@ -21,7 +21,10 @@ router = []
 
 [dependencies]
 anyhow = "1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
+h2 = "0.4"
+http = "1"
 minisign-verify = { version = "0.2.5", optional = true }
 rpassword = "7"
 semver = { version = "1", optional = true }

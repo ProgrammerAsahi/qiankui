@@ -1,5 +1,4 @@
 use std::{
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -7,20 +6,11 @@ use std::{
 
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    net::TcpStream,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{
-        self, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        crypto::CryptoProvider,
-        pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
-    },
-};
-use url::{Host, Url};
+use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 
+use super::tls::{RelayEndpoint, build_connector, classify_tls_error, connect_any, invalid};
 use crate::{
     Target,
     auth::Token,
@@ -74,10 +64,6 @@ pub struct HttpConnectTransport {
     resolver: Arc<BootstrapResolver>,
 }
 
-fn invalid(message: impl Into<String>) -> TransportError {
-    TransportError::InvalidConfig(message.into())
-}
-
 impl HttpConnectTransport {
     /// Convenience constructor using the system resolver and the default CA mode.
     pub fn new(
@@ -96,60 +82,23 @@ impl HttpConnectTransport {
     }
 
     pub fn from_options(options: HttpConnectOptions) -> Result<Self, TransportError> {
-        let relay = Url::parse(&options.endpoint).map_err(|_| invalid("relay URL is invalid"))?;
-        if relay.scheme() != "https" {
-            return Err(invalid("relay URL must use https"));
-        }
-        if !relay.username().is_empty() || relay.password().is_some() {
-            return Err(invalid("relay URL must not contain credentials"));
-        }
-        if relay.path() != "/" || relay.query().is_some() || relay.fragment().is_some() {
-            return Err(invalid(
-                "relay URL must not contain a path, query, or fragment",
-            ));
-        }
-
-        let port = relay
-            .port_or_known_default()
-            .ok_or_else(|| invalid("relay URL must contain a port"))?;
-        // `Url::host_str` brackets IPv6 literals; use the typed host so the TLS server
-        // name and the socket address are both built from the bare address.
-        let relay_host = match relay.host() {
-            Some(Host::Domain(domain)) => domain.to_owned(),
-            Some(Host::Ipv4(ip)) => ip.to_string(),
-            Some(Host::Ipv6(ip)) => ip.to_string(),
-            None => return Err(invalid("relay URL must contain a host")),
-        };
-        let server_name = options
-            .sni_override
-            .clone()
-            .unwrap_or_else(|| relay_host.clone());
-        let server_name = ServerName::try_from(server_name)
-            .map_err(|_| invalid("relay TLS server name is invalid"))?;
+        let endpoint = RelayEndpoint::parse(&options.endpoint, options.sni_override.as_deref())?;
         if options.connect_timeout.is_zero() {
             return Err(invalid("relay connect timeout must be greater than zero"));
         }
-
-        if cfg!(feature = "router") && options.insecure {
-            return Err(invalid(
-                "disabling TLS certificate verification is not supported in router builds",
-            ));
-        }
-        let ca_mode = effective_ca_mode(options.ca_mode, options.ca_path.as_deref())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = client_tls_config(
-            provider,
+        let connector = build_connector(
             options.ca_path.as_deref(),
-            ca_mode,
+            options.ca_mode,
             options.insecure,
+            &[b"http/1.1"],
         )?;
 
         Ok(Self {
-            relay_host,
-            relay_port: port,
-            server_name,
+            relay_host: endpoint.host,
+            relay_port: endpoint.port,
+            server_name: endpoint.server_name,
             token: options.token,
-            connector: TlsConnector::from(Arc::new(config)),
+            connector,
             connect_timeout: options.connect_timeout,
             resolver: options.resolver,
         })
@@ -157,11 +106,7 @@ impl HttpConnectTransport {
 
     /// The relay socket authority, with IPv6 literals bracketed exactly once.
     pub fn relay_authority(&self) -> String {
-        if self.relay_host.contains(':') {
-            format!("[{}]:{}", self.relay_host, self.relay_port)
-        } else {
-            format!("{}:{}", self.relay_host, self.relay_port)
-        }
+        super::tls::authority(&self.relay_host, self.relay_port)
     }
 
     pub fn capabilities(&self) -> TransportCapabilities {
@@ -189,7 +134,6 @@ impl HttpConnectTransport {
             .resolve(&self.relay_host, self.relay_port, relay_deadline)
             .await?;
         let tcp = connect_any(&addrs, relay_deadline).await?;
-        let _ = tcp.set_nodelay(true);
 
         let tls = match timeout_at(
             relay_deadline,
@@ -289,174 +233,6 @@ fn parse_status(header: &[u8]) -> Result<u16, TransportError> {
     }
 }
 
-/// Connects to the first reachable address, dividing the remaining budget evenly
-/// across the addresses not yet tried.
-async fn connect_any(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, TransportError> {
-    let mut last = TransportError::RelayConnectFailed("relay has no addresses".into());
-    for (index, address) in addrs.iter().enumerate() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(TransportError::DeadlineExceeded { stage: "relay_tcp" });
-        }
-        let budget = remaining / (addrs.len() - index) as u32;
-        match timeout(budget, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(error)) => {
-                last = TransportError::RelayConnectFailed(format!("{address}: {error}"));
-            }
-            Err(_) if Instant::now() >= deadline => {
-                return Err(TransportError::DeadlineExceeded { stage: "relay_tcp" });
-            }
-            Err(_) => {
-                last = TransportError::RelayConnectFailed(format!("{address}: timed out"));
-            }
-        }
-    }
-    Err(last)
-}
-
-fn classify_tls_error(error: &std::io::Error) -> TransportError {
-    let rustls_error = error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
-    match rustls_error {
-        Some(
-            inner @ (rustls::Error::InvalidCertificate(_)
-            | rustls::Error::NoCertificatesPresented
-            | rustls::Error::UnsupportedNameType),
-        ) => TransportError::TlsIdentityFailed(inner.to_string()),
-        Some(inner) => TransportError::RelayConnectFailed(format!("TLS handshake failed: {inner}")),
-        None => TransportError::RelayConnectFailed(format!("TLS handshake failed: {error}")),
-    }
-}
-
-fn effective_ca_mode(
-    mode: Option<CaMode>,
-    ca_path: Option<&Path>,
-) -> Result<CaMode, TransportError> {
-    match (mode, ca_path) {
-        (None, None) => Ok(CaMode::System),
-        (None, Some(_)) => Ok(CaMode::SystemAndCustom),
-        (Some(CaMode::System), None) => Ok(CaMode::System),
-        (Some(CaMode::System), Some(_)) => Err(invalid(
-            "ca_mode = \"system\" cannot be combined with a custom CA file",
-        )),
-        (Some(mode @ (CaMode::CustomOnly | CaMode::SystemAndCustom)), None) => Err(invalid(
-            format!("ca_mode = \"{}\" requires a CA file", ca_mode_name(mode)),
-        )),
-        (Some(mode), Some(_)) => Ok(mode),
-    }
-}
-
-fn ca_mode_name(mode: CaMode) -> &'static str {
-    match mode {
-        CaMode::System => "system",
-        CaMode::CustomOnly => "custom_only",
-        CaMode::SystemAndCustom => "system_and_custom",
-    }
-}
-
-fn client_tls_config(
-    provider: Arc<CryptoProvider>,
-    ca_path: Option<&Path>,
-    ca_mode: CaMode,
-    insecure: bool,
-) -> Result<ClientConfig, TransportError> {
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|_| invalid("could not configure TLS protocol versions"))?;
-
-    let mut config = if insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification { provider }))
-            .with_no_client_auth()
-    } else {
-        let mut roots = match ca_mode {
-            CaMode::System | CaMode::SystemAndCustom => {
-                RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-            }
-            CaMode::CustomOnly => RootCertStore::empty(),
-        };
-        if ca_mode != CaMode::System
-            && let Some(path) = ca_path
-        {
-            add_ca_file(&mut roots, path)?;
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    // 0-RTT data is replayable and would carry the bearer token; never send it.
-    config.enable_early_data = false;
-    Ok(config)
-}
-
-fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), TransportError> {
-    let mut count = 0;
-    let certificates = CertificateDer::pem_file_iter(path)
-        .map_err(|_| invalid(format!("could not open CA file {}", path.display())))?;
-    for certificate in certificates {
-        let certificate = certificate
-            .map_err(|_| invalid(format!("could not parse CA file {}", path.display())))?;
-        roots.add(certificate).map_err(|_| {
-            invalid(format!(
-                "could not add CA certificate from {}",
-                path.display()
-            ))
-        })?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(invalid(format!(
-            "CA file {} contains no certificates",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-struct NoCertificateVerification {
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _certificate: &CertificateDer<'_>,
-        _signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _certificate: &CertificateDer<'_>,
-        _signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
@@ -527,36 +303,18 @@ mod tests {
     }
 
     #[test]
-    fn tls_early_data_is_disabled() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = client_tls_config(provider, None, CaMode::System, false).unwrap();
-        assert!(!config.enable_early_data);
-        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
-        let insecure = client_tls_config(
-            Arc::new(rustls::crypto::ring::default_provider()),
+    fn advertises_only_http1_alpn() {
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let config = super::super::tls::client_tls_config(
+            provider,
             None,
             CaMode::System,
-            true,
+            false,
+            &[b"http/1.1"],
         )
         .unwrap();
-        assert!(!insecure.enable_early_data);
-    }
-
-    #[test]
-    fn ca_mode_requires_a_consistent_ca_file() {
-        let path = Path::new("/ca.pem");
-        assert_eq!(effective_ca_mode(None, None).unwrap(), CaMode::System);
-        assert_eq!(
-            effective_ca_mode(None, Some(path)).unwrap(),
-            CaMode::SystemAndCustom
-        );
-        assert_eq!(
-            effective_ca_mode(Some(CaMode::CustomOnly), Some(path)).unwrap(),
-            CaMode::CustomOnly
-        );
-        assert!(effective_ca_mode(Some(CaMode::CustomOnly), None).is_err());
-        assert!(effective_ca_mode(Some(CaMode::SystemAndCustom), None).is_err());
-        assert!(effective_ca_mode(Some(CaMode::System), Some(path)).is_err());
+        assert!(!config.enable_early_data);
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
     #[test]
@@ -601,7 +359,7 @@ mod tests {
         use tokio::{io::AsyncReadExt, net::TcpListener};
         use tokio_rustls::{
             TlsAcceptor,
-            rustls::{ServerConfig, pki_types::PrivateKeyDer},
+            rustls::{self, ServerConfig, pki_types::PrivateKeyDer},
         };
 
         let rcgen::CertifiedKey { cert, signing_key } =

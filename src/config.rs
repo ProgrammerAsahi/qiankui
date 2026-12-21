@@ -17,7 +17,10 @@ use crate::{
     bootstrap::{BootstrapOptions, BootstrapResolver},
     error::TransportError,
     selector::{GroupFailurePolicy, RelayGroup, SelectorPolicy},
-    transport::{CaMode, Carrier, HttpConnectOptions, HttpConnectTransport},
+    transport::{
+        self, CaMode, Carrier, DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2StreamOptions,
+        H2StreamTransport, HttpConnectOptions, HttpConnectTransport,
+    },
 };
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:1080";
@@ -239,15 +242,23 @@ pub enum TransportKind {
     #[default]
     #[serde(rename = "h1-connect")]
     H1Connect,
+    #[serde(rename = "h2-stream")]
+    H2Stream,
 }
 
 impl fmt::Display for TransportKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::H1Connect => "h1-connect",
+            Self::H2Stream => "h2-stream",
         })
     }
 }
+
+/// Default HTTP/2 sessions per `h2-stream` relay.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 2;
+/// Default concurrent streams per `h2-stream` session.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum InboundKind {
@@ -287,9 +298,33 @@ pub struct RelaySpec {
     pub static_addrs: Vec<SocketAddr>,
     pub connect_timeout: Duration,
     pub insecure: bool,
+    /// `h2-stream` request path; defaults to [`DEFAULT_PATH`].
+    pub path: Option<String>,
+    /// `h2-stream` credential header; defaults to [`DEFAULT_AUTH_HEADER`].
+    pub auth_header: Option<String>,
+    /// `h2-stream` session pool size; defaults to [`DEFAULT_MAX_CONNECTIONS`].
+    pub max_connections: Option<usize>,
+    /// `h2-stream` streams per session; defaults to [`DEFAULT_MAX_CONCURRENT_STREAMS`].
+    pub max_concurrent_streams: Option<usize>,
 }
 
 impl RelaySpec {
+    /// The names of `h2-stream`-only fields that are set.
+    fn h2_fields(&self) -> Vec<&'static str> {
+        [
+            ("path", self.path.is_some()),
+            ("auth_header", self.auth_header.is_some()),
+            ("max_connections", self.max_connections.is_some()),
+            (
+                "max_concurrent_streams",
+                self.max_concurrent_streams.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect()
+    }
+
     pub fn build_carrier(&self) -> Result<Carrier, TransportError> {
         let resolver = BootstrapResolver::new(BootstrapOptions {
             static_addrs: self.static_addrs.clone(),
@@ -308,6 +343,25 @@ impl RelaySpec {
                 resolver: Arc::new(resolver),
             })
             .map(Carrier::H1Connect),
+            TransportKind::H2Stream => H2StreamTransport::from_options(H2StreamOptions {
+                path: self.path.clone().unwrap_or_else(|| DEFAULT_PATH.to_owned()),
+                auth_header: self
+                    .auth_header
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_AUTH_HEADER.to_owned()),
+                ca_path: self.ca.clone(),
+                ca_mode: self.ca_mode,
+                sni_override: self.sni.clone(),
+                insecure: self.insecure,
+                connect_timeout: self.connect_timeout,
+                resolver: Arc::new(resolver),
+                max_connections: self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+                max_concurrent_streams: self
+                    .max_concurrent_streams
+                    .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS),
+                ..H2StreamOptions::new(self.endpoint.clone(), self.token.clone())
+            })
+            .map(Carrier::H2Stream),
         }
     }
 }
@@ -376,6 +430,10 @@ struct RawRelay {
     connect_timeout_ms: u64,
     #[serde(default)]
     insecure: bool,
+    path: Option<String>,
+    auth_header: Option<String>,
+    max_connections: Option<usize>,
+    max_concurrent_streams: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -488,6 +546,10 @@ impl ResolvedConfig {
                     .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
             )?,
             insecure: overrides.insecure || raw.insecure.unwrap_or(false),
+            path: None,
+            auth_header: None,
+            max_connections: None,
+            max_concurrent_streams: None,
         };
         Ok(Self {
             schema_version: raw.schema_version.unwrap_or(CURRENT_SCHEMA_VERSION),
@@ -674,6 +736,44 @@ impl ResolvedConfig {
                     context()
                 );
             }
+            match relay.transport {
+                TransportKind::H1Connect => {
+                    let fields = relay.h2_fields();
+                    if !fields.is_empty() {
+                        bail!(
+                            "{}: {} only apply to transport = \"h2-stream\"",
+                            context(),
+                            fields.join(", ")
+                        );
+                    }
+                }
+                TransportKind::H2Stream => {
+                    if let Some(path) = &relay.path {
+                        transport::validate_path(path).with_context(context)?;
+                    }
+                    if let Some(name) = &relay.auth_header {
+                        transport::parse_auth_header(name).with_context(context)?;
+                    }
+                    if let Some(count) = relay.max_connections
+                        && !(1..=transport::MAX_CONNECTIONS).contains(&count)
+                    {
+                        bail!(
+                            "{}: max_connections must be between 1 and {}",
+                            context(),
+                            transport::MAX_CONNECTIONS
+                        );
+                    }
+                    if let Some(count) = relay.max_concurrent_streams
+                        && !(1..=transport::MAX_CONCURRENT_STREAMS).contains(&count)
+                    {
+                        bail!(
+                            "{}: max_concurrent_streams must be between 1 and {}",
+                            context(),
+                            transport::MAX_CONCURRENT_STREAMS
+                        );
+                    }
+                }
+            }
             if let Some(path) = &relay.ca
                 && !path.is_file()
             {
@@ -795,6 +895,22 @@ impl ResolvedConfig {
                 let _ = writeln!(out, "    Region: {region}");
             }
             let _ = writeln!(out, "    Transport: {}", relay.transport);
+            if relay.transport == TransportKind::H2Stream {
+                let _ = writeln!(
+                    out,
+                    "    Path: {} (credential header: {})",
+                    relay.path.as_deref().unwrap_or(DEFAULT_PATH),
+                    relay.auth_header.as_deref().unwrap_or(DEFAULT_AUTH_HEADER)
+                );
+                let _ = writeln!(
+                    out,
+                    "    Sessions: up to {} x {} streams",
+                    relay.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+                    relay
+                        .max_concurrent_streams
+                        .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS)
+                );
+            }
             let token = match &relay.token_source {
                 TokenSource::Inline => "[redacted]".to_owned(),
                 TokenSource::File(path) => format!("[redacted] from {}", path.display()),
@@ -909,6 +1025,10 @@ fn resolve_relay(
         connect_timeout: timeout_from_ms(timeout_override.unwrap_or(raw.connect_timeout_ms))
             .with_context(|| format!("relay {name}"))?,
         insecure: raw.insecure,
+        path: raw.path,
+        auth_header: raw.auth_header,
+        max_connections: raw.max_connections,
+        max_concurrent_streams: raw.max_concurrent_streams,
         name,
     })
 }
@@ -1242,6 +1362,111 @@ group = "us"
             ["tokyo", "osaka"]
         );
         Ok(())
+    }
+
+    #[test]
+    fn loads_h2_stream_relays() -> anyhow::Result<()> {
+        let contents = format!(
+            r#"
+[[relays]]
+name = "edge"
+transport = "h2-stream"
+endpoint = "https://edge.example"
+token = "{TOKEN_A}"
+
+[[relays]]
+name = "custom"
+transport = "h2-stream"
+endpoint = "https://custom.example:8443"
+token = "{TOKEN_B}"
+path = "/assets/v2"
+auth_header = "X-Edge-Key"
+max_connections = 1
+max_concurrent_streams = 64
+
+[[relays]]
+name = "legacy"
+endpoint = "https://legacy.example"
+token = "{TOKEN_B}"
+"#
+        );
+        let config = resolve(&contents, &Overrides::default())?;
+        let edge = config.relay("edge").unwrap();
+        assert_eq!(edge.transport, TransportKind::H2Stream);
+        assert_eq!(edge.path, None);
+        assert_eq!(edge.max_connections, None);
+        let custom = config.relay("custom").unwrap();
+        assert_eq!(custom.path.as_deref(), Some("/assets/v2"));
+        assert_eq!(custom.auth_header.as_deref(), Some("X-Edge-Key"));
+        assert_eq!(custom.max_connections, Some(1));
+        assert_eq!(custom.max_concurrent_streams, Some(64));
+        assert_eq!(
+            config.relay("legacy").unwrap().transport,
+            TransportKind::H1Connect
+        );
+
+        for relay in &config.relays {
+            let carrier = relay.build_carrier()?;
+            let expected = relay.transport == TransportKind::H2Stream;
+            assert_eq!(carrier.capabilities().multiplex, expected, "{}", relay.name);
+        }
+        assert!(matches!(custom.build_carrier()?, Carrier::H2Stream(_)));
+        let summary = config.summary();
+        assert!(summary.contains("Transport: h2-stream"), "{summary}");
+        assert!(summary.contains("Path: /qiankui/v2 (credential header: authorization)"));
+        assert!(summary.contains("Path: /assets/v2 (credential header: X-Edge-Key)"));
+        assert!(summary.contains("Sessions: up to 1 x 64 streams"));
+        assert!(!summary.contains(TOKEN_A) && !summary.contains(TOKEN_B));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_h2_stream_fields() {
+        let relay = |transport: &str, extra: &str| {
+            format!(
+                "[[relays]]\nname = \"a\"\ntransport = \"{transport}\"\nendpoint = \"https://a.example\"\ntoken = \"{TOKEN_A}\"\n{extra}\n"
+            )
+        };
+        let cases = [
+            (
+                relay("h1-connect", "path = \"/x\""),
+                "only apply to transport",
+            ),
+            (
+                relay("h1-connect", "max_connections = 1\nauth_header = \"x-a\""),
+                "auth_header, max_connections only apply",
+            ),
+            (relay("h2-stream", "path = \"x\""), "path must start with"),
+            (
+                relay("h2-stream", "path = \"/a b\""),
+                "path must start with",
+            ),
+            (
+                relay("h2-stream", &format!("path = \"/{}\"", "a".repeat(300))),
+                "at most 256 bytes",
+            ),
+            (relay("h2-stream", "auth_header = \"\""), "auth header"),
+            (
+                relay("h2-stream", "auth_header = \"bad header\""),
+                "auth header",
+            ),
+            (relay("h2-stream", "max_connections = 0"), "max_connections"),
+            (
+                relay("h2-stream", "max_connections = 99"),
+                "max_connections",
+            ),
+            (
+                relay("h2-stream", "max_concurrent_streams = 0"),
+                "max_concurrent_streams",
+            ),
+        ];
+        for (contents, expected) in cases {
+            let error = resolve(&contents, &Overrides::default()).expect_err(&contents);
+            let rendered = format!("{error:#}");
+            assert!(rendered.contains(expected), "{contents}\n=> {rendered}");
+            assert!(!rendered.contains(TOKEN_A), "{rendered}");
+        }
+        assert!(resolve(&relay("h2-stream", "path = \"/\""), &Overrides::default()).is_ok());
     }
 
     #[test]

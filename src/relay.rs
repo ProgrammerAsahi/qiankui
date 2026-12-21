@@ -1,9 +1,24 @@
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+//! The remote relay: legacy HTTP/1.1 `CONNECT` (v1) and HTTP/2 v2 streams.
+//!
+//! In TLS mode ALPN selects the protocol per connection (`h2` serves v2 streams,
+//! anything else the v1 `CONNECT` handler), so v0.1 clients keep working. In `h2c`
+//! mode the relay speaks plaintext HTTP/2 with prior knowledge for a local reverse
+//! proxy (such as Caddy) that terminates public TLS.
+
+use std::{collections::HashMap, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
+use bytes::Bytes;
+use h2::{RecvStream, server::SendResponse};
+use http::{
+    HeaderName, HeaderValue, Method, Request, Response, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_TYPE},
+};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch},
+    task::JoinSet,
     time::{Instant, timeout},
 };
 use tokio_rustls::{
@@ -19,24 +34,62 @@ use crate::{
     auth::CredentialStore,
     bridge::bridge_with_idle_timeout,
     http_head::read_header,
-    limits::{AcceptBackoff, RelayAdmission, RelayLimits, accept_resilient},
+    limits::{AcceptBackoff, Admission, RelayAdmission, RelayLimits, accept_resilient},
     policy::{Policy, PolicyError},
+    protocol::{
+        Command, MAX_DNS_MESSAGE_BYTES, ProtocolError, StreamStatus, read_dns_frame, read_preamble,
+        write_dns_frame,
+    },
+    transport::{
+        DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2TunnelStream, parse_auth_header, validate_path,
+    },
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Resolver used by `cmd = DNS` streams when none is configured.
+pub const DEFAULT_DNS_UPSTREAM: &str = "1.1.1.1:53";
+/// How long in-flight connections may drain after a shutdown request.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Concurrent streams a client may open on one HTTP/2 connection.
+const H2_MAX_CONCURRENT_STREAMS: u32 = 128;
+const H2_STREAM_WINDOW: u32 = 512 * 1024;
+const H2_CONNECTION_WINDOW: u32 = 2 * 1024 * 1024;
+const H2_MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
+/// Upper bound for one upstream DNS exchange, including a TCP retry.
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// DNS queries in flight on one `cmd = DNS` stream.
+const MAX_DNS_QUERIES_PER_STREAM: usize = 16;
+const DNS_HEADER_BYTES: usize = 12;
+/// Body of the generic response to anything that is not an authenticated tunnel.
+const NOT_FOUND_BODY: &[u8] = concat!(
+    "<!DOCTYPE html>\n",
+    "<html>\n",
+    "<head><title>404 Not Found</title></head>\n",
+    "<body>\n",
+    "<h1>Not Found</h1>\n",
+    "<p>The requested URL was not found on this server.</p>\n",
+    "</body>\n",
+    "</html>\n",
+)
+.as_bytes();
 
 #[derive(Clone)]
 pub struct RelayConfig {
-    acceptor: TlsAcceptor,
+    /// `None` serves plaintext HTTP/2 (`h2c`) behind a TLS-terminating front door.
+    acceptor: Option<TlsAcceptor>,
     credentials: CredentialStore,
     policy: Policy,
     limits: RelayLimits,
     admission: RelayAdmission,
+    path: String,
+    auth_header: HeaderName,
+    dns_upstream: SocketAddr,
+    drain_timeout: Duration,
 }
 
 impl RelayConfig {
-    /// Builds a relay with [`RelayLimits::default`].
+    /// Builds a TLS relay with [`RelayLimits::default`].
     ///
     /// `credentials` accepts a [`CredentialStore`] or a single [`crate::auth::Token`].
     pub fn new(
@@ -46,15 +99,34 @@ impl RelayConfig {
         policy: Policy,
     ) -> anyhow::Result<Self> {
         let config = server_tls_config(certificate_path, key_path)?;
+        Ok(Self::build(
+            Some(TlsAcceptor::from(Arc::new(config))),
+            credentials.into(),
+            policy,
+        ))
+    }
+
+    /// Builds a plaintext HTTP/2 (prior knowledge) relay for a local reverse proxy.
+    ///
+    /// Only the v2 protocol is served; bind it to a loopback or private address.
+    pub fn h2c(credentials: impl Into<CredentialStore>, policy: Policy) -> Self {
+        Self::build(None, credentials.into(), policy)
+    }
+
+    fn build(acceptor: Option<TlsAcceptor>, credentials: CredentialStore, policy: Policy) -> Self {
         let limits = RelayLimits::default();
         let admission = RelayAdmission::new(&limits);
-        Ok(Self {
-            acceptor: TlsAcceptor::from(Arc::new(config)),
-            credentials: credentials.into(),
+        Self {
+            acceptor,
+            credentials,
             policy: policy.with_admission(admission.dial.clone()),
             limits,
             admission,
-        })
+            path: DEFAULT_PATH.to_owned(),
+            auth_header: HeaderName::from_static(DEFAULT_AUTH_HEADER),
+            dns_upstream: DEFAULT_DNS_UPSTREAM.parse().expect("valid default"),
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+        }
     }
 
     /// Replaces the admission limits. Must be called before serving.
@@ -67,8 +139,46 @@ impl RelayConfig {
         Ok(self)
     }
 
+    /// Sets the HTTP/2 request path that carries v2 streams.
+    pub fn with_path(mut self, path: impl Into<String>) -> anyhow::Result<Self> {
+        let path = path.into();
+        validate_path(&path)?;
+        self.path = path;
+        Ok(self)
+    }
+
+    /// Sets the header that carries `Bearer <token>` on v2 streams.
+    pub fn with_auth_header(mut self, name: &str) -> anyhow::Result<Self> {
+        self.auth_header = parse_auth_header(name)?;
+        Ok(self)
+    }
+
+    /// Sets the trusted resolver that `cmd = DNS` queries are forwarded to.
+    pub fn with_dns_upstream(mut self, upstream: SocketAddr) -> Self {
+        self.dns_upstream = upstream;
+        self
+    }
+
+    /// Sets how long in-flight connections may drain after a shutdown request.
+    pub fn with_drain_timeout(mut self, drain_timeout: Duration) -> Self {
+        self.drain_timeout = drain_timeout;
+        self
+    }
+
     pub fn limits(&self) -> &RelayLimits {
         &self.limits
+    }
+
+    pub fn is_h2c(&self) -> bool {
+        self.acceptor.is_none()
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn dns_upstream(&self) -> SocketAddr {
+        self.dns_upstream
     }
 }
 
@@ -91,8 +201,8 @@ fn server_tls_config(certificate_path: &Path, key_path: &Path) -> anyhow::Result
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .context("TLS certificate and private key do not match")?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    // 0-RTT data is replayable; CONNECT requests must never be accepted from it.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // 0-RTT data is replayable; tunnel requests must never be accepted from it.
     config.max_early_data_size = 0;
     config.send_half_rtt_data = false;
     Ok(config)
@@ -102,32 +212,368 @@ fn server_tls_config(certificate_path: &Path, key_path: &Path) -> anyhow::Result
 ///
 /// Connections beyond `max_accepted_connections` are closed immediately; transient
 /// accept failures such as descriptor exhaustion are retried with bounded backoff.
-pub async fn serve(listener: TcpListener, config: Arc<RelayConfig>) -> std::io::Result<()> {
+pub async fn serve(listener: TcpListener, config: Arc<RelayConfig>) -> io::Result<()> {
+    let (_never, shutdown) = watch::channel(false);
+    serve_with_shutdown(listener, config, shutdown).await
+}
+
+/// Like [`serve`], but stops gracefully once `shutdown` becomes `true`.
+///
+/// The listener is closed first, HTTP/2 connections receive `GOAWAY` so their
+/// in-flight streams can finish, and whatever is still running after the configured
+/// drain timeout is aborted.
+pub async fn serve_with_shutdown(
+    listener: TcpListener,
+    config: Arc<RelayConfig>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
     let mut backoff = AcceptBackoff::new();
+    let mut connections = JoinSet::new();
     loop {
-        let (stream, _) = accept_resilient(&listener, &mut backoff).await?;
-        let Ok(accepted) = config.admission.accepted.try_acquire() else {
-            drop(stream);
-            continue;
-        };
-        let config = config.clone();
-        tokio::spawn(async move {
-            let _accepted = accepted;
-            handle_connection(stream, config).await;
-        });
+        tokio::select! {
+            accepted = accept_resilient(&listener, &mut backoff) => {
+                let (stream, _) = accepted?;
+                let Ok(accepted) = config.admission.accepted.try_acquire() else {
+                    drop(stream);
+                    continue;
+                };
+                let config = config.clone();
+                let shutdown = shutdown.clone();
+                connections.spawn(async move {
+                    let _accepted = accepted;
+                    handle_connection(stream, config, shutdown).await;
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            () = shutdown_requested(&mut shutdown) => break,
+        }
+    }
+    drop(listener);
+    let _ = timeout(config.drain_timeout, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.shutdown().await;
+    Ok(())
+}
+
+/// Resolves once a shutdown is requested; never resolves if the sender is gone.
+async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
-async fn handle_connection(stream: TcpStream, config: Arc<RelayConfig>) {
-    let tls = {
-        let Ok(_handshake) = config.admission.tls_handshakes.try_acquire() else {
+async fn handle_connection(
+    stream: TcpStream,
+    config: Arc<RelayConfig>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let Ok(handshake) = config.admission.tls_handshakes.try_acquire() else {
+        return;
+    };
+    let Some(acceptor) = &config.acceptor else {
+        serve_h2(stream, handshake, &config, shutdown).await;
+        return;
+    };
+    let tls = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => tls,
+        _ => return,
+    };
+    if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+        serve_h2(tls, handshake, &config, shutdown).await;
+    } else {
+        drop(handshake);
+        serve_h1(tls, &config).await;
+    }
+}
+
+/// Serves one HTTP/2 connection, one task per stream, until it closes.
+async fn serve_h2<T>(
+    io: T,
+    handshake: OwnedSemaphorePermit,
+    config: &Arc<RelayConfig>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .initial_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .max_header_list_size(H2_MAX_HEADER_LIST_BYTES);
+    let mut connection = match timeout(HANDSHAKE_TIMEOUT, builder.handshake::<_, Bytes>(io)).await {
+        Ok(Ok(connection)) => connection,
+        _ => return,
+    };
+    drop(handshake);
+
+    let mut streams = JoinSet::new();
+    let mut draining = false;
+    loop {
+        tokio::select! {
+            request = connection.accept() => match request {
+                Some(Ok((request, respond))) => {
+                    let config = config.clone();
+                    streams.spawn(async move { handle_h2_stream(request, respond, &config).await });
+                }
+                Some(Err(_)) | None => break,
+            },
+            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+            () = shutdown_requested(&mut shutdown), if !draining => {
+                draining = true;
+                // Sends GOAWAY; `accept` keeps driving in-flight streams until they end.
+                connection.graceful_shutdown();
+            }
+        }
+    }
+    // Streams cannot make progress without the connection; abort any leftovers.
+    streams.shutdown().await;
+}
+
+fn is_tunnel_request<B>(request: &Request<B>, config: &RelayConfig) -> bool {
+    request.method() == Method::POST
+        && request.uri().path_and_query().map(|value| value.as_str()) == Some(config.path.as_str())
+        && config
+            .credentials
+            .verify_bearer(
+                request
+                    .headers()
+                    .get(&config.auth_header)
+                    .and_then(|value| value.to_str().ok()),
+            )
+            .is_some()
+}
+
+/// Answers like an ordinary web server that has nothing at this URL.
+///
+/// Unauthenticated and non-tunnel requests all get this same response, so the relay
+/// never discloses that it is a proxy.
+fn send_not_found(mut respond: SendResponse<Bytes>, head: bool) {
+    let mut response = Response::new(());
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(NOT_FOUND_BODY.len()));
+    if let Ok(mut body) = respond.send_response(response, head)
+        && !head
+    {
+        // The body is a small constant, so it is bounded without reserving capacity.
+        let _ = body.send_data(Bytes::from_static(NOT_FOUND_BODY), true);
+    }
+}
+
+async fn handle_h2_stream(
+    request: Request<RecvStream>,
+    mut respond: SendResponse<Bytes>,
+    config: &RelayConfig,
+) {
+    if !is_tunnel_request(&request, config) {
+        send_not_found(respond, request.method() == Method::HEAD);
+        return;
+    }
+    let authenticated = config.admission.authenticated.try_acquire();
+    let active = config.admission.active_streams.try_acquire();
+
+    let mut response = Response::new(());
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    let Ok(send) = respond.send_response(response, false) else {
+        return;
+    };
+    let mut tunnel = H2TunnelStream::new(send, request.into_body());
+    let (Ok(_authenticated), Ok(_active)) = (authenticated, active) else {
+        finish_with_status(&mut tunnel, StreamStatus::Overloaded).await;
+        return;
+    };
+
+    let command = match timeout(HEADER_TIMEOUT, read_preamble(&mut tunnel)).await {
+        Ok(Ok(command)) => command,
+        Ok(Err(ProtocolError::UnsupportedCommand(_))) => {
+            finish_with_status(&mut tunnel, StreamStatus::UnsupportedCommand).await;
             return;
-        };
-        match timeout(HANDSHAKE_TIMEOUT, config.acceptor.accept(stream)).await {
-            Ok(Ok(tls)) => tls,
-            _ => return,
+        }
+        _ => {
+            tunnel.reset();
+            return;
         }
     };
+
+    match command {
+        Command::Tcp(target) => relay_tcp(tunnel, &target, config).await,
+        Command::Dns => {
+            if write_status(&mut tunnel, StreamStatus::Ok).await.is_ok() {
+                relay_dns(tunnel, config).await;
+            }
+        }
+        Command::Ping(nonce) => {
+            let mut reply = [0_u8; 9];
+            reply[0] = StreamStatus::Ok.as_u8();
+            reply[1..].copy_from_slice(&nonce);
+            let _ = tunnel.write_all(&reply).await;
+            let _ = tunnel.shutdown().await;
+        }
+    }
+}
+
+async fn write_status(tunnel: &mut H2TunnelStream, status: StreamStatus) -> io::Result<()> {
+    tunnel.write_all(&[status.as_u8()]).await?;
+    tunnel.flush().await
+}
+
+/// Reports a failure status and ends the response stream.
+async fn finish_with_status(tunnel: &mut H2TunnelStream, status: StreamStatus) {
+    if write_status(tunnel, status).await.is_ok() {
+        let _ = tunnel.shutdown().await;
+    }
+}
+
+async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayConfig) {
+    let deadline = Instant::now() + config.policy.connect_timeout();
+    let mut outbound = match config.policy.dial_with_deadline(target, deadline).await {
+        Ok(outbound) => outbound,
+        Err(error) => {
+            finish_with_status(&mut tunnel, StreamStatus::from_policy_error(&error)).await;
+            return;
+        }
+    };
+    if write_status(&mut tunnel, StreamStatus::Ok).await.is_err() {
+        return;
+    }
+    let _ = bridge_with_idle_timeout(
+        &mut tunnel,
+        &mut outbound,
+        config.limits.bridge_idle_timeout,
+    )
+    .await;
+}
+
+/// Serves length-prefixed DNS queries until the client half-closes the stream.
+///
+/// Up to [`MAX_DNS_QUERIES_PER_STREAM`] queries are forwarded concurrently; responses
+/// are written back as they complete and may arrive out of order (DNS message IDs
+/// correlate them).
+async fn relay_dns(tunnel: H2TunnelStream, config: &RelayConfig) {
+    let (mut reader, writer) = tokio::io::split(tunnel);
+    let writer = Arc::new(Mutex::new(writer));
+    let slots = Arc::new(Semaphore::new(MAX_DNS_QUERIES_PER_STREAM));
+    let mut queries = JoinSet::new();
+    loop {
+        while queries.try_join_next().is_some() {}
+        let query = match timeout(
+            config.limits.bridge_idle_timeout,
+            read_dns_frame(&mut reader),
+        )
+        .await
+        {
+            Ok(Ok(Some(query))) if query.len() >= DNS_HEADER_BYTES => query,
+            Ok(Ok(None)) => break,
+            // Idle, malformed, or reset: abandon the stream and every pending query.
+            _ => return,
+        };
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
+        let writer = writer.clone();
+        let upstream = config.dns_upstream;
+        let lookups = config.admission.dial.dns_lookups.clone();
+        queries.spawn(async move {
+            let _slot = slot;
+            let response = forward_dns(&query, upstream, &lookups).await;
+            let mut writer = writer.lock().await;
+            let _ = write_dns_frame(&mut *writer, &response).await;
+        });
+    }
+    while queries.join_next().await.is_some() {}
+    let _ = writer.lock().await.shutdown().await;
+}
+
+/// Forwards one query to the trusted upstream, answering SERVFAIL on any failure.
+async fn forward_dns(query: &[u8], upstream: SocketAddr, lookups: &Admission) -> Vec<u8> {
+    let Ok(_lookup) = lookups.try_acquire() else {
+        return servfail(query);
+    };
+    match timeout(DNS_QUERY_TIMEOUT, query_upstream(query, upstream)).await {
+        Ok(Ok(response)) => response,
+        _ => servfail(query),
+    }
+}
+
+async fn query_upstream(query: &[u8], upstream: SocketAddr) -> io::Result<Vec<u8>> {
+    let local: SocketAddr = if upstream.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = UdpSocket::bind(local).await?;
+    // A connected socket only receives datagrams from the upstream address.
+    socket.connect(upstream).await?;
+    socket.send(query).await?;
+    let mut buffer = vec![0_u8; MAX_DNS_MESSAGE_BYTES + 1];
+    loop {
+        let received = socket.recv(&mut buffer).await?;
+        let response = &buffer[..received];
+        if !is_response_to(response, query) {
+            continue;
+        }
+        let truncated = response[2] & 0x02 != 0;
+        if truncated || received > MAX_DNS_MESSAGE_BYTES {
+            return query_upstream_tcp(query, upstream).await;
+        }
+        return Ok(response.to_vec());
+    }
+}
+
+async fn query_upstream_tcp(query: &[u8], upstream: SocketAddr) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(upstream).await?;
+    let mut request = Vec::with_capacity(2 + query.len());
+    request.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    request.extend_from_slice(query);
+    stream.write_all(&request).await?;
+    let length = usize::from(stream.read_u16().await?);
+    if !(DNS_HEADER_BYTES..=MAX_DNS_MESSAGE_BYTES).contains(&length) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response size is out of bounds",
+        ));
+    }
+    let mut response = vec![0_u8; length];
+    stream.read_exact(&mut response).await?;
+    if !is_response_to(&response, query) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response does not match the query",
+        ));
+    }
+    Ok(response)
+}
+
+fn is_response_to(response: &[u8], query: &[u8]) -> bool {
+    response.len() >= DNS_HEADER_BYTES && response[..2] == query[..2] && response[2] & 0x80 != 0
+}
+
+/// A SERVFAIL response that echoes the query's ID, opcode, RD flag, and sections.
+fn servfail(query: &[u8]) -> Vec<u8> {
+    let mut response = query.to_vec();
+    // QR = 1, keep OPCODE and RD, clear AA and TC.
+    response[2] = 0x80 | (query[2] & 0x79);
+    // RA = 1, RCODE = 2 (SERVFAIL).
+    response[3] = 0x80 | 0x02;
+    response
+}
+
+/// Serves one legacy HTTP/1.1 `CONNECT` request.
+async fn serve_h1<S>(tls: S, config: &RelayConfig)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut stream = BufReader::new(tls);
 
     let header = match timeout(HEADER_TIMEOUT, read_header(&mut stream)).await {
@@ -281,6 +727,8 @@ mod tests {
     use super::*;
     use crate::auth::Token;
 
+    const TOKEN: &str = "a-relay-test-token-0123456789";
+
     fn write_certificate(directory: &Path) -> (PathBuf, PathBuf) {
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -291,17 +739,106 @@ mod tests {
         (certificate, key)
     }
 
+    fn policy() -> Policy {
+        Policy::new([443].into_iter().collect(), false, Duration::from_secs(1)).unwrap()
+    }
+
     fn relay_config(directory: &Path) -> RelayConfig {
         let (certificate, key) = write_certificate(directory);
-        let policy =
-            Policy::new([443].into_iter().collect(), false, Duration::from_secs(1)).unwrap();
-        RelayConfig::new(
-            &certificate,
-            &key,
-            Token::parse("a-relay-test-token-0123456789").unwrap(),
-            policy,
-        )
-        .unwrap()
+        RelayConfig::new(&certificate, &key, Token::parse(TOKEN).unwrap(), policy()).unwrap()
+    }
+
+    fn request(method: Method, uri: &str, auth: Option<(&str, &str)>) -> Request<()> {
+        let mut request = Request::new(());
+        *request.method_mut() = method;
+        *request.uri_mut() = uri.parse().unwrap();
+        if let Some((name, value)) = auth {
+            request.headers_mut().insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        request
+    }
+
+    #[test]
+    fn only_authenticated_posts_to_the_path_are_tunnels() {
+        let config = RelayConfig::h2c(Token::parse(TOKEN).unwrap(), policy());
+        assert!(config.is_h2c());
+        assert_eq!(config.path(), DEFAULT_PATH);
+        let bearer = format!("Bearer {TOKEN}");
+        let good = ("authorization", bearer.as_str());
+        let url = "https://relay.example/qiankui/v2";
+        assert!(is_tunnel_request(
+            &request(Method::POST, url, Some(good)),
+            &config
+        ));
+        for rejected in [
+            request(Method::GET, url, Some(good)),
+            request(Method::POST, "https://relay.example/", Some(good)),
+            request(
+                Method::POST,
+                "https://relay.example/qiankui/v2?x=1",
+                Some(good),
+            ),
+            request(
+                Method::POST,
+                "https://relay.example/qiankui/v2/",
+                Some(good),
+            ),
+            request(Method::POST, url, None),
+            request(
+                Method::POST,
+                url,
+                Some(("authorization", "Bearer wrong-token-0123456789")),
+            ),
+            request(Method::POST, url, Some(("x-relay-auth", bearer.as_str()))),
+        ] {
+            assert!(!is_tunnel_request(&rejected, &config), "{rejected:?}");
+        }
+
+        let custom = RelayConfig::h2c(Token::parse(TOKEN).unwrap(), policy())
+            .with_path("/edge")
+            .unwrap()
+            .with_auth_header("X-Relay-Auth")
+            .unwrap();
+        assert!(is_tunnel_request(
+            &request(
+                Method::POST,
+                "https://relay.example/edge",
+                Some(("x-relay-auth", bearer.as_str()))
+            ),
+            &custom
+        ));
+        assert!(!is_tunnel_request(
+            &request(Method::POST, "https://relay.example/edge", Some(good)),
+            &custom
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_paths_and_auth_headers() {
+        let config = || RelayConfig::h2c(Token::parse(TOKEN).unwrap(), policy());
+        assert!(config().with_path("no-slash").is_err());
+        assert!(config().with_path("/a b").is_err());
+        assert!(config().with_auth_header("").is_err());
+        assert!(config().with_auth_header("bad header").is_err());
+    }
+
+    #[test]
+    fn servfail_echoes_the_query_identity() {
+        let query = [0xab, 0xcd, 0x01, 0x20, 0, 1, 0, 0, 0, 0, 0, 1, 7, 7];
+        let response = servfail(&query);
+        assert_eq!(&response[..2], &[0xab, 0xcd]);
+        assert_eq!(response[2], 0x81);
+        assert_eq!(response[3] & 0x0f, 2);
+        assert_eq!(&response[4..], &query[4..]);
+        assert!(is_response_to(&response, &query));
+        assert!(!is_response_to(&query, &query));
+        assert!(!is_response_to(&response[..11], &query));
+        let mut other = response.clone();
+        other[1] ^= 1;
+        assert!(!is_response_to(&other, &query));
     }
 
     #[test]
@@ -311,7 +848,10 @@ mod tests {
         let config = server_tls_config(&certificate, &key).unwrap();
         assert_eq!(config.max_early_data_size, 0);
         assert!(!config.send_half_rtt_data);
-        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
         assert_eq!(
             relay_config(temporary.path()).limits(),
             &RelayLimits::default()

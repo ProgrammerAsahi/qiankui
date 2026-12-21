@@ -1,4 +1,6 @@
+mod h2_stream;
 mod http_connect;
+mod tls;
 
 use std::{future::Future, time::Duration};
 
@@ -10,6 +12,11 @@ use tokio::{
 
 use crate::{Target, error::TransportError};
 
+pub use h2_stream::{
+    DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2StreamOptions, H2StreamTransport, H2TunnelStream,
+    MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS, MAX_PATH_BYTES, SessionInfo, parse_auth_header,
+    validate_path,
+};
 pub use http_connect::{HttpConnectOptions, HttpConnectTransport};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -80,12 +87,14 @@ pub trait StreamOpener: Send + Sync + 'static {
 #[derive(Clone)]
 pub enum Carrier {
     H1Connect(HttpConnectTransport),
+    H2Stream(H2StreamTransport),
 }
 
 impl Carrier {
     pub fn capabilities(&self) -> TransportCapabilities {
         match self {
             Self::H1Connect(transport) => transport.capabilities(),
+            Self::H2Stream(transport) => transport.capabilities(),
         }
     }
 
@@ -93,6 +102,7 @@ impl Carrier {
     pub fn endpoint(&self) -> String {
         match self {
             Self::H1Connect(transport) => transport.relay_authority(),
+            Self::H2Stream(transport) => transport.relay_authority(),
         }
     }
 }
@@ -100,6 +110,12 @@ impl Carrier {
 impl From<HttpConnectTransport> for Carrier {
     fn from(transport: HttpConnectTransport) -> Self {
         Self::H1Connect(transport)
+    }
+}
+
+impl From<H2StreamTransport> for Carrier {
+    fn from(transport: H2StreamTransport) -> Self {
+        Self::H2Stream(transport)
     }
 }
 
@@ -111,6 +127,7 @@ impl StreamOpener for Carrier {
     ) -> Result<BoxedStream, TransportError> {
         match self {
             Self::H1Connect(transport) => transport.open_tcp(target, ctx).await,
+            Self::H2Stream(transport) => transport.open_tcp(target, ctx).await,
         }
     }
 }

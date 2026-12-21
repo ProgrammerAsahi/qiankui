@@ -1,23 +1,29 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
 use qiankui::{
     Target, TransportError,
     auth::Token,
     config::{Overrides, ResolvedConfig},
+    limits::RelayLimits,
     policy::Policy,
+    protocol::{Command, StreamStatus, encode_preamble, read_dns_frame, write_dns_frame},
     relay::{self, RelayConfig},
     selector::{GroupFailurePolicy, HealthState, RelayGroup, SelectorPolicy},
     socks5,
     transport::{
-        CaMode, Carrier, HttpConnectOptions, HttpConnectTransport, OpenContext, StreamOpener,
+        CaMode, Carrier, H2StreamOptions, H2StreamTransport, H2TunnelStream, HttpConnectOptions,
+        HttpConnectTransport, OpenContext, StreamOpener,
     },
 };
 use rcgen::{
@@ -25,10 +31,11 @@ use rcgen::{
     generate_simple_self_signed,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{Barrier, watch},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 const TOKEN: &str = "a-test-token-longer-than-16-bytes";
@@ -581,5 +588,867 @@ async fn slow_or_blackholed_target_does_not_trip_healthy_relay() -> anyhow::Resu
 
     relay_task.abort();
     echo_task.abort();
+    Ok(())
+}
+
+// ===== h2-stream (v2) =====
+
+fn test_policy(allowed_ports: &[u16]) -> anyhow::Result<Policy> {
+    Ok(Policy::new(
+        allowed_ports.iter().copied().collect::<HashSet<_>>(),
+        true,
+        Duration::from_secs(2),
+    )?)
+}
+
+fn tls_relay_config(pki: &Pki, allowed_ports: &[u16]) -> anyhow::Result<RelayConfig> {
+    RelayConfig::new(
+        &pki.certificate,
+        &pki.key,
+        Token::parse(TOKEN)?,
+        test_policy(allowed_ports)?,
+    )
+}
+
+async fn serve_config(
+    config: RelayConfig,
+) -> anyhow::Result<(u16, JoinHandle<std::io::Result<()>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    Ok((port, tokio::spawn(relay::serve(listener, Arc::new(config)))))
+}
+
+fn h2_options(relay_port: u16, ca: &Path) -> anyhow::Result<H2StreamOptions> {
+    Ok(H2StreamOptions {
+        ca_path: Some(ca.to_path_buf()),
+        connect_timeout: Duration::from_secs(2),
+        ..H2StreamOptions::new(
+            format!("https://127.0.0.1:{relay_port}"),
+            Token::parse(TOKEN)?,
+        )
+    })
+}
+
+fn h2_transport(
+    relay_port: u16,
+    ca: &Path,
+    max_connections: usize,
+) -> anyhow::Result<H2StreamTransport> {
+    Ok(H2StreamTransport::from_options(H2StreamOptions {
+        max_connections,
+        ..h2_options(relay_port, ca)?
+    })?)
+}
+
+fn ctx() -> OpenContext {
+    OpenContext::with_timeout(STEP)
+}
+
+/// Writes `payload`, half-closes, and checks that exactly `payload` comes back.
+async fn echo_round_trip<S>(stream: S, payload: &[u8]) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let write = async {
+        writer.write_all(payload).await?;
+        writer.shutdown().await
+    };
+    let read = async {
+        let mut echoed = Vec::new();
+        reader.read_to_end(&mut echoed).await.map(|_| echoed)
+    };
+    let (written, echoed) = timeout(STEP, async { tokio::join!(write, read) }).await?;
+    written?;
+    let echoed = echoed?;
+    assert_eq!(echoed.len(), payload.len());
+    assert!(echoed == payload, "echoed payload differs");
+    Ok(())
+}
+
+fn pattern(seed: usize, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|index| (index.wrapping_mul(31) ^ seed.wrapping_mul(131)) as u8)
+        .collect()
+}
+
+/// A TCP server that writes data as fast as the peer accepts it.
+async fn start_flood() -> anyhow::Result<(u16, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let chunk = vec![0x5a_u8; 64 * 1024];
+                while stream.write_all(&chunk).await.is_ok() {}
+            });
+        }
+    });
+    Ok((port, task))
+}
+
+fn client_tls(ca: &Path, alpn: &[&[u8]]) -> anyhow::Result<tokio_rustls::TlsConnector> {
+    use tokio_rustls::rustls::{
+        self, ClientConfig, RootCertStore,
+        pki_types::{CertificateDer, pem::PemObject},
+    };
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(ca)? {
+        roots.add(certificate?)?;
+    }
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// A bare HTTP/2 client over TLS (ALPN `h2`), as a browser or scanner would use.
+async fn raw_h2_tls(port: u16, ca: &Path) -> anyhow::Result<h2::client::SendRequest<Bytes>> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let tls = client_tls(ca, &[b"h2"])?
+        .connect("127.0.0.1".try_into()?, tcp)
+        .await?;
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (sender, connection) = h2::client::handshake(tls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(sender)
+}
+
+/// A bare HTTP/2 prior-knowledge client over plaintext TCP, as Caddy's `h2c` upstream.
+async fn raw_h2c(port: u16) -> anyhow::Result<h2::client::SendRequest<Bytes>> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let (sender, connection) = h2::client::handshake(tcp).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(sender)
+}
+
+/// Sends one request whose body is `body`, and starts reading the response.
+async fn raw_request(
+    sender: &h2::client::SendRequest<Bytes>,
+    method: Method,
+    uri: &str,
+    authorization: Option<&str>,
+    body: Bytes,
+    end_of_request: bool,
+) -> anyhow::Result<(Response<h2::RecvStream>, h2::SendStream<Bytes>)> {
+    let mut sender = sender.clone().ready().await?;
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let (response, mut stream) = sender.send_request(request.body(())?, false)?;
+    stream.send_data(body, end_of_request)?;
+    let response = timeout(STEP, response).await??;
+    Ok((response, stream))
+}
+
+async fn read_body(body: &mut h2::RecvStream) -> anyhow::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    while let Some(chunk) = timeout(STEP, body.data()).await? {
+        let chunk = chunk?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+fn bearer() -> String {
+    format!("Bearer {TOKEN}")
+}
+
+#[tokio::test]
+async fn h2_multiplexes_32_concurrent_socks_streams_over_one_session() -> anyhow::Result<()> {
+    const STREAMS: usize = 32;
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[echo_port])?).await?;
+    let (proxy_port, connections, proxy_task) = counting_proxy(relay_port).await?;
+    let transport = Arc::new(h2_transport(proxy_port, &pki.certificate, 1)?);
+    let (socks_port, socks_task) = start_socks(transport.clone()).await?;
+
+    let opened = Arc::new(Barrier::new(STREAMS + 1));
+    let go = Arc::new(Barrier::new(STREAMS + 1));
+    let mut clients = Vec::new();
+    for index in 0..STREAMS {
+        let (opened, go) = (opened.clone(), go.clone());
+        clients.push(tokio::spawn(async move {
+            let (client, reply) = socks_connect(socks_port, echo_port).await?;
+            assert_eq!(reply, 0x00, "stream {index}");
+            opened.wait().await;
+            go.wait().await;
+            echo_round_trip(client, &pattern(index, 96 * 1024 + index)).await
+        }));
+    }
+    timeout(STEP, opened.wait()).await?;
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].active_streams, STREAMS);
+    assert_eq!(sessions[0].epoch, 1);
+    go.wait().await;
+    for client in clients {
+        client.await??;
+    }
+
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].epoch, 1);
+    let deadline = Instant::now() + STEP;
+    while transport.sessions().await[0].active_streams != 0 {
+        assert!(Instant::now() < deadline, "stream slots were not released");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    for task in [socks_task, proxy_task, echo_task] {
+        task.abort();
+    }
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_spills_to_a_second_session_when_the_first_is_full() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[echo_port])?).await?;
+    let transport = H2StreamTransport::from_options(H2StreamOptions {
+        max_connections: 2,
+        max_concurrent_streams: 2,
+        ..h2_options(relay_port, &pki.certificate)?
+    })?;
+    let target = Target::new("127.0.0.1", echo_port)?;
+    let mut streams = Vec::new();
+    for _ in 0..4 {
+        streams.push(transport.open_tcp(target.clone(), &ctx()).await?);
+    }
+    let sessions = transport.sessions().await;
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|s| s.active_streams)
+            .collect::<Vec<_>>(),
+        [2, 2]
+    );
+    assert_eq!(sessions.iter().map(|s| s.epoch).collect::<Vec<_>>(), [1, 2]);
+
+    // The pool is full: a fifth open waits for a slot and fails at the deadline.
+    let error = match transport
+        .open_tcp(
+            target.clone(),
+            &OpenContext::with_timeout(Duration::from_millis(200)),
+        )
+        .await
+    {
+        Ok(_) => panic!("pool must be full"),
+        Err(error) => error,
+    };
+    assert_eq!(error, TransportError::LocalOverloaded("h2 stream"));
+
+    // Releasing one stream lets a waiting open proceed on the existing sessions.
+    let waiter = {
+        let transport = transport.clone();
+        let target = target.clone();
+        tokio::spawn(async move { transport.open_tcp(target, &ctx()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(streams.pop());
+    let stream = timeout(STEP, waiter).await???;
+    echo_round_trip(stream, b"after waiting for a slot").await?;
+    for stream in streams {
+        echo_round_trip(stream, b"spilled").await?;
+    }
+    assert_eq!(transport.sessions().await.len(), 2);
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+fn dns_query(id: u16) -> Vec<u8> {
+    let mut query = Vec::new();
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+    query
+}
+
+fn mock_answer(query: &[u8]) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2] |= 0x80;
+    response[3] = 0x80;
+    response[7] = 1;
+    response.extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x07");
+    response
+}
+
+/// ID that makes the mock resolver answer over UDP with only a truncated header.
+const TRUNCATED_ID: u16 = 0xeeee;
+
+/// A resolver on UDP and TCP at the same address, counting TCP fallbacks.
+async fn start_mock_dns() -> anyhow::Result<(SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)> {
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let address = udp.local_addr()?;
+    let tcp = TcpListener::bind(address).await?;
+    let tcp_queries = Arc::new(AtomicUsize::new(0));
+    let counter = tcp_queries.clone();
+    let task = tokio::spawn(async move {
+        let mut buffer = vec![0_u8; 4096];
+        loop {
+            tokio::select! {
+                received = udp.recv_from(&mut buffer) => {
+                    let Ok((length, peer)) = received else { break };
+                    let query = &buffer[..length];
+                    let response = if query[..2] == TRUNCATED_ID.to_be_bytes() {
+                        let mut header = query[..12].to_vec();
+                        header[2] |= 0x82;
+                        header
+                    } else {
+                        mock_answer(query)
+                    };
+                    let _ = udp.send_to(&response, peer).await;
+                }
+                accepted = tcp.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let Ok(length) = stream.read_u16().await else { return };
+                        let mut query = vec![0_u8; usize::from(length)];
+                        if stream.read_exact(&mut query).await.is_err() {
+                            return;
+                        }
+                        let response = mock_answer(&query);
+                        let mut framed = (response.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&response);
+                        let _ = stream.write_all(&framed).await;
+                    });
+                }
+            }
+        }
+    });
+    Ok((address, tcp_queries, task))
+}
+
+#[tokio::test]
+async fn h2_dns_stream_forwards_queries_to_the_trusted_upstream() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (upstream, tcp_queries, dns_task) = start_mock_dns().await?;
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[443])?.with_dns_upstream(upstream)).await?;
+    let transport = h2_transport(relay_port, &pki.certificate, 1)?;
+
+    let mut stream = transport.open_dns(&ctx()).await?;
+    // Pipeline several queries, including one that needs the TCP fallback.
+    let ids = [0x1234_u16, 0x0001, TRUNCATED_ID, 0xbeef];
+    for id in ids {
+        write_dns_frame(&mut stream, &dns_query(id)).await?;
+    }
+    let mut responses = HashMap::new();
+    for _ in ids {
+        let response = timeout(STEP, read_dns_frame(&mut stream))
+            .await??
+            .expect("a response per query");
+        responses.insert(u16::from_be_bytes([response[0], response[1]]), response);
+    }
+    for id in ids {
+        assert_eq!(responses[&id], mock_answer(&dns_query(id)), "id {id:#06x}");
+    }
+    assert_eq!(tcp_queries.load(Ordering::SeqCst), 1);
+
+    // Half-closing ends the stream once every response is written.
+    stream.shutdown().await?;
+    assert!(timeout(STEP, read_dns_frame(&mut stream)).await??.is_none());
+    drop(stream);
+
+    // An unreachable upstream yields SERVFAIL with the query's ID.
+    let closed = UdpSocket::bind("127.0.0.1:0").await?.local_addr()?;
+    let (failing_port, failing_task) =
+        serve_config(tls_relay_config(&pki, &[443])?.with_dns_upstream(closed)).await?;
+    let failing = h2_transport(failing_port, &pki.certificate, 1)?;
+    let mut stream = failing.open_dns(&ctx()).await?;
+    write_dns_frame(&mut stream, &dns_query(0x4242)).await?;
+    let response = timeout(STEP, read_dns_frame(&mut stream)).await??.unwrap();
+    assert_eq!(&response[..2], &[0x42, 0x42]);
+    assert_eq!(response[2] & 0x80, 0x80);
+    assert_eq!(response[3] & 0x0f, 2, "SERVFAIL");
+
+    dns_task.abort();
+    stop(failing_task).await;
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_ping_echoes_the_nonce_and_measures_rtt() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[443])?).await?;
+    let transport = h2_transport(relay_port, &pki.certificate, 2)?;
+    for _ in 0..3 {
+        let rtt = transport.ping(&ctx()).await?;
+        assert!(rtt < STEP, "{rtt:?}");
+    }
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1, "pings reuse one session: {sessions:?}");
+    assert_eq!(sessions[0].active_streams, 0);
+
+    // A relay that is not running fails the probe with a relay-scoped error.
+    stop(relay_task).await;
+    let unreachable = h2_transport(relay_port, &pki.certificate, 1)?;
+    let error = unreachable.ping(&ctx()).await.unwrap_err();
+    assert!(error.counts_against_relay(), "{error:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_non_tunnel_requests_get_a_generic_404() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[echo_port])?).await?;
+    let sender = raw_h2_tls(relay_port, &pki.certificate).await?;
+
+    let ping = encode_preamble(&Command::Ping(*b"probe-01"), 0);
+    let wrong = "Bearer a-wrong-token-with-enough-bytes";
+    let base = "https://127.0.0.1";
+    let cases = [
+        (Method::GET, "/", None),
+        (Method::GET, "/qiankui/v2", Some(bearer())),
+        (Method::POST, "/wrong-path", Some(bearer())),
+        (Method::POST, "/qiankui/v2?x=1", Some(bearer())),
+        (Method::POST, "/qiankui/v2", None),
+        (Method::POST, "/qiankui/v2", Some(wrong.to_owned())),
+        (Method::HEAD, "/", None),
+    ];
+    let mut bodies = HashSet::new();
+    for (method, path, authorization) in cases {
+        let label = format!("{method} {path} auth={}", authorization.is_some());
+        let head = method == Method::HEAD;
+        let (mut response, _request) = raw_request(
+            &sender,
+            method,
+            &format!("{base}{path}"),
+            authorization.as_deref(),
+            ping.clone(),
+            true,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{label}");
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+        let mut names: Vec<_> = response
+            .headers()
+            .keys()
+            .map(|name| name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["content-length", "content-type"], "{label}");
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/html; charset=utf-8"
+        );
+        let body = read_body(response.body_mut()).await?;
+        if head {
+            assert!(body.is_empty());
+        } else {
+            assert!(String::from_utf8(body.clone())?.contains("404 Not Found"));
+            bodies.insert(body);
+        }
+    }
+    assert_eq!(bodies.len(), 1, "every fallback response must be identical");
+
+    // Real clients see the fallback as an unexpected response, never as 401.
+    for options in [
+        H2StreamOptions {
+            token: Token::parse(wrong.trim_start_matches("Bearer "))?,
+            ..h2_options(relay_port, &pki.certificate)?
+        },
+        H2StreamOptions {
+            path: "/not-the-tunnel".to_owned(),
+            ..h2_options(relay_port, &pki.certificate)?
+        },
+        H2StreamOptions {
+            auth_header: "x-relay-auth".to_owned(),
+            ..h2_options(relay_port, &pki.certificate)?
+        },
+    ] {
+        let transport = H2StreamTransport::from_options(options)?;
+        let error = match transport
+            .open_tcp(Target::new("127.0.0.1", echo_port)?, &ctx())
+            .await
+        {
+            Ok(_) => panic!("a non-tunnel request must not open a stream"),
+            Err(error) => error,
+        };
+        assert_eq!(error, TransportError::UnexpectedResponse { status: 404 });
+        assert_eq!(transport.sessions().await[0].active_streams, 0);
+    }
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_reports_in_band_status_for_denied_and_unreachable_targets() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let closed_port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[echo_port, closed_port])?).await?;
+    let transport = h2_transport(relay_port, &pki.certificate, 1)?;
+
+    let cases = [
+        (Target::new("127.0.0.1", 9)?, TransportError::PolicyDenied),
+        (
+            Target::new("127.0.0.1", closed_port)?,
+            TransportError::TargetConnectFailed,
+        ),
+        (
+            Target::new("does-not-exist.invalid", echo_port)?,
+            TransportError::TargetDnsFailed,
+        ),
+    ];
+    for (target, expected) in cases {
+        let error = match transport.open_tcp(target.clone(), &ctx()).await {
+            Ok(_) => panic!("{target} must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error, expected, "{target}");
+        assert!(!error.counts_against_relay());
+    }
+
+    // Status 0x04: an authenticated stream with an unknown command.
+    let sender = raw_h2_tls(relay_port, &pki.certificate).await?;
+    let (mut response, _request) = raw_request(
+        &sender,
+        Method::POST,
+        "https://127.0.0.1/qiankui/v2",
+        Some(&bearer()),
+        Bytes::from_static(&[0x02, 0x7f, 0x00, 0x00]),
+        true,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        read_body(response.body_mut()).await?,
+        [StreamStatus::UnsupportedCommand.as_u8()]
+    );
+
+    // The session survived every failure.
+    let stream = transport
+        .open_tcp(Target::new("127.0.0.1", echo_port)?, &ctx())
+        .await?;
+    echo_round_trip(stream, b"still usable").await?;
+    assert_eq!(transport.sessions().await[0].epoch, 1);
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2c_relay_serves_prior_knowledge_clients() -> anyhow::Result<()> {
+    let (echo_port, echo_task) = start_echo().await?;
+    let config = RelayConfig::h2c(Token::parse(TOKEN)?, test_policy(&[echo_port])?);
+    assert!(config.is_h2c());
+    let (relay_port, relay_task) = serve_config(config).await?;
+    let sender = raw_h2c(relay_port).await?;
+    let uri = "http://127.0.0.1/qiankui/v2";
+
+    // PING: status 0x00 followed by the nonce, then END_STREAM.
+    let (mut response, _request) = raw_request(
+        &sender,
+        Method::POST,
+        uri,
+        Some(&bearer()),
+        encode_preamble(&Command::Ping(*b"h2c-ping"), 7),
+        true,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(read_body(response.body_mut()).await?, b"\x00h2c-ping");
+
+    // TCP: the preamble and the first payload bytes share the request body.
+    let mut first =
+        encode_preamble(&Command::Tcp(Target::new("127.0.0.1", echo_port)?), 0).to_vec();
+    first.extend_from_slice(b"early data|");
+    let (response, request) = raw_request(
+        &sender,
+        Method::POST,
+        uri,
+        Some(&bearer()),
+        Bytes::from(first),
+        false,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut tunnel = H2TunnelStream::new(request, response.into_body());
+    let mut status = [0_u8; 1];
+    timeout(STEP, tunnel.read_exact(&mut status)).await??;
+    assert_eq!(status, [StreamStatus::Ok.as_u8()]);
+    tunnel.write_all(b"late data").await?;
+    tunnel.shutdown().await?;
+    let mut echoed = Vec::new();
+    timeout(STEP, tunnel.read_to_end(&mut echoed)).await??;
+    assert_eq!(echoed, b"early data|late data");
+
+    // Non-tunnel requests on the h2c listener get the same generic 404.
+    let (response, _request) = raw_request(
+        &sender,
+        Method::GET,
+        "http://127.0.0.1/",
+        None,
+        Bytes::new(),
+        true,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_reset_streams_release_windows_and_permits() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (flood_port, flood_task) = start_flood().await?;
+    let limits = RelayLimits {
+        max_active_streams: 4,
+        max_authenticated_connections: 4,
+        ..RelayLimits::default()
+    };
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[echo_port, flood_port])?.with_limits(limits)?)
+            .await?;
+    let transport = h2_transport(relay_port, &pki.certificate, 1)?;
+
+    // Each abandoned download leaves up to a full stream window (512 KiB) unread; eight
+    // of them exceed the 2 MiB connection window, so any leaked capacity would stall
+    // the shared session.
+    for round in 0..8 {
+        let mut stream = open_retrying(&transport, Target::new("127.0.0.1", flood_port)?).await?;
+        let mut received = vec![0_u8; 64 * 1024];
+        timeout(STEP, stream.read_exact(&mut received))
+            .await
+            .map_err(|_| anyhow::anyhow!("download {round} stalled"))??;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(stream);
+    }
+    // Abandoned uploads: write without reading, then drop.
+    for _ in 0..4 {
+        let mut stream = open_retrying(&transport, Target::new("127.0.0.1", echo_port)?).await?;
+        let _ = timeout(
+            Duration::from_millis(200),
+            stream.write_all(&pattern(1, 1024 * 1024)),
+        )
+        .await;
+        drop(stream);
+    }
+    assert_eq!(transport.sessions().await[0].active_streams, 0);
+
+    // Relay permits come back too: four new streams fit within max_active_streams = 4.
+    let mut streams = Vec::new();
+    for _ in 0..4 {
+        streams.push(open_retrying(&transport, Target::new("127.0.0.1", echo_port)?).await?);
+    }
+    for (index, stream) in streams.into_iter().enumerate() {
+        echo_round_trip(stream, &pattern(index, 256 * 1024)).await?;
+    }
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].epoch, 1, "the shared session must never stall");
+
+    echo_task.abort();
+    flood_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+/// Opens a stream, retrying while the relay is still reclaiming permits from resets.
+async fn open_retrying(
+    transport: &H2StreamTransport,
+    target: Target,
+) -> anyhow::Result<qiankui::transport::BoxedStream> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        match transport.open_tcp(target.clone(), &ctx()).await {
+            Ok(stream) => return Ok(stream),
+            Err(TransportError::RelayOverloaded) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn h1_and_h2_clients_share_one_tls_relay() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[echo_port])?).await?;
+    let h1 = carrier(relay_port, &pki.certificate)?;
+    let h2 = Carrier::from(h2_transport(relay_port, &pki.certificate, 1)?);
+    assert!(!h1.capabilities().multiplex);
+    assert!(h2.capabilities().multiplex);
+    let target = Target::new("127.0.0.1", echo_port)?;
+
+    // Hold one stream of each kind open while both carriers keep working.
+    let held_h1 = h1.open_tcp(target.clone(), &ctx()).await?;
+    let held_h2 = h2.open_tcp(target.clone(), &ctx()).await?;
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let carrier = if index % 2 == 0 {
+            h1.clone()
+        } else {
+            h2.clone()
+        };
+        let target = target.clone();
+        tasks.push(tokio::spawn(async move {
+            let stream = carrier.open_tcp(target, &ctx()).await?;
+            echo_round_trip(stream, &pattern(index, 64 * 1024)).await
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+    echo_round_trip(held_h1, b"legacy v1 CONNECT").await?;
+    echo_round_trip(held_h2, b"v2 h2-stream").await?;
+
+    // A v0.1 client offering only http/1.1 still negotiates the CONNECT handler.
+    let tcp = TcpStream::connect(("127.0.0.1", relay_port)).await?;
+    let tls = client_tls(&pki.certificate, &[b"http/1.1"])?
+        .connect("127.0.0.1".try_into()?, tcp)
+        .await?;
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_drains_h2_streams_on_shutdown() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let config = tls_relay_config(&pki, &[echo_port])?.with_drain_timeout(Duration::from_secs(5));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let relay_port = listener.local_addr()?.port();
+    let (stop_relay, stopped) = watch::channel(false);
+    let mut relay_task = tokio::spawn(relay::serve_with_shutdown(
+        listener,
+        Arc::new(config),
+        stopped,
+    ));
+    let transport = h2_transport(relay_port, &pki.certificate, 1)?;
+    let target = Target::new("127.0.0.1", echo_port)?;
+    let mut in_flight = transport.open_tcp(target.clone(), &ctx()).await?;
+
+    stop_relay.send(true)?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!relay_task.is_finished(), "in-flight streams must drain");
+
+    // The in-flight stream keeps working; new streams are refused.
+    in_flight.write_all(b"draining").await?;
+    let mut echoed = [0_u8; 8];
+    timeout(STEP, in_flight.read_exact(&mut echoed)).await??;
+    assert_eq!(&echoed, b"draining");
+    assert!(transport.open_tcp(target, &ctx()).await.is_err());
+
+    let closed_at = Instant::now();
+    echo_round_trip(in_flight, b"").await?;
+    timeout(Duration::from_secs(4), &mut relay_task).await???;
+    assert!(closed_at.elapsed() < Duration::from_secs(4));
+
+    echo_task.abort();
+    Ok(())
+}
+
+/// A TCP forwarder that silently discards traffic while `blackhole` is set, like a NAT
+/// or load balancer that has evicted the flow without sending a reset.
+async fn blackholing_proxy(backend: u16) -> anyhow::Result<(u16, Arc<AtomicBool>, JoinHandle<()>)> {
+    async fn pump(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        blackhole: Arc<AtomicBool>,
+    ) {
+        let mut buffer = vec![0_u8; 16 * 1024];
+        loop {
+            match from.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) if !blackhole.load(Ordering::SeqCst) => {
+                    if to.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let flag = blackhole.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let Ok(outbound) = TcpStream::connect(("127.0.0.1", backend)).await else {
+                continue;
+            };
+            let (inbound_read, inbound_write) = inbound.into_split();
+            let (outbound_read, outbound_write) = outbound.into_split();
+            tokio::spawn(pump(inbound_read, outbound_write, flag.clone()));
+            tokio::spawn(pump(outbound_read, inbound_write, flag.clone()));
+        }
+    });
+    Ok((port, blackhole, task))
+}
+
+#[tokio::test]
+async fn h2_keepalive_detects_silently_dropped_sessions() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[echo_port])?).await?;
+    let (proxy_port, blackhole, proxy_task) = blackholing_proxy(relay_port).await?;
+    let transport = H2StreamTransport::from_options(H2StreamOptions {
+        max_connections: 1,
+        ping_interval: Duration::from_millis(150),
+        ping_timeout: Duration::from_millis(150),
+        ..h2_options(proxy_port, &pki.certificate)?
+    })?;
+    let target = Target::new("127.0.0.1", echo_port)?;
+    echo_round_trip(transport.open_tcp(target.clone(), &ctx()).await?, b"before").await?;
+
+    // Idle keepalives succeed while the path is healthy.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!transport.sessions().await[0].closed);
+
+    blackhole.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + STEP;
+    while !transport.sessions().await[0].closed {
+        assert!(Instant::now() < deadline, "dead session was not detected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The next stream establishes a fresh session.
+    blackhole.store(false, Ordering::SeqCst);
+    echo_round_trip(transport.open_tcp(target, &ctx()).await?, b"after").await?;
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].epoch, 2);
+    assert!(!sessions[0].closed);
+
+    proxy_task.abort();
+    echo_task.abort();
+    stop(relay_task).await;
     Ok(())
 }

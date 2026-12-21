@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -10,25 +11,42 @@ use clap::Parser;
 use qiankui::{
     auth::{CredentialStore, Token},
     policy::{Policy, parse_allowed_ports},
-    relay::{self, RelayConfig},
+    relay::{self, DEFAULT_DNS_UPSTREAM, RelayConfig},
     runtime::shutdown_signal,
+    transport::{DEFAULT_AUTH_HEADER, DEFAULT_PATH},
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 
 #[derive(Debug, Parser)]
 #[command(name = "qiankui-relay", version, about = "Qiankui remote relay server")]
 struct Args {
-    /// TLS listen address
+    /// Listen address (TLS, or plaintext HTTP/2 with --h2c)
     #[arg(long, default_value = "0.0.0.0:8443")]
     listen: String,
 
-    /// TLS certificate PEM path
+    /// TLS certificate PEM path (required unless --h2c is set)
     #[arg(long)]
-    cert: PathBuf,
+    cert: Option<PathBuf>,
 
-    /// TLS private key PEM path
+    /// TLS private key PEM path (required unless --h2c is set)
     #[arg(long)]
-    key: PathBuf,
+    key: Option<PathBuf>,
+
+    /// Serve plaintext HTTP/2 (prior knowledge) for a local TLS-terminating reverse proxy
+    #[arg(long)]
+    h2c: bool,
+
+    /// HTTP/2 request path that carries v2 streams
+    #[arg(long, default_value = DEFAULT_PATH)]
+    path: String,
+
+    /// Header that carries the bearer token on v2 streams
+    #[arg(long, default_value = DEFAULT_AUTH_HEADER)]
+    auth_header: String,
+
+    /// Trusted DNS resolver (ip:port) for authenticated DNS streams
+    #[arg(long, default_value = DEFAULT_DNS_UPSTREAM)]
+    dns_upstream: SocketAddr,
 
     /// Bearer token, accepted as the "default" credential (or set QIANKUI_TOKEN)
     #[arg(long, conflicts_with = "credentials_file")]
@@ -66,24 +84,42 @@ async fn run(args: Args) -> anyhow::Result<()> {
     if !(1..=300_000).contains(&args.connect_timeout) {
         bail!("connect-timeout must be between 1 and 300000 milliseconds");
     }
-    let credentials = load_credentials(args.token, args.credentials_file.as_deref())?;
+    let tls = tls_files(&args)?;
+    let credentials = load_credentials(args.token.clone(), args.credentials_file.as_deref())?;
     let allowed_ports = parse_allowed_ports(&args.ports)?;
     let policy = Policy::new(
         allowed_ports.clone(),
         args.allow_private,
         Duration::from_millis(args.connect_timeout),
     )?;
-    let config = Arc::new(RelayConfig::new(
-        &args.cert,
-        &args.key,
-        credentials,
-        policy,
-    )?);
+    let config = match tls {
+        Some((cert, key)) => RelayConfig::new(cert, key, credentials, policy)?,
+        None => RelayConfig::h2c(credentials, policy),
+    };
+    let config = Arc::new(
+        config
+            .with_path(args.path.clone())
+            .context("invalid --path")?
+            .with_auth_header(&args.auth_header)
+            .context("invalid --auth-header")?
+            .with_dns_upstream(args.dns_upstream),
+    );
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("could not listen on {}", args.listen))?;
 
-    println!("Qiankui relay listening on {}", listener.local_addr()?);
+    let local = listener.local_addr()?;
+    if args.h2c {
+        println!("Qiankui relay listening on {local} (plaintext HTTP/2, h2c)");
+        if !local.ip().is_loopback() {
+            eprintln!(
+                "Warning: --h2c carries credentials in plaintext; bind it to a loopback address behind a TLS reverse proxy."
+            );
+        }
+    } else {
+        println!("Qiankui relay listening on {local} (TLS: HTTP/2 and HTTP/1.1 CONNECT)");
+    }
+    println!("v2 stream path: {}", config.path());
     let mut ports: Vec<_> = allowed_ports.into_iter().collect();
     ports.sort_unstable();
     println!(
@@ -100,11 +136,25 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    tokio::select! {
-        result = relay::serve(listener, config) => result?,
-        _ = shutdown_signal() => println!("Qiankui relay stopped."),
-    }
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        println!("Qiankui relay draining connections...");
+        let _ = stop.send(true);
+    });
+    relay::serve_with_shutdown(listener, config, stopped).await?;
+    println!("Qiankui relay stopped.");
     Ok(())
+}
+
+/// The certificate and key paths in TLS mode, or `None` in `--h2c` mode.
+fn tls_files(args: &Args) -> anyhow::Result<Option<(&Path, &Path)>> {
+    match (args.h2c, args.cert.as_deref(), args.key.as_deref()) {
+        (true, None, None) => Ok(None),
+        (true, _, _) => bail!("--cert and --key cannot be used with --h2c"),
+        (false, Some(cert), Some(key)) => Ok(Some((cert, key))),
+        (false, _, _) => bail!("--cert and --key are required unless --h2c is set"),
+    }
 }
 
 fn load_credentials(
@@ -143,3 +193,51 @@ fn warn_if_readable_by_others(path: &Path) {
 
 #[cfg(not(unix))]
 fn warn_if_readable_by_others(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Args {
+        Args::try_parse_from(["qiankui-relay"].iter().chain(extra)).unwrap()
+    }
+
+    #[test]
+    fn tls_mode_requires_a_certificate_and_key() {
+        let args = parse(&["--cert", "c.pem", "--key", "k.pem"]);
+        assert_eq!(
+            tls_files(&args).unwrap(),
+            Some((Path::new("c.pem"), Path::new("k.pem")))
+        );
+        assert_eq!(args.path, "/qiankui/v2");
+        assert_eq!(args.auth_header, "authorization");
+        assert_eq!(args.dns_upstream, "1.1.1.1:53".parse().unwrap());
+        assert!(tls_files(&parse(&[])).is_err());
+        assert!(tls_files(&parse(&["--cert", "c.pem"])).is_err());
+    }
+
+    #[test]
+    fn h2c_mode_rejects_tls_files() {
+        let args = parse(&["--h2c", "--listen", "127.0.0.1:8443"]);
+        assert_eq!(tls_files(&args).unwrap(), None);
+        assert!(tls_files(&parse(&["--h2c", "--cert", "c.pem", "--key", "k.pem"])).is_err());
+        assert!(tls_files(&parse(&["--h2c", "--key", "k.pem"])).is_err());
+    }
+
+    #[test]
+    fn parses_v2_options() {
+        let args = parse(&[
+            "--h2c",
+            "--path",
+            "/edge",
+            "--auth-header",
+            "x-relay-auth",
+            "--dns-upstream",
+            "[2606:4700:4700::1111]:53",
+        ]);
+        assert_eq!(args.path, "/edge");
+        assert_eq!(args.auth_header, "x-relay-auth");
+        assert!(args.dns_upstream.is_ipv6());
+        assert!(Args::try_parse_from(["qiankui-relay", "--dns-upstream", "resolver"]).is_err());
+    }
+}
