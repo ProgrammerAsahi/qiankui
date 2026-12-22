@@ -916,4 +916,266 @@ pub(super) mod tests {
             }
         }
     }
+
+    /// A query with the given section counts and everything after the header.
+    fn raw_message(counts: [u16; 4], body: &[u8]) -> Vec<u8> {
+        let mut message = vec![0xab, 0xcd, FLAG_RD, 0];
+        message.extend(counts.iter().flat_map(|count| count.to_be_bytes()));
+        message.extend_from_slice(body);
+        message
+    }
+
+    /// The same message as a response.
+    fn as_response(message: &[u8]) -> Vec<u8> {
+        let mut response = message.to_vec();
+        if let Some(flags) = response.get_mut(2) {
+            *flags |= FLAG_QR;
+        }
+        response
+    }
+
+    #[test]
+    fn hostile_messages_are_rejected_cleanly() {
+        const ONE: [u16; 4] = [1, 0, 0, 0];
+        const A_IN: [u8; 4] = [0, TYPE_A as u8, 0, CLASS_IN as u8];
+        let question = Query::parse(&query_bytes(1, "a.example", TYPE_A))
+            .unwrap()
+            .question;
+        let named = |name: &[u8]| raw_message(ONE, &[name, &A_IN].concat());
+        let plain = b"\x01a\x07example\x00\x00\x01\x00\x01";
+        let with_record =
+            |counts: [u16; 4], record: &[u8]| raw_message(counts, &[&plain[..], record].concat());
+        let sized = |length: usize| {
+            let mut message = raw_message(ONE, plain);
+            message.resize(length, 0xff);
+            message
+        };
+        // Four labels that take 256 bytes with the root label, one more than allowed.
+        let mut long_name = [&[63][..], &[b'a'; 63]].concat().repeat(3);
+        long_name.push(62);
+        long_name.extend_from_slice(&[b'a'; 62]);
+        long_name.push(0);
+        assert_eq!(long_name.len(), MAX_NAME_BYTES + 1);
+
+        let truncated = WireError::Truncated;
+        let bad_name = WireError::BadName;
+        let count = WireError::QuestionCount;
+        let cases = [
+            // Questions that end too early.
+            ("no question", raw_message(ONE, &[]), truncated),
+            ("cut label", raw_message(ONE, b"\x07exam"), truncated),
+            ("no root label", raw_message(ONE, b"\x01a"), truncated),
+            ("no type", raw_message(ONE, b"\x01a\x00"), truncated),
+            ("cut type", raw_message(ONE, b"\x01a\x00\x00"), truncated),
+            (
+                "no class",
+                raw_message(ONE, b"\x01a\x00\x00\x01"),
+                truncated,
+            ),
+            (
+                "cut class",
+                raw_message(ONE, b"\x01a\x00\x00\x01\x00"),
+                truncated,
+            ),
+            // Compressed question names. The first name starts at offset 0x0c.
+            ("pointer to itself", named(b"\xc0\x0c"), bad_name),
+            ("pointer cycle", named(b"\xc0\x0e\xc0\x0c"), bad_name),
+            ("label and pointer back", named(b"\x01a\xc0\x0c"), bad_name),
+            ("forward pointer", named(b"\xc0\x12\x01a\x00"), bad_name),
+            ("pointer out of bounds", named(b"\xff\xff"), bad_name),
+            ("pointer to the header", named(b"\xc0\x00"), bad_name),
+            ("half a pointer", raw_message(ONE, b"\xc0"), bad_name),
+            // Labels and names that are too long, and reserved label types.
+            (
+                "64-byte label",
+                named(&[&[64][..], &[b'a'; 64], &[0]].concat()),
+                bad_name,
+            ),
+            ("label type 0x40", named(b"\x41a\x00"), bad_name),
+            ("label type 0x80", named(b"\x80\x00"), bad_name),
+            ("label type 0xbf", named(b"\xbfa\x00"), bad_name),
+            ("256-byte name", named(&long_name), bad_name),
+            ("NUL in a label", named(b"\x03a\x00b\x00"), bad_name),
+            ("NUL label", named(b"\x01\x00\x00"), bad_name),
+            // Section counts that do not match the content.
+            ("no questions", raw_message([0; 4], &[]), count),
+            ("uncounted question", raw_message([0; 4], plain), count),
+            (
+                "two questions",
+                raw_message([2, 0, 0, 0], &plain.repeat(2)),
+                count,
+            ),
+            (
+                "65535 questions",
+                raw_message([u16::MAX, 0, 0, 0], plain),
+                count,
+            ),
+            ("missing answer", with_record([1, 1, 0, 0], &[]), truncated),
+            (
+                "missing authority",
+                with_record([1, 0, u16::MAX, 0], &[]),
+                truncated,
+            ),
+            (
+                "missing additional",
+                with_record([1, 0, 0, u16::MAX], &[]),
+                truncated,
+            ),
+            (
+                "every count at its maximum",
+                with_record([1, u16::MAX, u16::MAX, u16::MAX], &[0; 11]),
+                truncated,
+            ),
+            // Broken records.
+            (
+                "record without fixed part",
+                with_record([1, 1, 0, 0], b"\xc0\x0c"),
+                truncated,
+            ),
+            (
+                "half an owner pointer",
+                with_record([1, 1, 0, 0], b"\xc0"),
+                truncated,
+            ),
+            (
+                "owner label past the end",
+                with_record([1, 1, 0, 0], b"\x3fa"),
+                truncated,
+            ),
+            (
+                "reserved owner label type",
+                with_record(
+                    [1, 1, 0, 0],
+                    b"\x40\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00",
+                ),
+                bad_name,
+            ),
+            (
+                "RDLENGTH past the end",
+                with_record(
+                    [1, 1, 0, 0],
+                    b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\xff\xff\xc0\x00\x02\x01",
+                ),
+                truncated,
+            ),
+            (
+                "cut OPT record",
+                with_record([1, 0, 0, 1], b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00"),
+                truncated,
+            ),
+            // Messages above the size limit, whatever they contain.
+            (
+                "one byte too long",
+                sized(MAX_MESSAGE_BYTES + 1),
+                WireError::TooLong,
+            ),
+            (
+                "largest datagram",
+                sized(usize::from(u16::MAX)),
+                WireError::TooLong,
+            ),
+        ];
+        for (label, message, error) in &cases {
+            assert_eq!(
+                Query::parse(message),
+                Err(QueryError::Refuse(RCODE_FORMERR)),
+                "{label}"
+            );
+            let refusal = error_response(message, RCODE_FORMERR).unwrap();
+            assert_eq!(refusal.len(), HEADER_BYTES, "{label}");
+            assert_eq!(refusal[..2], message[..2], "{label}");
+            assert_eq!(refusal[2] & FLAG_QR, FLAG_QR, "{label}");
+            assert_eq!(refusal[4..], [0; 8], "{label}");
+            assert_eq!(
+                Answer::parse(&as_response(message), &question),
+                Err(*error),
+                "{label}"
+            );
+        }
+
+        // Without a whole header there is nothing to answer.
+        let whole = raw_message(ONE, plain);
+        for length in 0..HEADER_BYTES {
+            let message = &whole[..length];
+            assert_eq!(Query::parse(message), Err(QueryError::Ignore), "{length}");
+            assert_eq!(error_response(message, RCODE_FORMERR), None, "{length}");
+            assert_eq!(
+                Answer::parse(&as_response(message), &question),
+                Err(WireError::Truncated),
+                "{length}"
+            );
+        }
+    }
+
+    /// Records are copied without following compression pointers, so hostile pointers in
+    /// them can neither loop nor read out of bounds.
+    #[test]
+    fn hostile_record_names_are_never_followed() {
+        let raw = query_bytes(1, "a.example", TYPE_A);
+        let query = Query::parse(&raw).unwrap();
+        let first_record = raw.len() as u8;
+        for (label, owner) in [
+            ("to itself", vec![0xc0, first_record]),
+            ("into its own record", vec![0xc0, first_record + 2]),
+            ("cycle", vec![1, b'a', 0xc0, first_record]),
+            ("forward", vec![0xc0, first_record + 40]),
+            ("out of bounds", vec![0xff, 0xff]),
+        ] {
+            let mut message = as_response(&raw);
+            message[7] = 1;
+            message.extend_from_slice(&owner);
+            message.extend_from_slice(&[0, TYPE_A as u8, 0, CLASS_IN as u8]);
+            message.extend_from_slice(&[0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            let answer = Answer::parse(&message, &query.question).unwrap();
+            assert_eq!(answer.addresses, [IpAddr::from([192, 0, 2, 1])], "{label}");
+            let rendered = answer.render(&query, 20, MIN_UDP_PAYLOAD);
+            assert_eq!(rendered.len(), message.len(), "{label}");
+            let reparsed = Answer::parse(&rendered, &query.question).unwrap();
+            assert_eq!(reparsed.min_ttl, Some(40), "{label}");
+        }
+    }
+
+    #[test]
+    fn trailing_garbage_is_never_passed_on() {
+        let raw = query_bytes(1, "a.example", TYPE_A);
+        let clean = Query::parse(&raw).unwrap();
+        let mut padded = raw.clone();
+        padded.resize(MAX_MESSAGE_BYTES, 0xff);
+        let query = Query::parse(&padded).unwrap();
+        assert_eq!(query, clean);
+        assert_eq!(query.encode_upstream(7), clean.encode_upstream(7));
+
+        let response = response_bytes(&raw, 0, &[(TYPE_A, 60, &[192, 0, 2, 1])]);
+        let expected = Answer::parse(&response, &query.question).unwrap();
+        let mut padded = response.clone();
+        padded.resize(MAX_MESSAGE_BYTES, 0xff);
+        let answer = Answer::parse(&padded, &query.question).unwrap();
+        assert_eq!(answer, expected);
+        assert_eq!(answer.render(&query, 0, MAX_MESSAGE_BYTES), response);
+
+        // With TC=1 the counts are meaningless, and so is everything after the question.
+        padded[2] |= FLAG_TC;
+        padded[6..HEADER_BYTES].fill(0xff);
+        let answer = Answer::parse(&padded, &query.question).unwrap();
+        assert!(answer.truncated && answer.addresses.is_empty());
+        let rendered = answer.render(&query, 0, MAX_MESSAGE_BYTES);
+        assert_eq!(rendered.len(), raw.len());
+        assert_eq!(rendered[6..HEADER_BYTES], [0; 6]);
+        assert_ne!(rendered[2] & FLAG_TC, 0);
+    }
+
+    #[test]
+    fn misplaced_opt_records_are_rejected() {
+        let raw = query_bytes(1, "a.example", TYPE_A);
+        let question = Query::parse(&raw).unwrap().question;
+        for count_at in [7, 9] {
+            let mut message = as_response(&raw);
+            push_opt(&mut message, 1232);
+            message[count_at] = 1;
+            assert_eq!(
+                Answer::parse(&message, &question),
+                Err(WireError::BadRecord)
+            );
+        }
+    }
 }

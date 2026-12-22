@@ -16,7 +16,7 @@ use qiankui::{
     Target, TransportError,
     auth::Token,
     config::{InboundKind, Overrides, ResolvedConfig},
-    dns::{DnsListeners, DnsServer},
+    dns::{DnsListeners, DnsOptions, DnsServer},
     health::{HealthMonitor, HealthOptions, HealthPhase, Heartbeat},
     inbound::{DirectConnector, RoutedOpener, SelfListeners, TransparentHandler},
     limits::{ClientLimits, RelayLimits},
@@ -25,6 +25,7 @@ use qiankui::{
         Command, StreamStatus, encode_preamble, read_dns_frame, read_preamble, write_dns_frame,
     },
     relay::{self, RelayConfig},
+    routing::{DomainRuleSet, RouteAction, Router, RoutingTable},
     selector::{GroupFailurePolicy, HealthState, RelayGroup, SelectorPolicy},
     socks5,
     transport::{
@@ -1974,17 +1975,26 @@ async fn intercepted(
 fn h2_relay_entry(name: &str, port: u16, ca: &Path) -> String {
     format!(
         r#"
+{}
+[[groups]]
+name = "{name}"
+members = ["{name}"]
+"#,
+        h2_relay_with_token(name, port, ca, TOKEN)
+    )
+}
+
+/// An `h2-stream` relay that is not in any group yet.
+fn h2_relay_with_token(name: &str, port: u16, ca: &Path, token: &str) -> String {
+    format!(
+        r#"
 [[relays]]
 name = "{name}"
 transport = "h2-stream"
 endpoint = "https://127.0.0.1:{port}"
 ca = "{}"
 ca_mode = "custom_only"
-token = "{TOKEN}"
-
-[[groups]]
-name = "{name}"
-members = ["{name}"]
+token = "{token}"
 "#,
         ca.display()
     )
@@ -2245,7 +2255,9 @@ group = "default"
 
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
+const TYPE_SVCB: u16 = 64;
 const TYPE_HTTPS: u16 = 65;
+const TYPE_ANY: u16 = 255;
 
 fn dns_question(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut query = id.to_be_bytes().to_vec();
@@ -2264,14 +2276,53 @@ fn dns_question(id: u16, name: &str, qtype: u16) -> Vec<u8> {
 async fn start_counting_dns(
     address: [u8; 4],
 ) -> anyhow::Result<(SocketAddr, Arc<AtomicUsize>, JoinHandle<()>)> {
-    let socket = UdpSocket::bind("127.0.0.1:0").await?;
-    let listen = socket.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
+    let (listen, task) = start_observed_dns(address, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })
+    .await?;
+    Ok((listen, hits, task))
+}
+
+/// A UDP resolver that answers every question with `address` and records each question
+/// as `<name> <type number>`.
+async fn start_recording_dns(
+    address: [u8; 4],
+) -> anyhow::Result<(SocketAddr, Recorded, JoinHandle<()>)> {
+    let questions = Recorded::default();
+    let recorded = questions.clone();
+    let (listen, task) = start_observed_dns(address, move |query| {
+        recorded.lock().unwrap().push(describe_question(query));
+    })
+    .await?;
+    Ok((listen, questions, task))
+}
+
+fn describe_question(query: &[u8]) -> String {
+    let mut labels = Vec::new();
+    let mut at = 12;
+    while query[at] != 0 {
+        let end = at + 1 + usize::from(query[at]);
+        labels.push(String::from_utf8_lossy(&query[at + 1..end]).into_owned());
+        at = end;
+    }
+    let qtype = u16::from_be_bytes([query[at + 1], query[at + 2]]);
+    format!("{} {qtype}", labels.join("."))
+}
+
+/// A UDP resolver that answers every question with `address` after showing the whole
+/// message to `observe`.
+async fn start_observed_dns(
+    address: [u8; 4],
+    observe: impl Fn(&[u8]) + Send + 'static,
+) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let listen = socket.local_addr()?;
     let task = tokio::spawn(async move {
         let mut buffer = vec![0_u8; 4096];
         while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
-            counter.fetch_add(1, Ordering::SeqCst);
+            observe(&buffer[..length]);
             // Drop the EDNS record behind the question (name, type, and class).
             let name = buffer[12..length].iter().position(|byte| *byte == 0);
             let Some(question_end) = name.map(|end| 12 + end + 5) else {
@@ -2284,7 +2335,7 @@ async fn start_counting_dns(
             let _ = socket.send_to(&response, peer).await;
         }
     });
-    Ok((listen, hits, task))
+    Ok((listen, task))
 }
 
 /// Asks `server` over UDP and returns the response code and the answer's address, if any.
@@ -2496,6 +2547,29 @@ async fn heartbeat_follows_the_relay() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A running `qiankui` process, killed when dropped.
+#[cfg(unix)]
+struct Client(std::process::Child);
+
+#[cfg(unix)]
+impl Client {
+    fn signal(&self, name: &str) -> anyhow::Result<()> {
+        let status = std::process::Command::new("kill")
+            .args([name, &self.0.id().to_string()])
+            .status()?;
+        anyhow::ensure!(status.success(), "kill {name} failed");
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs the real binary: DNS, health, heartbeat command, `SIGHUP`, and `SIGTERM`.
 #[cfg(unix)]
 #[tokio::test]
@@ -2505,23 +2579,6 @@ async fn client_binary_reloads_rules_and_stops_cleanly() -> anyhow::Result<()> {
 
     const REMOTE: [u8; 4] = [93, 184, 216, 34];
     const DOMESTIC: [u8; 4] = [114, 114, 1, 1];
-
-    struct Client(std::process::Child);
-    impl Client {
-        fn signal(&self, name: &str) -> anyhow::Result<()> {
-            let status = std::process::Command::new("kill")
-                .args([name, &self.0.id().to_string()])
-                .status()?;
-            anyhow::ensure!(status.success(), "kill {name} failed");
-            Ok(())
-        }
-    }
-    impl Drop for Client {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     let pki = self_signed_pki()?;
     let (domestic, _, domestic_task) = start_counting_dns(DOMESTIC).await?;
@@ -2653,6 +2710,552 @@ heartbeat_command = ["touch", "{}"]
 
     domestic_task.abort();
     remote_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+// ===== failover, isolation, and redaction =====
+
+/// Controls a [`switched_proxy`].
+struct Switch {
+    up: watch::Sender<bool>,
+    accepted: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+}
+
+impl Switch {
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn turn_on(&self) {
+        self.up.send_replace(true);
+    }
+
+    /// Cuts every connection and returns once all of them are closed.
+    async fn turn_off(&self) -> anyhow::Result<()> {
+        self.up.send_replace(false);
+        timeout(STEP, async {
+            while self.open.load(Ordering::SeqCst) > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("connections stay open")
+    }
+}
+
+/// A TCP forwarder that keeps its port for the whole test. While it is off, it closes
+/// every connection at once, like a front door whose relay is down.
+async fn switched_proxy(backend: u16, up: bool) -> anyhow::Result<(u16, Switch, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (sender, receiver) = watch::channel(up);
+    let switch = Switch {
+        up: sender,
+        accepted: Arc::default(),
+        open: Arc::default(),
+    };
+    let (accepted, open) = (switch.accepted.clone(), switch.open.clone());
+    let task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let mut up = receiver.clone();
+            if !*up.borrow_and_update() {
+                continue;
+            }
+            open.fetch_add(1, Ordering::SeqCst);
+            let open = open.clone();
+            tokio::spawn(async move {
+                let forward = async {
+                    let mut outbound = TcpStream::connect(("127.0.0.1", backend)).await?;
+                    tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await
+                };
+                let cut = async {
+                    let _ = up.wait_for(|up| !up).await;
+                };
+                tokio::select! {
+                    _ = forward => {}
+                    () = cut => {}
+                }
+                drop(inbound);
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    Ok((port, switch, task))
+}
+
+/// Sends a SOCKS5 CONNECT for `name:443` and returns the whole reply.
+async fn socks_connect_name(socks_port: u16, name: &str) -> anyhow::Result<(TcpStream, [u8; 10])> {
+    let mut client = TcpStream::connect(("127.0.0.1", socks_port)).await?;
+    let mut request = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, name.len() as u8];
+    request.extend_from_slice(name.as_bytes());
+    request.extend_from_slice(&443_u16.to_be_bytes());
+    client.write_all(&request).await?;
+    let mut response = [0_u8; 12];
+    timeout(STEP, client.read_exact(&mut response)).await??;
+    assert_eq!(response[..2], [0x05, 0x00], "method selection");
+    Ok((client, response[2..].try_into()?))
+}
+
+const SOCKS_SUCCEEDED: [u8; 10] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+const SOCKS_GENERAL_FAILURE: [u8; 10] = [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+
+/// Serves split DNS on loopback with the rules of `router`.
+async fn start_split_dns(
+    domestic: SocketAddr,
+    router: Router,
+    group: Arc<RelayGroup>,
+) -> anyhow::Result<(SocketAddr, JoinHandle<std::io::Result<()>>)> {
+    let options = DnsOptions::new(vec![domestic]);
+    let server = Arc::new(DnsServer::new(options, router, group, None));
+    let listeners = DnsListeners::bind("127.0.0.1:0").await?;
+    let address = listeners.local_addr()?;
+    Ok((address, tokio::spawn(server.serve(listeners))))
+}
+
+#[tokio::test]
+async fn auto_group_fails_over_for_tcp_and_encrypted_dns() -> anyhow::Result<()> {
+    const PRIMARY: [u8; 4] = [93, 184, 216, 1];
+    const BACKUP: [u8; 4] = [93, 184, 216, 2];
+    const DOMESTIC: [u8; 4] = [114, 114, 1, 1];
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    // Each relay has its own resolver, so an answer tells which relay carried the query.
+    let (primary_dns, _, primary_dns_task) = start_counting_dns(PRIMARY).await?;
+    let (backup_dns, _, backup_dns_task) = start_counting_dns(BACKUP).await?;
+    let (domestic, domestic_questions, domestic_task) = start_recording_dns(DOMESTIC).await?;
+    let relay = |dns| {
+        let config = tls_relay_config(&pki, &[echo_port])?.with_dns_upstream(dns);
+        anyhow::Ok(serve_config(config))
+    };
+    let (primary_relay, primary_task) = relay(primary_dns)?.await?;
+    let (backup_relay, backup_task) = relay(backup_dns)?.await?;
+    let (primary_port, primary, primary_proxy) = switched_proxy(primary_relay, false).await?;
+    let (backup_port, backup, backup_proxy) = switched_proxy(backup_relay, true).await?;
+
+    let ca = &pki.certificate;
+    let config = ResolvedConfig::from_toml_str(
+        &format!(
+            r#"
+schema_version = 2
+{}{}
+[[groups]]
+name = "auto"
+members = ["primary", "backup"]
+on_failure = "reject"
+
+[[inbounds]]
+name = "socks"
+listen = "127.0.0.1:0"
+group = "auto"
+"#,
+            h2_relay_with_token("primary", primary_port, ca, TOKEN),
+            h2_relay_with_token("backup", backup_port, ca, TOKEN),
+        ),
+        None,
+        &Overrides::default(),
+    )?;
+    // Open breakers are retried almost at once, so that recovery needs no long waits.
+    let cooldown = Duration::from_millis(20);
+    let group = config.build_groups(&SelectorPolicy {
+        open_threshold: 1,
+        base_cooldown: cooldown,
+        max_cooldown: cooldown,
+        min_state_hold: Duration::ZERO,
+        recovery_successes: 1,
+        ..SelectorPolicy::default()
+    })?["auto"]
+        .clone();
+    let (socks_port, socks_task) = start_socks(group.clone()).await?;
+    let (dns, dns_task) = start_split_dns(
+        domestic,
+        Router::new(RoutingTable::new("auto")),
+        group.clone(),
+    )
+    .await?;
+    let echo_works = async |message: &str| {
+        let (mut client, reply) = socks_connect(socks_port, echo_port).await?;
+        assert_eq!(reply, 0x00, "{message}");
+        assert_echo(&mut client, message.as_bytes()).await?;
+        anyhow::Ok(client)
+    };
+
+    // The primary is down from the start.
+    echo_works("primary down").await?;
+    let answer = resolve_name(dns, "first.example", TYPE_A).await?;
+    assert_eq!(answer, (0, Some(BACKUP)));
+    assert!(primary.accepted() > 0, "the primary is tried first");
+    assert_eq!(group.health("primary"), Some(HealthState::Open));
+    assert_eq!(group.health("backup"), Some(HealthState::Healthy));
+
+    // It recovers, and no connection fails while it takes over again.
+    primary.turn_on();
+    timeout(STEP, async {
+        while group.health("primary") != Some(HealthState::Healthy) {
+            echo_works("primary recovering").await?;
+            tokio::time::sleep(cooldown / 4).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("the primary does not recover")??;
+
+    // Only the primary is left. Encrypted DNS moves to it from the lost stream.
+    let mut pooled = echo_works("on the primary").await?;
+    backup.turn_off().await?;
+    assert_echo(&mut pooled, b"unaffected by the backup").await?;
+    let answer = resolve_name(dns, "second.example", TYPE_A).await?;
+    assert_eq!(answer, (0, Some(PRIMARY)));
+
+    // The primary drops while its session is pooled and in use. The open connection ends
+    // instead of hanging, and everything new goes through the backup.
+    backup.turn_on();
+    primary.turn_off().await?;
+    let ended = timeout(STEP, pooled.read(&mut [0_u8; 1]))
+        .await
+        .context("a connection hangs on the lost relay")?;
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+    let messages: Vec<_> = (0..8).map(|index| format!("burst {index}")).collect();
+    let (first, second, third, answer) = tokio::join!(
+        echo_works(&messages[0]),
+        echo_works(&messages[1]),
+        echo_works(&messages[2]),
+        resolve_name(dns, "third.example", TYPE_A),
+    );
+    let _open = [first?, second?, third?];
+    assert_eq!(answer?, (0, Some(BACKUP)));
+    for message in &messages[3..] {
+        echo_works(message).await?;
+    }
+    assert_eq!(group.health("backup"), Some(HealthState::Healthy));
+    assert_eq!(taken(&domestic_questions), Vec::<String>::new());
+
+    socks_task.abort();
+    stop(dns_task).await;
+    for task in [
+        primary_proxy,
+        backup_proxy,
+        primary_dns_task,
+        backup_dns_task,
+        domestic_task,
+        echo_task,
+    ] {
+        task.abort();
+    }
+    stop(primary_task).await;
+    stop(backup_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_region_traffic_never_reaches_another_region() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (auto_relay, auto_targets, auto_task) = start_recording_relay(&pki, echo_port).await?;
+    let (auto_port, auto, auto_proxy) = switched_proxy(auto_relay, true).await?;
+    let (us_port, us, us_proxy) = switched_proxy(auto_relay, false).await?;
+    let config = ResolvedConfig::from_toml_str(
+        &format!(
+            r#"
+schema_version = 2
+{}{}
+[[groups]]
+name = "auto"
+members = ["hongkong"]
+
+[[groups]]
+name = "us"
+members = ["virginia"]
+on_failure = "reject"
+
+[[inbounds]]
+name = "socks-auto"
+listen = "127.0.0.1:0"
+group = "auto"
+
+[[inbounds]]
+name = "socks-us"
+listen = "127.0.0.1:0"
+group = "us"
+"#,
+            h2_relay_with_token("hongkong", auto_port, &pki.certificate, TOKEN),
+            h2_relay_with_token("virginia", us_port, &pki.certificate, TOKEN),
+        ),
+        None,
+        &Overrides::default(),
+    )?;
+    let router = config.build_router()?;
+    let groups = Arc::new(config.build_groups(&SelectorPolicy::default())?);
+    let direct = Recorded::default();
+    let start_inbound = |name: &str| {
+        let connector = RecordingDirect {
+            backend: echo_port,
+            addresses: direct.clone(),
+        };
+        start_socks(Arc::new(RoutedOpener::new(
+            name,
+            router.clone(),
+            groups.clone(),
+            Arc::new(connector),
+        )))
+    };
+    let (auto_socks, auto_socks_task) = start_inbound("socks-auto").await?;
+    let (us_socks, us_socks_task) = start_inbound("socks-us").await?;
+    let us_is_refused = async |name: &str| {
+        let (mut client, reply) = socks_connect_name(us_socks, name).await?;
+        assert_eq!(reply, SOCKS_GENERAL_FAILURE, "{name}");
+        let mut rest = Vec::new();
+        timeout(STEP, client.read_to_end(&mut rest)).await??;
+        assert!(rest.is_empty(), "data after the refusal");
+        anyhow::Ok(())
+    };
+
+    // Enough attempts to open the breaker, so both a failing relay and an empty choice
+    // of relays are covered.
+    for index in 0..5 {
+        us_is_refused(&format!("us-{index}.example")).await?;
+    }
+    assert!(groups["us"].open_dns(&ctx()).await.is_err());
+    assert!(us.accepted() > 0, "the us relay is tried");
+    assert_eq!(groups["us"].health("virginia"), Some(HealthState::Open));
+    assert_eq!(auto.accepted(), 0, "connections to the auto relay");
+    assert_eq!(taken(&auto_targets), Vec::<String>::new());
+
+    let (mut client, reply) = socks_connect_name(auto_socks, "auto.example").await?;
+    assert_eq!(reply, SOCKS_SUCCEEDED);
+    assert_echo(&mut client, b"auto works").await?;
+    assert_eq!(taken(&auto_targets), ["auto.example:443"]);
+
+    // An established session to the healthy relay is no temptation either.
+    us_is_refused("us-again.example").await?;
+    assert_echo(&mut client, b"auto still works").await?;
+    assert_eq!(auto.accepted(), 1, "connections to the auto relay");
+    assert_eq!(taken(&auto_targets), Vec::<String>::new());
+    assert_eq!(
+        groups["auto"].health("hongkong"),
+        Some(HealthState::Healthy)
+    );
+    assert_eq!(taken(&direct), Vec::<String>::new());
+
+    for task in [
+        auto_socks_task,
+        us_socks_task,
+        auto_proxy,
+        us_proxy,
+        auto_task,
+        echo_task,
+    ] {
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_dns_shows_domestic_resolvers_only_direct_names() -> anyhow::Result<()> {
+    const DOMESTIC: [u8; 4] = [114, 114, 1, 1];
+    const REMOTE: [u8; 4] = [93, 184, 216, 34];
+    const UNKNOWN: &str = "unknown-site.org";
+    let pki = self_signed_pki()?;
+    let (domestic, domestic_questions, domestic_task) = start_recording_dns(DOMESTIC).await?;
+    let (remote, remote_questions, remote_task) = start_recording_dns(REMOTE).await?;
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[443])?.with_dns_upstream(remote)).await?;
+    let group = group(vec![(
+        "hk",
+        Carrier::H2Stream(h2_transport(relay_port, &pki.certificate, 1)?),
+    )])?;
+    let mut domains = DomainRuleSet::builder();
+    domains.add("example.cn", &RouteAction::Direct)?;
+    let table = RoutingTable::new("auto").with_domains(domains.build());
+    let (dns, dns_task) = start_split_dns(domestic, Router::new(table), group).await?;
+
+    let answer = resolve_name(dns, "www.example.cn", TYPE_A).await?;
+    assert_eq!(answer, (0, Some(DOMESTIC)));
+    assert_eq!(taken(&domestic_questions), ["www.example.cn 1"]);
+    assert_eq!(taken(&remote_questions), Vec::<String>::new());
+
+    // Names that merely resemble a direct one are proxied like any other.
+    for name in [UNKNOWN, "notexample.cn", "example.cn.unknown-site.org"] {
+        let answer = resolve_name(dns, name, TYPE_A).await?;
+        assert_eq!(answer, (0, Some(REMOTE)), "{name}");
+        assert_eq!(taken(&remote_questions), [format!("{name} 1")]);
+    }
+
+    // `NODATA`, made up locally: neither resolver is asked.
+    for qtype in [TYPE_AAAA, TYPE_HTTPS, TYPE_SVCB, TYPE_ANY] {
+        let answer = resolve_name(dns, UNKNOWN, qtype).await?;
+        assert_eq!(answer, (0, None), "type {qtype}");
+    }
+    assert_eq!(taken(&remote_questions), Vec::<String>::new());
+    assert_eq!(taken(&domestic_questions), Vec::<String>::new());
+
+    stop(dns_task).await;
+    stop(relay_task).await;
+    for task in [domestic_task, remote_task] {
+        task.abort();
+    }
+    Ok(())
+}
+
+/// Runs the real binary with a relay that is down and one that rejects the token, and
+/// checks what `qiankui status` and the status file reveal.
+#[cfg(unix)]
+#[tokio::test]
+async fn status_shows_failing_relays_without_secrets() -> anyhow::Result<()> {
+    use qiankui::status::read_snapshot;
+    use std::{
+        io::BufRead as _,
+        process::{Command as Process, Stdio},
+    };
+
+    const WRONG_TOKEN: &str = "hunter2-is-not-the-right-password";
+    const VISITED: &str = "private-destination.example";
+
+    let pki = self_signed_pki()?;
+    let (relay_port, relay_task) = serve_config(tls_relay_config(&pki, &[443])?).await?;
+    let (down_port, _, down_proxy) = switched_proxy(relay_port, false).await?;
+    let directory = tempfile::tempdir()?;
+    let config_path = directory.path().join("config.toml");
+    let status_path = directory.path().join("status.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+schema_version = 2
+{}{}
+[[groups]]
+name = "down"
+members = ["unreachable"]
+
+[[groups]]
+name = "denied"
+members = ["strict"]
+
+[[inbounds]]
+name = "first"
+listen = "127.0.0.1:0"
+group = "down"
+
+[[inbounds]]
+name = "second"
+listen = "127.0.0.1:0"
+group = "denied"
+
+[dns]
+listen = "127.0.0.1:0"
+relay_group = "down"
+domestic_upstreams = ["127.0.0.1:9"]
+"#,
+            h2_relay_with_token("unreachable", down_port, &pki.certificate, TOKEN),
+            h2_relay_with_token("strict", relay_port, &pki.certificate, WRONG_TOKEN),
+        ),
+    )?;
+    let mut client = Client(
+        Process::new(env!("CARGO_BIN_EXE_qiankui"))
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--status-file")
+            .arg(&status_path)
+            .env_remove("QIANKUI_TOKEN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    // The client announces both inbounds and then DNS; the pipe stays open until the end.
+    let output = client.0.stdout.take().context("stdout is piped")?;
+    let announced = tokio::task::spawn_blocking(move || {
+        let mut lines = std::io::BufReader::new(output).lines();
+        let addresses: Vec<SocketAddr> = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .filter_map(|line| {
+                let (_, rest) = line.split_once(" listening on ")?;
+                rest.split(' ').next()?.parse().ok()
+            })
+            .take(3)
+            .collect();
+        (addresses, lines)
+    });
+    let (addresses, _output) = timeout(STEP, announced).await??;
+    let [down, denied, dns] = addresses[..] else {
+        anyhow::bail!("the client announced {addresses:?}");
+    };
+
+    for _ in 0..3 {
+        let (_, reply) = socks_connect_name(down.port(), VISITED).await?;
+        assert_eq!(reply, SOCKS_GENERAL_FAILURE);
+    }
+    let (_, reply) = socks_connect_name(denied.port(), VISITED).await?;
+    assert_eq!(reply, SOCKS_GENERAL_FAILURE);
+    let answer = resolve_name(dns, VISITED, TYPE_A).await?;
+    assert_eq!(answer, (2, None), "SERVFAIL");
+
+    // SIGHUP makes the client write its status at once.
+    client.signal("-HUP")?;
+    let snapshot = timeout(STEP, async {
+        loop {
+            if let Ok(snapshot) = read_snapshot(&status_path)
+                && snapshot.groups.iter().any(|group| group.name == "down")
+                && snapshot
+                    .recent_events
+                    .iter()
+                    .any(|event| event.message.contains("SIGHUP"))
+            {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("no status after SIGHUP")?;
+    let health = |name: &str| {
+        let group = snapshot.groups.iter().find(|group| group.name == name)?;
+        let member = group.members.first()?;
+        Some((member.health_state.as_str(), member.openings))
+    };
+    assert_eq!(health("down"), Some(("open", 1)));
+    // Over HTTP/2, a relay answers a wrong token like any stray request, with a 404.
+    assert_eq!(health("denied"), Some(("suspect", 0)));
+
+    let status_command = || {
+        Process::new(env!("CARGO_BIN_EXE_qiankui"))
+            .arg("--status-file")
+            .arg(&status_path)
+            .arg("status")
+            .env_remove("QIANKUI_TOKEN")
+            .output()
+    };
+    let shown = status_command()?;
+    assert!(shown.status.success(), "{shown:?}");
+    let shown = String::from_utf8(shown.stdout)?;
+    for expected in [
+        "): running",
+        "Group down (on_failure = reject):",
+        "Group denied (on_failure = reject):",
+        "group down member unreachable: healthy -> open",
+        "encrypted DNS failed",
+    ] {
+        assert!(shown.contains(expected), "no {expected:?} in:\n{shown}");
+    }
+    let member = shown
+        .lines()
+        .find(|line| line.trim_start().starts_with("unreachable "))
+        .context("the open member is listed")?;
+    assert_eq!(
+        member.split_whitespace().collect::<Vec<_>>(),
+        ["unreachable", "open", "openings", "1"]
+    );
+
+    let stored = std::fs::read_to_string(&status_path)?;
+    for secret in [TOKEN, WRONG_TOKEN, VISITED, "Bearer"] {
+        assert!(!shown.contains(secret), "{secret:?} in:\n{shown}");
+        assert!(!stored.contains(secret), "{secret:?} in:\n{stored}");
+    }
+
+    drop(client);
+    down_proxy.abort();
     stop(relay_task).await;
     Ok(())
 }
