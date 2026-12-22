@@ -43,7 +43,27 @@ cargo build --release --locked --no-default-features --features router --bin qia
 
 ## 4. 路由器完整配置示例
 
-配置文件与规则表放在持久存储（`/jffs/qiankui/` 或 U 盘），状态快照与日志只写内存盘 `/tmp/`，避免磨损闪存：
+需要持久保存的文件都放在 `/jffs/addons/qiankui/`；状态快照与日志只写内存盘 `/tmp/qiankui/`，避免磨损闪存：
+
+| `/jffs/addons/qiankui/` 下的路径 | 用途 |
+| --- | --- |
+| `qiankui-merlin.sh` | 防火墙规则、进程管理与升级 |
+| `qiankui.conf` | 可选，覆盖脚本默认值（`QK_*` shell 变量） |
+| `config.toml` | `qiankui` 自身的配置（见下） |
+| `domestic-cidrs.txt` | 国内 IPv4 网段，脚本与 `qiankui` 共用 |
+| `domestic-domains.txt` | 国内域名 |
+| `slot-a/`、`slot-b/`、`current` | 二进制与当前槽位名，由脚本维护 |
+
+`qiankui.conf` 至少要写明中继地址。下面的端口就是默认值，必须与 `config.toml` 里的 `listen` 一致：
+
+```sh
+QK_RELAY_IPS="203.0.113.10 203.0.113.20"  # 所有中继的 IPv4 地址
+QK_MODE=redirect                          # 透明入站的 kind
+QK_TCP_PORT=7892                          # 透明入站的端口
+QK_DNS_PORT=5354                          # [dns] listen 的端口
+```
+
+`config.toml`：
 
 ```toml
 schema_version = 2
@@ -54,7 +74,7 @@ region = "jp"
 transport = "h2-stream"
 endpoint = "https://relay.example.com:443"
 path = "/replace-with-random-path"
-token_file = "/jffs/qiankui/jp-vps.token"
+token_file = "/jffs/addons/qiankui/jp-vps.token"
 bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 connect_timeout_ms = 10000
 
@@ -64,9 +84,9 @@ region = "jp"
 transport = "h2-stream"
 endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
 path = "/qiankui/v2"
-ca = "/jffs/qiankui/azure-ca.pem"
+ca = "/jffs/addons/qiankui/azure-ca.pem"
 ca_mode = "custom_only"
-token_file = "/jffs/qiankui/jp-azure.token"
+token_file = "/jffs/addons/qiankui/jp-azure.token"
 bootstrap_dns = ["223.5.5.5:53"]
 
 [[relays]]
@@ -75,7 +95,7 @@ region = "us"
 transport = "h2-stream"
 endpoint = "https://us.example.com:443"
 path = "/replace-with-random-path"
-token_file = "/jffs/qiankui/us-vps.token"
+token_file = "/jffs/addons/qiankui/us-vps.token"
 bootstrap_dns = ["223.5.5.5:53"]
 
 [[groups]]
@@ -91,7 +111,7 @@ on_failure = "reject"
 [[inbounds]]
 name = "lan-tcp"
 kind = "redirect"
-listen = "0.0.0.0:12345"
+listen = "0.0.0.0:7892"
 group = "auto"
 sniff = true
 sniff_timeout_ms = 200
@@ -103,15 +123,15 @@ listen = "127.0.0.1:1081"
 group = "us-exit"
 
 [routing]
-direct_cidr_file = "/jffs/qiankui/cn-cidrs.txt"
-direct_domain_file = "/jffs/qiankui/cn-domains.txt"
+direct_cidr_file = "/jffs/addons/qiankui/domestic-cidrs.txt"
+direct_domain_file = "/jffs/addons/qiankui/domestic-domains.txt"
 
 [[routing.rules]]
 source_cidr = "192.168.50.200/32"
 action = "group:us-exit"
 
 [dns]
-listen = "127.0.0.1:5354"
+listen = "0.0.0.0:5354"
 local_upstream = "127.0.0.1:53"
 domestic_upstreams = ["223.5.5.5:53", "119.29.29.29:53"]
 relay_group = "auto"
@@ -127,33 +147,54 @@ wan_check_addr = "223.5.5.5:53"
 relay_group = "auto"
 fail_threshold = 6
 recover_threshold = 12
-heartbeat_command = ["/jffs/qiankui/qiankui-merlin.sh", "heartbeat"]
+heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 ```
+
+> **接收局域网流量时绝不能监听 `127.0.0.1`。** `REDIRECT` 会把目的地址改写成数据包进入的接口（`br0`）的地址，而不是回环地址，因此只监听回环的服务收不到任何局域网查询。只要存在 `redirect` 或 `tproxy` 入站，而 `[dns] listen` 是回环地址（包括默认值 `127.0.0.1:5354`），`qiankui` 就会拒绝启动。请改用 `0.0.0.0:5354`，或路由器的局域网地址，例如 `192.168.50.1:5354`。使用 `0.0.0.0` 时，请确认防火墙会丢弃来自 WAN 的主动连接（梅林固件默认如此）。
+
+### 开始重定向之前必须就绪的条件
+
+健康线程只有在一轮检查中以下各项全部通过后，才会发出心跳：
+
+- 每个 `redirect` 与 `tproxy` 入站都能接受 TCP 连接；
+- DNS 服务能接受 TCP 连接，并能应答对 `health.qiankui.internal` 的 UDP 查询。该名称由 DNS 服务自己应答，因此这项检查不依赖任何上游解析器；
+- WAN 检查与中继组的端到端探测均成功。
+
+此外，`qiankui-merlin.sh heartbeat` 在开启拦截前，会先确认内核中 `QK_TCP_PORT` 与 `QK_DNS_PORT` 都有非回环的监听。若 `qiankui.conf` 与 `config.toml` 的端口不一致，流量会保持直连，`qiankui-merlin.sh status` 会指出缺少哪个监听。
+
+### 局域网 IPv6
+
+所有规则都只针对 IPv4。如果局域网设备拥有全局 IPv6 地址，它们的 IPv6 连接与 DNS 查询会**悄悄绕过网关**。因此，只要局域网接口上有 global 作用域的 IPv6 地址（`fd00::/8` 唯一本地地址也算），`qiankui-merlin.sh apply` 就会拒绝执行，`probe-m0.sh` 也会给出警告。请二选一：
+
+- 在路由器管理页面关闭局域网 IPv6（推荐）；
+- 在 `qiankui.conf` 中设置 `QK_ALLOW_IPV6=1`，表示接受 IPv6 流量永远不经过代理。
+
+`apply` 被拒绝时不会改动任何东西，因此之前 `apply` 过的规则仍然保留；要删除它们，请运行 `qiankui-merlin.sh remove`。
 
 ## 5. 运维、规则热重载与 A/B 双槽安全升级
 
-1. **挂载梅林防火墙钩子**：在 `/jffs/scripts/nat-start`、`/jffs/scripts/firewall-start` 与 `/jffs/scripts/wan-event` 中调用 `/jffs/qiankui/qiankui-merlin.sh apply`。脚本带文件锁与 `-C || -I` 幂等检查，多次重刷不会产生重复规则。
-2. **启动常驻服务**：
+1. **挂载梅林防火墙钩子**：在 `/jffs/scripts/nat-start`、`/jffs/scripts/firewall-start` 与 `/jffs/scripts/wan-event` 中调用 `/jffs/addons/qiankui/qiankui-merlin.sh apply`。重复执行是安全的：脚本先加锁，然后只清空并重建自己的专用链（`QIANKUI_*`）以及指向它们的跳转规则；固件自带的链与规则不会被清空或修改，重建的瞬间流量保持直连。
+2. **安装并启动**：首次执行 `upgrade` 会安装二进制并启动服务。在 `/jffs/scripts/services-start` 中调用 `start` 即可开机自启。
    ```sh
-   /jffs/qiankui/current/qiankui --config /jffs/qiankui/config.toml --status-file /tmp/qiankui-status.toml
+   /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-router-aarch64-unknown-linux-musl
+   /jffs/addons/qiankui/qiankui-merlin.sh start
    ```
 3. **查看运行健康与节点状态**：
    ```sh
-   /jffs/qiankui/current/qiankui status --status-file /tmp/qiankui-status.toml
-   /jffs/qiankui/qiankui-merlin.sh status
+   /jffs/addons/qiankui/qiankui-merlin.sh status
    ```
 4. **零断流热重载分流规则**：
    ```sh
-   kill -HUP "$(pidof qiankui)"
+   /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
    新规则若格式损坏或未通过哨兵校验会被自动拒绝，继续沿用旧规则表。
 5. **A/B 双槽升级与确认式提交**：
    ```sh
-   /jffs/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
+   /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # 验证连通后在回滚倒计时内确认：
-   /jffs/qiankui/qiankui-merlin.sh commit
+   /jffs/addons/qiankui/qiankui-merlin.sh commit
    # 若异常可立即手动回退（未确认也会在倒计时结束后自动回滚）：
-   /jffs/qiankui/qiankui-merlin.sh rollback
+   /jffs/addons/qiankui/qiankui-merlin.sh rollback
    ```
 
 ## 6. 虚拟路由器故障注入演练

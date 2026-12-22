@@ -32,7 +32,7 @@ use tokio::{
 };
 
 use crate::{
-    TransportError, selector::RelayGroup, socket, status::RingLog, transport::OpenContext,
+    TransportError, dns, selector::RelayGroup, socket, status::RingLog, transport::OpenContext,
 };
 
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
@@ -171,8 +171,10 @@ pub struct HealthOptions {
     /// An address on the internet that is reachable without any relay. Accepting or
     /// refusing a TCP connection both prove that the WAN works.
     pub wan_check_addr: Option<SocketAddr>,
-    /// The client's own listeners; at least one has to accept a connection.
+    /// The client's own TCP listeners; every one has to accept a connection.
     pub local_listeners: Vec<SocketAddr>,
+    /// The client's own DNS server, which has to answer a [`dns::probe`].
+    pub dns_listener: Option<SocketAddr>,
     /// Consecutive failed relay probes before the relay counts as down.
     pub fail_threshold: u32,
     /// Consecutive successful relay probes before it counts as healthy again.
@@ -188,6 +190,7 @@ impl Default for HealthOptions {
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             wan_check_addr: None,
             local_listeners: Vec::new(),
+            dns_listener: None,
             fail_threshold: DEFAULT_FAIL_THRESHOLD,
             recover_threshold: DEFAULT_RECOVER_THRESHOLD,
             outbound_mark: None,
@@ -398,16 +401,17 @@ impl Monitor {
     async fn check_local(&self) -> bool {
         let limit = self.options.probe_timeout;
         let scheduled = self.main.spawn(async {});
-        let accepted = timeout(limit, async {
+        let serving = timeout(limit, async {
             for address in &self.options.local_listeners {
-                if TcpStream::connect(reachable(*address)).await.is_ok() {
-                    return true;
-                }
+                TcpStream::connect(reachable(*address)).await?;
             }
-            self.options.local_listeners.is_empty()
+            match self.options.dns_listener {
+                Some(address) => dns::probe(reachable(address)).await,
+                None => Ok(()),
+            }
         });
-        let (scheduled, accepted) = tokio::join!(timeout(limit, scheduled), accepted);
-        matches!(scheduled, Ok(Ok(()))) && matches!(accepted, Ok(true))
+        let (scheduled, serving) = tokio::join!(timeout(limit, scheduled), serving);
+        matches!(scheduled, Ok(Ok(()))) && matches!(serving, Ok(Ok(())))
     }
 
     async fn check_relay(&self) -> bool {
@@ -536,7 +540,7 @@ async fn run_command(command: &[String], limit: Duration) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::{
-        net::TcpListener,
+        net::{TcpListener, UdpSocket},
         sync::atomic::{AtomicBool, AtomicUsize},
     };
 
@@ -792,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn at_least_one_local_listener_has_to_accept() {
+    fn every_local_listener_has_to_accept() {
         let main = main_runtime();
         let closed = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -806,10 +810,56 @@ mod tests {
             };
             Harness::start(options, main.handle().clone())
         };
-        start(vec![closed, open.local_addr().unwrap()]).wait_for(HealthPhase::Healthy);
-        let harness = start(vec![closed]);
+        let open = open.local_addr().unwrap();
+        start(vec![open, open]).wait_for(HealthPhase::Healthy);
+        let harness = start(vec![open, closed]);
         harness.wait_for(HealthPhase::LocalFailed);
         assert_eq!(harness.beats_during_a_pause(), 0);
+    }
+
+    #[test]
+    fn a_dead_dns_listener_pauses_the_heartbeat() {
+        const ANSWER: u8 = 0;
+        const SILENCE: u8 = 1;
+        const WRONG_ID: u8 = 2;
+
+        let main = main_runtime();
+        let inbound = TcpListener::bind("0.0.0.0:0").unwrap();
+        let dns = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let options = HealthOptions {
+            probe_timeout: Duration::from_millis(100),
+            local_listeners: vec![inbound.local_addr().unwrap()],
+            dns_listener: Some(dns.local_addr().unwrap()),
+            ..fast_options()
+        };
+        let behavior = Arc::new(AtomicU8::new(ANSWER));
+        let current = behavior.clone();
+        thread::spawn(move || {
+            let mut buffer = [0_u8; 512];
+            while let Ok((length, peer)) = dns.recv_from(&mut buffer) {
+                match current.load(Ordering::SeqCst) {
+                    SILENCE => continue,
+                    WRONG_ID => buffer[0] ^= 1,
+                    _ => {}
+                }
+                // An empty NOERROR response to the question.
+                buffer[2] |= 0x80;
+                buffer[6..12].fill(0);
+                let _ = dns.send_to(&buffer[..length], peer);
+            }
+        });
+
+        let harness = Harness::start(options, main.handle().clone());
+        harness.wait_for(HealthPhase::Healthy);
+        harness.wait_for_beats(3);
+        for failure in [SILENCE, WRONG_ID] {
+            behavior.store(failure, Ordering::SeqCst);
+            harness.wait_for(HealthPhase::LocalFailed);
+            assert_eq!(harness.beats_during_a_pause(), 0);
+            behavior.store(ANSWER, Ordering::SeqCst);
+            harness.wait_for(HealthPhase::Healthy);
+            harness.wait_for_beats(1);
+        }
     }
 
     #[test]

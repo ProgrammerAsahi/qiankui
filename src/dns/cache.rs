@@ -19,6 +19,10 @@ pub const DEFAULT_MAPPED_ADDRESSES: usize = 4096;
 const NEGATIVE_TTL: u32 = 30;
 /// Longest time any answer is kept, whatever its TTL says.
 const MAX_TTL: u32 = 86_400;
+/// How long a failed question is not asked again. Short, so that names resolve again soon
+/// after the relay recovers.
+const FAILURE_TTL: Duration = Duration::from_secs(3);
+const MAX_FAILURES: usize = 512;
 
 /// A map that remembers the order in which its entries were last used.
 struct Lru<K, V> {
@@ -224,6 +228,44 @@ impl DnsCache {
     }
 }
 
+/// Questions that could not be answered moments ago. While the relay is down, clients that
+/// retry them get an error at once instead of occupying another query slot each time.
+pub(super) struct RecentFailures(Mutex<Lru<CacheKey, Instant>>);
+
+impl RecentFailures {
+    pub fn new() -> Self {
+        Self(Mutex::new(Lru::new()))
+    }
+
+    pub fn insert(&self, key: CacheKey) {
+        self.insert_at(key, Instant::now());
+    }
+
+    fn insert_at(&self, key: CacheKey, now: Instant) {
+        let mut entries = lock(&self.0);
+        entries.insert(key, now);
+        while entries.len() > MAX_FAILURES {
+            entries.pop_oldest();
+        }
+    }
+
+    pub fn contains(&self, key: &CacheKey) -> bool {
+        self.contains_at(key, Instant::now())
+    }
+
+    fn contains_at(&self, key: &CacheKey, now: Instant) -> bool {
+        let mut entries = lock(&self.0);
+        let Some(failed) = entries.peek(key) else {
+            return false;
+        };
+        let recent = now.saturating_duration_since(*failed) < FAILURE_TTL;
+        if !recent {
+            entries.remove(key);
+        }
+        recent
+    }
+}
+
 struct Mapping {
     domain: DomainName,
     expires_at: Instant,
@@ -375,6 +417,25 @@ mod tests {
             start,
         );
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn failures_are_remembered_briefly_and_bounded() {
+        let failures = RecentFailures::new();
+        let start = Instant::now();
+        let failed = key("a.example", DnsView::Proxy);
+        failures.insert_at(failed.clone(), start);
+        assert!(failures.contains_at(&failed, after(start, 2)));
+        assert!(!failures.contains_at(&key("a.example", DnsView::Domestic), start));
+        assert!(!failures.contains_at(&failed, after(start, 3)));
+        assert_eq!(lock(&failures.0).len(), 0);
+
+        failures.insert_at(failed.clone(), start);
+        for index in 0..MAX_FAILURES {
+            failures.insert_at(key(&format!("a{index}.example"), DnsView::Proxy), start);
+        }
+        assert_eq!(lock(&failures.0).len(), MAX_FAILURES);
+        assert!(!failures.contains_at(&failed, start));
     }
 
     #[test]

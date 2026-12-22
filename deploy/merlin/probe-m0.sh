@@ -276,11 +276,20 @@ if have nvram; then
     row INFO "QoS" "qos_enable=$(setting qos_enable) qos_type=$(setting qos_type)"
     row INFO "DNS Director" "dnsfilter_enable_x=$(setting dnsfilter_enable_x)"
     row INFO "operation mode" "sw_mode=$(setting sw_mode) (1 is router)"
-    row INFO "IPv6" "ipv6_service=$(setting ipv6_service); IPv6 is not intercepted"
+    row INFO "IPv6 service" "ipv6_service=$(setting ipv6_service)"
 elif [ "$(date +%Y)" -ge 2025 ]; then
     row OK "clock" "$(date -u '+%Y-%m-%d %H:%M UTC')"
 else
     row WARN "clock" "looks wrong; TLS certificates cannot be verified"
+fi
+lan_if=$(setting lan_ifname)
+lan_if=${lan_if:-br0}
+if ! have ip; then
+    row WARN "LAN IPv6" "not tested, ip was not found; IPv6 is not intercepted"
+elif [ -n "$(ip -6 addr show dev "$lan_if" scope global 2>/dev/null)" ]; then
+    row WARN "LAN IPv6" "$lan_if has a global address, and IPv6 bypasses the rules; disable it"
+else
+    row OK "LAN IPv6" "$lan_if has no global address"
 fi
 
 echo

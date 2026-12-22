@@ -18,7 +18,10 @@ use qiankui::update::{self, UpdateStatus};
 use qiankui::{
     TransportError,
     auth::Token,
-    config::{self, CURRENT_SCHEMA_VERSION, ClientConfig, HealthSpec, Overrides, ResolvedConfig},
+    config::{
+        self, CURRENT_SCHEMA_VERSION, ClientConfig, HealthSpec, LOOPBACK_DNS_HINT, Overrides,
+        ResolvedConfig,
+    },
     dns::{DnsListeners, DnsServer},
     health::{HealthMonitor, HealthOptions, Heartbeat, SharedPhase},
     inbound::{
@@ -381,6 +384,7 @@ fn start_health(
     spec: &HealthSpec,
     mark: Option<u32>,
     local_listeners: Vec<SocketAddr>,
+    dns_listener: Option<SocketAddr>,
     group: Arc<RelayGroup>,
     log: Arc<RingLog>,
 ) -> anyhow::Result<HealthMonitor> {
@@ -390,6 +394,7 @@ fn start_health(
             probe_timeout: spec.probe_timeout,
             wan_check_addr: spec.wan_check_addr,
             local_listeners,
+            dns_listener,
             fail_threshold: spec.fail_threshold,
             recover_threshold: spec.recover_threshold,
             outbound_mark: mark,
@@ -453,17 +458,25 @@ async fn run_proxy(
         .iter()
         .map(|(_, listener, _)| listener.local_addr())
         .collect::<io::Result<Vec<_>>>()?;
+    let transparent = config.has_transparent_inbound();
     let dns_listeners = match &config.dns {
         Some(dns) => {
             let bound = DnsListeners::bind(&dns.listen)
                 .await
                 .with_context(|| format!("dns: could not listen on {}", dns.listen))?;
+            let address = bound.local_addr()?;
+            // The configuration was checked already, but a host name is only known now.
+            if transparent && address.ip().to_canonical().is_loopback() {
+                bail!(
+                    "dns: {} is a loopback address, {LOOPBACK_DNS_HINT}",
+                    dns.listen
+                );
+            }
             println!(
-                "Qiankui dns listening on {} -> group {}",
-                bound.local_addr()?,
+                "Qiankui dns listening on {address} -> group {}",
                 dns.relay_group
             );
-            Some((dns, bound))
+            Some((dns, bound, address))
         }
         None => None,
     };
@@ -493,16 +506,18 @@ async fn run_proxy(
     }
     let health = match &config.health {
         Some(spec) => {
-            // An idle connection to a SOCKS5 listener is harmless, so prefer those.
+            // The heartbeat redirects traffic to every transparent inbound and to the DNS
+            // server, so all of them have to work. Other inbounds only matter by themselves.
             let mut local: Vec<_> = listeners
                 .iter()
                 .zip(&addresses)
-                .map(|((inbound, _, _), address)| (inbound.kind.is_transparent(), *address))
+                .filter(|((inbound, _, _), _)| !transparent || inbound.kind.is_transparent())
+                .map(|(_, address)| *address)
                 .collect();
-            local.sort_by_key(|(transparent, _)| *transparent);
-            let local = local.into_iter().map(|(_, address)| address).collect();
+            let dns = dns_listeners.as_ref().map(|(_, _, address)| *address);
+            local.extend(dns);
             let group = groups[&spec.relay_group].clone();
-            Some(start_health(spec, mark, local, group, log.clone())?)
+            Some(start_health(spec, mark, local, dns, group, log.clone())?)
         }
         None => None,
     };
@@ -537,8 +552,7 @@ async fn run_proxy(
     let mut servers = JoinSet::new();
     let mut own_addresses = addresses;
     let mut dns_map = None;
-    if let (Some((dns, bound)), Some(router)) = (dns_listeners, &router) {
-        let address = bound.local_addr()?;
+    if let (Some((dns, bound, address)), Some(router)) = (dns_listeners, &router) {
         own_addresses.push(address);
         log.info(&format!(
             "dns listening on {address} -> group {}",

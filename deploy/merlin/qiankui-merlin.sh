@@ -16,7 +16,8 @@
 # their own, so a crashed, hung, or disconnected qiankui gives the LAN its ordinary
 # connection back without any process having to clean up.
 #
-# This script never touches the OUTPUT chain or the configuration of dnsmasq.
+# This script never touches the OUTPUT chain or the configuration of dnsmasq. Its rules
+# cover IPv4 only, so `apply` refuses to run while the LAN has global IPv6 addresses.
 #
 # In "A && B || die", die is meant to run when either command fails.
 # shellcheck disable=SC2015
@@ -26,6 +27,9 @@ PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH
 export PATH
 
 # ----- Settings: put overrides into $QK_DIR/qiankui.conf -----
+#
+# The ports must match `listen` in config.toml: "0.0.0.0:7892" for the transparent inbound
+# and "0.0.0.0:5354" for [dns]. Redirected packets never arrive on 127.0.0.1.
 
 : "${QK_DIR:=/jffs/addons/qiankui}"
 : "${QK_CONF:=$QK_DIR/qiankui.conf}"
@@ -43,6 +47,7 @@ fi
 : "${QK_TCP_DPORTS:=}"                       # Such as 80,443; empty intercepts every port
 : "${QK_RELAY_IPS:=}"                        # Relay IPv4 addresses, separated by spaces
 : "${QK_BYPASS_NETS:=}"                      # More IPv4 networks that stay direct
+: "${QK_ALLOW_IPV6:=0}"                      # 1 accepts that LAN IPv6 bypasses every rule
 : "${QK_ALIVE_TIMEOUT:=15}"                  # Seconds without a heartbeat until fail-open
 : "${QK_COMMIT_SECS:=300}"                   # Seconds to confirm an upgrade
 : "${QK_TPROXY_MARK:=0x1000000}"             # One mark bit that nothing else uses
@@ -372,6 +377,15 @@ add_jumps() {
         ipt -t filter -I FORWARD -i "$QK_LAN_IF" -p udp --dport 443 -j QIANKUI_UDP
 }
 
+# The rules are IPv4-only: with IPv6 on the LAN, devices would silently go around them.
+check_lan_ipv6() {
+    [ "$QK_ALLOW_IPV6" != 1 ] || return 0
+    [ -n "$(ip -6 addr show dev "$QK_LAN_IF" scope global 2>/dev/null)" ] || return 0
+    die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
+        "IPv4-only rules; nothing was changed. Disable IPv6 on the LAN, or set" \
+        "QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
+}
+
 load_sets() {
     # The match has to exist before the first rule refers to it. Entries stay as they are:
     # only a heartbeat turns the interception on.
@@ -382,6 +396,7 @@ load_sets() {
 }
 
 cmd_apply() {
+    check_lan_ipv6
     [ -n "$QK_RELAY_IPS" ] ||
         say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
     load_sets
@@ -406,13 +421,65 @@ cmd_remove() {
     say "rules removed"
 }
 
-# Runs every few seconds without the lock, so it must stay small and quick.
+# reachable_listener <tcp|udp> <port>: whether something listens on the port at an address
+# that redirected IPv4 packets can reach, that is, anywhere but on loopback.
+reachable_listener() {
+    if command -v netstat >/dev/null 2>&1; then
+        case $1 in
+            tcp) netstat -lnt 2>/dev/null ;;
+            udp) netstat -lnu 2>/dev/null ;;
+        esac | awk -v kind="$1" -v port=":$2" '
+            index($1, kind) == 1 {
+                split_at = length($4) - length(port)
+                if (split_at < 1 || substr($4, split_at + 1) != port) next
+                host = substr($4, 1, split_at)
+                gsub(/[][]/, "", host)
+                sub(/^::ffff:/, "", host)
+                if (host == "::" || (host ~ /^[0-9]+[.][0-9.]+$/ && host !~ /^127[.]/)) found = 1
+            }
+            END { exit !found }
+        ' && return 0
+    fi
+    # Without netstat, or if it shortened a long address. The kernel prints addresses as
+    # little-endian words, so the first byte of an IPv4 address comes last. State 0A is
+    # LISTEN, and 07 is a UDP socket without a peer.
+    listen_state=0A
+    [ "$1" = tcp ] || listen_state=07
+    cat "/proc/net/$1" "/proc/net/${1}6" 2>/dev/null |
+        awk -v port=":$(printf '%04X' "$2")" -v state="$listen_state" '
+            $4 == state && substr($2, length($2) - 4) == port {
+                host = substr($2, 1, length($2) - 5)
+                sub(/^0000000000000000FFFF0000/, "", host)
+                if (host ~ /^0+$/ || (length(host) == 8 && host !~ /7F$/)) found = 1
+            }
+            END { exit !found }
+        '
+}
+
+# Prints what is missing before traffic can be redirected; fails if anything is.
+check_listeners() {
+    listeners_ok=0
+    for listener in "tcp $QK_TCP_PORT" "udp $QK_DNS_PORT" "tcp $QK_DNS_PORT"; do
+        # shellcheck disable=SC2086
+        if ! reachable_listener $listener; then
+            echo "nothing listens on $listener beyond loopback; compare config.toml and $QK_CONF"
+            listeners_ok=1
+        fi
+    done
+    return "$listeners_ok"
+}
+
+# Runs every few seconds without the lock, so it must stay small and quick. Errors are not
+# logged here, since they would repeat every few seconds; `status` shows them.
 cmd_heartbeat() {
     was_alive=1
-    is_alive || was_alive=0
+    if ! is_alive; then
+        was_alive=0
+        # Redirecting to a port that nobody serves would cut the LAN off.
+        check_listeners >&2 || exit 1
+    fi
     for half in 0.0.0.0/1 128.0.0.0/1; do
         ipset -exist add "$SET_ALIVE" "$half" timeout "$QK_ALIVE_TIMEOUT" 2>/dev/null ||
-            # Not logged here, since this would repeat every few seconds.
             { echo "ipset $SET_ALIVE is missing; run apply first" >&2 && exit 1; }
     done
     if [ "$was_alive" = 0 ]; then
@@ -630,6 +697,11 @@ cmd_status() {
         echo "Interception: active"
     else
         echo "Interception: off, traffic is direct (no heartbeat)"
+    fi
+    if listener_problems=$(check_listeners); then
+        echo "Listeners: ready"
+    else
+        echo "Listeners: $listener_problems"
     fi
     for chain in $CHAINS; do
         found=missing

@@ -184,7 +184,8 @@ serve "$internet" internet tcp:0.0.0.0:80=direct tcp:0.0.0.0:53=direct-dns \
     "udp:$OVERSEAS:3478=direct-udp" "udp:$OVERSEAS:53=direct-dns"
 serve "$router" router tcp:0.0.0.0:7892=proxy tproxy:0.0.0.0:7893=proxy \
     udp:0.0.0.0:5354=split-dns tcp:0.0.0.0:5354=split-dns \
-    udp:192.168.50.1:53=dnsmasq tcp:192.168.50.1:53=dnsmasq
+    udp:192.168.50.1:53=dnsmasq tcp:192.168.50.1:53=dnsmasq \
+    tcp:127.0.0.1:7999=loopback udp:127.0.0.1:5999=loopback tcp:127.0.0.1:5999=loopback
 
 # ----- Things of the firmware that must survive -----
 
@@ -207,6 +208,7 @@ run() {
     in_router env QK_CONF=/dev/null QK_DIR="$work/jffs" QK_RUN="$work/run" \
         QK_CN_FILE="$work/domestic.txt" QK_RELAY_IPS="$RELAY" QK_ALIVE_TIMEOUT=4 \
         QK_COMMIT_SECS="${commit_secs:-300}" QK_MODE="$mode" QK_TCP_PORT="$port" \
+        QK_DNS_PORT="${dns_port:-5354}" QK_ALLOW_IPV6="${allow_ipv6:-0}" \
         "$gateway" "$@" >"$work/output" 2>&1
 }
 
@@ -280,6 +282,18 @@ test_firewall() {
     check "OUTPUT is not used" 0 "$(echo "$first" | grep -c '^-A OUTPUT')"
     check_direct "without a heartbeat"
 
+    # The switch stays off while a port is closed or only served on loopback.
+    working_port=$port
+    for port in 7998 7999; do
+        expect_failure heartbeat
+    done
+    port=$working_port
+    for dns_port in 5998 5999; do
+        expect_failure heartbeat
+    done
+    dns_port=
+    check_direct "without listeners"
+
     # (b) The switch expires in the kernel; nothing runs to clean up.
     expect_success heartbeat
     check_intercepted "alive"
@@ -293,6 +307,18 @@ test_firewall() {
     check_direct "expired"
     expect_success heartbeat
     check "the next heartbeat intercepts again" proxy "$(ask tcp "$OVERSEAS" 80)"
+
+    # LAN IPv6 would bypass the rules, so it has to be accepted explicitly.
+    if in_router ip -6 addr add 2001:db8:50::1/64 dev br0 nodad 2>/dev/null; then
+        expect_failure apply
+        check "a refused apply changes nothing" "$first" "$(rules)"
+        allow_ipv6=1
+        expect_success apply
+        allow_ipv6=
+        in_router ip -6 addr del 2001:db8:50::1/64 dev br0
+    else
+        echo "skip  the kernel has no IPv6"
+    fi
 
     # A broken list never replaces a working one.
     for broken in '' '<html>' '0.0.0.0/0' '1.2.3.4/33'; do

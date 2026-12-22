@@ -59,6 +59,10 @@ const RELOAD_SENTINELS: [IpAddr; 4] = [
 /// A running list with at least this many entries may not lose more than half of them in
 /// one reload.
 const RELOAD_SHRINK_FLOOR: usize = 100;
+/// Why the DNS server must not listen on loopback next to a transparent inbound.
+pub const LOOPBACK_DNS_HINT: &str = "which redirected LAN queries never reach (REDIRECT sends them \
+to the address of the LAN interface); with redirect or tproxy inbounds, listen on 0.0.0.0:<port> \
+or on the LAN interface address";
 /// Schema version written by this build. Unknown fields are ignored on load so an older
 /// binary can still read a config written by a newer one.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -615,6 +619,12 @@ impl DnsSpec {
 
     fn validate(&self, config: &ResolvedConfig) -> anyhow::Result<()> {
         validate_listen(&self.listen)?;
+        if config.has_transparent_inbound() && is_loopback(&self.listen) {
+            bail!(
+                "listen address {} is a loopback address, {LOOPBACK_DNS_HINT}",
+                self.listen
+            );
+        }
         let options = &self.options;
         if options.domestic_upstreams.is_empty() {
             bail!("domestic_upstreams must list at least one DNS server");
@@ -1320,6 +1330,13 @@ impl ResolvedConfig {
         Ok(())
     }
 
+    /// Whether a firewall sends intercepted traffic to this client.
+    pub fn has_transparent_inbound(&self) -> bool {
+        self.inbounds
+            .iter()
+            .any(|inbound| inbound.kind.is_transparent())
+    }
+
     /// The Linux `SO_MARK` for every connection this client opens.
     pub fn outbound_mark(&self) -> Option<u32> {
         self.routing
@@ -1770,6 +1787,16 @@ fn validate_listen(listen: &str) -> anyhow::Result<()> {
 
 fn is_ephemeral(listen: &str) -> bool {
     listen.ends_with(":0")
+}
+
+/// Whether `listen` (`host:port`) names a loopback address.
+fn is_loopback(listen: &str) -> bool {
+    let host = listen.rsplit_once(':').map_or(listen, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(ip) => ip.to_canonical().is_loopback(),
+        Err(_) => host.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// How many entries a list that has `current` ones must keep to be reloaded.
@@ -2831,6 +2858,104 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
             let rendered = format!("{error:#}");
             assert!(rendered.contains(expected), "{section}: {rendered}");
         }
+    }
+
+    #[test]
+    fn transparent_inbounds_need_a_dns_server_beyond_loopback() {
+        let check = |kind: Option<&str>, listen: Option<&str>| {
+            let inbound = kind.map_or(String::new(), |kind| {
+                format!(
+                    "[[inbounds]]\nname = \"gateway\"\nkind = \"{kind}\"\n\
+                     listen = \"0.0.0.0:7892\"\ngroup = \"main\"\n"
+                )
+            });
+            let listen = listen.map_or(String::new(), |listen| format!("listen = \"{listen}\"\n"));
+            resolve(
+                &gateway_config(&format!(
+                    "{inbound}[dns]\n{listen}domestic_upstreams = [\"192.0.2.53:53\"]\n\
+                     relay_group = \"main\"\n"
+                )),
+                &Overrides::default(),
+            )
+        };
+        // Without `listen`, the default is a loopback address as well.
+        let loopback = [
+            None,
+            Some("127.0.0.1:5354"),
+            Some("127.1.2.3:5354"),
+            Some("[::1]:5354"),
+            Some("[::ffff:127.0.0.1]:5354"),
+            Some("LocalHost:5354"),
+        ];
+        let reachable = [
+            Some("0.0.0.0:5354"),
+            Some("[::]:5354"),
+            Some("192.168.50.1:5354"),
+        ];
+        for kind in ["redirect", "tproxy"] {
+            for listen in loopback {
+                let error = check(Some(kind), listen).expect_err(kind);
+                let rendered = format!("{error:#}");
+                assert!(
+                    rendered.contains("0.0.0.0:<port>"),
+                    "{listen:?}: {rendered}"
+                );
+            }
+            for listen in reachable {
+                check(Some(kind), listen).unwrap();
+            }
+        }
+        for listen in loopback.into_iter().chain(reachable) {
+            check(None, listen).unwrap();
+        }
+    }
+
+    /// The example in the router guide has to work with the defaults of the Merlin script.
+    #[test]
+    fn the_router_guide_matches_the_merlin_script() -> anyhow::Result<()> {
+        const BASE: &str = "/jffs/addons/qiankui";
+        const SCRIPT: &str = include_str!("../deploy/merlin/qiankui-merlin.sh");
+        let example = |guide: &'static str| {
+            let (_, rest) = guide.split_once("```toml\n").unwrap();
+            rest.split_once("```").unwrap().0
+        };
+        let guides = [
+            include_str!("../docs/ROUTER.md"),
+            include_str!("../docs/zh-CN/ROUTER.md"),
+        ];
+        let [english, chinese] = guides.map(example);
+        assert_eq!(english, chinese);
+        for guide in guides {
+            assert!(!guide.replace(BASE, "").contains("/jffs/qiankui"));
+        }
+
+        let default = |name: &str| {
+            let (_, rest) = SCRIPT.split_once(&format!(": \"${{{name}:=")).expect(name);
+            rest.split_once('}').unwrap().0
+        };
+        assert_eq!(default("QK_DIR"), BASE);
+
+        // The files named by the example only exist on a router.
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().to_str().unwrap();
+        for file in ["jp-vps.token", "jp-azure.token", "us-vps.token"] {
+            fs::write(directory.path().join(file), TOKEN_A)?;
+        }
+        for file in ["azure-ca.pem", "domestic-cidrs.txt", "domestic-domains.txt"] {
+            fs::write(directory.path().join(file), "")?;
+        }
+        let config = resolve(&english.replace(BASE, base), &Overrides::default())?;
+        let inbound = &config.inbounds[0];
+        assert_eq!(inbound.kind.to_string(), default("QK_MODE"));
+        assert_eq!(
+            inbound.listen,
+            format!("0.0.0.0:{}", default("QK_TCP_PORT"))
+        );
+        assert_eq!(
+            config.dns.unwrap().listen,
+            format!("0.0.0.0:{}", default("QK_DNS_PORT"))
+        );
+        Ok(())
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::{
 
 use thiserror::Error;
 
-use crate::protocol::MAX_DNS_MESSAGE_BYTES;
+use crate::{DomainName, protocol::MAX_DNS_MESSAGE_BYTES};
 
 /// Hard cap on the size of any message accepted or produced.
 pub const MAX_MESSAGE_BYTES: usize = MAX_DNS_MESSAGE_BYTES;
@@ -36,14 +36,16 @@ pub const RCODE_NXDOMAIN: u8 = 3;
 pub const RCODE_NOTIMP: u8 = 4;
 pub const RCODE_REFUSED: u8 = 5;
 
-/// Compression pointers followed while reading one name.
-const MAX_POINTERS: usize = 32;
+/// Longest label of a name.
+const MAX_LABEL_BYTES: usize = 63;
 /// Longest name on the wire, including length bytes and the root label.
 const MAX_NAME_BYTES: usize = 255;
 /// Largest UDP response a client without EDNS accepts.
 const MIN_UDP_PAYLOAD: usize = 512;
 /// UDP payload size advertised upstream; fits one Ethernet or tunnel packet.
 const UPSTREAM_UDP_PAYLOAD: u16 = 1232;
+/// Size of an OPT record without options.
+const OPT_BYTES: usize = 11;
 
 const FLAG_QR: u8 = 0x80;
 const FLAG_TC: u8 = 0x02;
@@ -59,8 +61,6 @@ pub enum WireError {
     TooLong,
     #[error("malformed name")]
     BadName,
-    #[error("too many compression pointers")]
-    PointerLimit,
     #[error("message is not a response")]
     NotAResponse,
     #[error("expected exactly one question")]
@@ -117,48 +117,35 @@ fn read_u16(message: &[u8], offset: usize) -> Result<u16, WireError> {
     read_bytes(message, offset).map(u16::from_be_bytes)
 }
 
-/// Reads a possibly compressed name. Returns it normalized (see [`Question`]) with the
-/// offset just after its encoding at `offset`.
+/// Reads the name of a question. Returns it normalized (see [`Question`]) with the offset
+/// just after its encoding at `offset`.
+///
+/// The name of the only question is the first one in a message, so there is nothing a
+/// compression pointer could refer to but the name itself; such names are rejected, and so
+/// are NUL bytes, which no host name contains. Equal names therefore always have equally
+/// long encodings, which [`Answer::render`] relies on.
 fn read_name(message: &[u8], offset: usize) -> Result<(String, usize), WireError> {
     let mut name = String::new();
     let mut at = offset;
-    let mut end = None;
-    let mut pointers = 0;
-    let mut wire_len = 1;
     loop {
-        let length = read_u8(message, at)?;
-        match length & 0xc0 {
-            0x00 if length == 0 => return Ok((name, end.unwrap_or(at + 1))),
-            0x00 => {
-                let length = usize::from(length);
-                wire_len += length + 1;
-                if wire_len > MAX_NAME_BYTES {
-                    return Err(WireError::BadName);
-                }
-                let label = message
-                    .get(at + 1..at + 1 + length)
-                    .ok_or(WireError::Truncated)?;
-                if !name.is_empty() {
-                    name.push('.');
-                }
-                push_label(&mut name, label);
-                at += 1 + length;
-            }
-            0xc0 => {
-                pointers += 1;
-                if pointers > MAX_POINTERS {
-                    return Err(WireError::PointerLimit);
-                }
-                let target = usize::from(read_u16(message, at)? & 0x3fff);
-                // Pointers refer to an earlier name, which lies after the header.
-                if !(HEADER_BYTES..at).contains(&target) {
-                    return Err(WireError::BadName);
-                }
-                end.get_or_insert(at + 2);
-                at = target;
-            }
-            _ => return Err(WireError::BadName),
+        let length = usize::from(read_u8(message, at)?);
+        at += 1;
+        if length == 0 {
+            return Ok((name, at));
         }
+        // The root label is still to come.
+        if length > MAX_LABEL_BYTES || at + length + 1 - offset > MAX_NAME_BYTES {
+            return Err(WireError::BadName);
+        }
+        let label = message.get(at..at + length).ok_or(WireError::Truncated)?;
+        if label.contains(&0) {
+            return Err(WireError::BadName);
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        push_label(&mut name, label);
+        at += length;
     }
 }
 
@@ -237,6 +224,30 @@ fn read_ttl(message: &[u8], offset: usize) -> Result<u32, WireError> {
 }
 
 impl Query {
+    /// A recursive query for `name`.
+    pub fn new(name: &DomainName, qtype: u16) -> Self {
+        let mut question_wire = Vec::with_capacity(name.as_str().len() + 6);
+        for label in name.as_str().split('.') {
+            // A `DomainName` has no label above 63 bytes.
+            question_wire.push(label.len() as u8);
+            question_wire.extend_from_slice(label.as_bytes());
+        }
+        question_wire.push(0);
+        question_wire.extend_from_slice(&qtype.to_be_bytes());
+        question_wire.extend_from_slice(&CLASS_IN.to_be_bytes());
+        Self {
+            id: 0,
+            recursion_desired: true,
+            question: Question {
+                name: name.as_str().into(),
+                qtype,
+                qclass: CLASS_IN,
+            },
+            question_wire,
+            udp_payload: None,
+        }
+    }
+
     pub fn parse(message: &[u8]) -> Result<Self, QueryError> {
         let header: [u8; HEADER_BYTES] = read_bytes(message, 0).map_err(|_| QueryError::Ignore)?;
         if header[2] & FLAG_QR != 0 {
@@ -272,7 +283,7 @@ impl Query {
     /// Only the question survives: client cookies, client subnets, and other options are
     /// never forwarded, which also makes the answer safe to share between clients.
     pub fn encode_upstream(&self, id: u16) -> Vec<u8> {
-        let mut message = Vec::with_capacity(HEADER_BYTES + self.question_wire.len() + 11);
+        let mut message = Vec::with_capacity(HEADER_BYTES + self.question_wire.len() + OPT_BYTES);
         message.extend_from_slice(&id.to_be_bytes());
         message.extend_from_slice(&[FLAG_RD, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
         let (name, fixed) = self.question_wire.split_at(self.question_wire.len() - 4);
@@ -311,6 +322,8 @@ fn push_opt(message: &mut Vec<u8>, payload: u16) {
 pub struct Answer {
     /// The message without its OPT record.
     message: Vec<u8>,
+    /// Where the question in `message` ends.
+    question_end: usize,
     ttl_offsets: Vec<u16>,
     pub rcode: u8,
     /// Whether the server set `TC=1`.
@@ -341,6 +354,7 @@ impl Answer {
         let truncated = header[2] & FLAG_TC != 0;
         let mut answer = Self {
             message: Vec::new(),
+            question_end: offset,
             ttl_offsets: Vec::new(),
             rcode: header[3] & 0x0f,
             truncated,
@@ -417,22 +431,35 @@ impl Answer {
     /// it was received. A response longer than `max_bytes` is replaced by an empty one
     /// with `TC=1`, which makes the client retry over TCP.
     pub fn render(&self, query: &Query, age: u32, max_bytes: usize) -> Vec<u8> {
-        let mut message = self.message.clone();
+        // Letter case follows the client, so its question replaces the stored one. TTL
+        // offsets and compression pointers only stay valid if both are equally long, which
+        // equal questions are.
+        let question_end = HEADER_BYTES + query.question_wire.len();
+        let (Some(header), Some(records), true) = (
+            self.message.first_chunk::<HEADER_BYTES>(),
+            self.message.get(self.question_end..),
+            question_end == self.question_end,
+        ) else {
+            return servfail(query);
+        };
+        let mut message = Vec::with_capacity(self.message.len() + OPT_BYTES);
+        message.extend_from_slice(header);
+        message.extend_from_slice(&query.question_wire);
+        message.extend_from_slice(records);
         for offset in &self.ttl_offsets {
             let offset = usize::from(*offset);
-            if let Ok(ttl) = read_ttl(&self.message, offset) {
-                message[offset..offset + 4].copy_from_slice(&ttl.saturating_sub(age).to_be_bytes());
+            if let Ok(ttl) = read_ttl(&self.message, offset)
+                && let Some(field) = message.get_mut(offset..offset + 4)
+            {
+                field.copy_from_slice(&ttl.saturating_sub(age).to_be_bytes());
             }
         }
-        // Equal questions have equally long encodings; letter case follows the client.
-        let question_end = HEADER_BYTES + query.question_wire.len();
-        message[HEADER_BYTES..question_end].copy_from_slice(&query.question_wire);
         message[..2].copy_from_slice(&query.id.to_be_bytes());
         message[2] = message[2] & !FLAG_RD | u8::from(query.recursion_desired);
         // RA = 1; AD is cleared because nothing was validated for this client.
         message[3] = FLAG_RA | self.rcode;
 
-        let opt_bytes = if query.udp_payload.is_some() { 11 } else { 0 };
+        let opt_bytes = query.udp_payload.map_or(0, |_| OPT_BYTES);
         if message.len() + opt_bytes > max_bytes {
             message.truncate(question_end);
             message[2] |= FLAG_TC;
@@ -630,41 +657,61 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn compression_pointers_are_bounded_and_point_backwards() {
-        // A self-reference and a forward reference.
-        for target in [HEADER_BYTES as u8, 40] {
+    fn question_names_are_bounded_and_uncompressed() {
+        let read = |encoded: &[u8]| {
             let mut message = vec![0; HEADER_BYTES];
-            message.extend_from_slice(&[0xc0, target]);
-            message.resize(64, 0);
-            assert_eq!(read_name(&message, HEADER_BYTES), Err(WireError::BadName));
-        }
-        // A chain of pointers, each to the previous one.
-        let chain = |length: usize| {
-            let mut message = vec![0; HEADER_BYTES + 1];
-            let mut previous = HEADER_BYTES;
-            for _ in 0..length {
-                let at = message.len();
-                message.extend_from_slice(&[0xc0, previous as u8]);
-                previous = at;
-            }
-            read_name(&message, previous)
+            message.extend_from_slice(encoded);
+            read_name(&message, HEADER_BYTES)
         };
-        assert!(chain(MAX_POINTERS).is_ok());
-        assert_eq!(chain(MAX_POINTERS + 1), Err(WireError::PointerLimit));
-
-        // 255 bytes at most, however the name is assembled.
-        let mut long = vec![0; HEADER_BYTES];
-        for _ in 0..4 {
-            long.push(63);
-            long.extend_from_slice(&[b'a'; 63]);
-        }
+        // 255 bytes at most, including length bytes and the root label.
+        let mut long = [&[63][..], &[b'a'; 63]].concat().repeat(3);
+        long.push(61);
+        long.extend_from_slice(&[b'a'; 61]);
         long.push(0);
-        assert_eq!(read_name(&long, HEADER_BYTES), Err(WireError::BadName));
-        // The reserved label types 0x40 and 0x80.
-        for label in [0x40, 0x80] {
-            let mut message = vec![0; HEADER_BYTES];
-            message.extend_from_slice(&[label, 0]);
-            assert_eq!(read_name(&message, HEADER_BYTES), Err(WireError::BadName));
+        assert_eq!(long.len(), MAX_NAME_BYTES);
+        assert_eq!(read(&long).unwrap().1, HEADER_BYTES + MAX_NAME_BYTES);
+        long[192] = 62;
+        long.insert(193, b'a');
+        assert_eq!(read(&long), Err(WireError::BadName));
+        assert_eq!(read(&[3, b'a']), Err(WireError::Truncated));
+        // The reserved label types 0x40 and 0x80, and compression pointers.
+        for label in [0x40, 0x80, 0xc0] {
+            assert_eq!(read(&[label, 0]), Err(WireError::BadName));
+        }
+    }
+
+    /// The same name in encodings of different lengths once made `render` write past the
+    /// question, because an answer to one was used for the other.
+    #[test]
+    fn ambiguous_question_encodings_are_refused() {
+        let query = |name: &[u8], rest: &[u8]| {
+            let header = [0, 1, FLAG_RD, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            Query::parse(&[&header, name, rest].concat())
+        };
+        let a_in = [0, TYPE_A as u8, 0, CLASS_IN as u8];
+        for (name, rest) in [
+            // A NUL inside a label serves as the root label for a pointer into it.
+            (&[2, 0, b'a', 0xc0, 0x0d][..], &a_in[..]),
+            (&[2, 0, b'a', 0], &a_in),
+            // Without a NUL: the pointer reads a label that spans itself and the type.
+            (&[2, 5, b'a', 0xc0, 0x0d], &[1, 1, 0, 1]),
+        ] {
+            assert_eq!(
+                query(name, rest),
+                Err(QueryError::Refuse(RCODE_FORMERR)),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rendering_for_a_question_of_another_length_fails_cleanly() {
+        let raw = query_bytes(1, "a.example", TYPE_A);
+        let question = Query::parse(&raw).unwrap().question;
+        let answer = Answer::parse(&response_bytes(&raw, 0, &[]), &question).unwrap();
+        for name in ["", "b.a.much.longer.example"] {
+            let other = Query::parse(&query_bytes(2, name, TYPE_A)).unwrap();
+            assert_eq!(answer.render(&other, 0, 512), servfail(&other));
         }
     }
 
@@ -676,6 +723,11 @@ pub(super) mod tests {
         let parsed = Query::parse(&upstream).unwrap();
         assert_eq!(parsed.id, 0xabcd);
         assert_eq!(parsed.question, query.question);
+        let name = DomainName::parse("mixed.example").unwrap();
+        assert_eq!(
+            Query::new(&name, TYPE_AAAA).encode_upstream(0xabcd),
+            upstream
+        );
         assert_eq!(parsed.udp_payload, Some(UPSTREAM_UDP_PAYLOAD));
         assert!(
             parsed
@@ -844,6 +896,7 @@ pub(super) mod tests {
             ),
             1232,
         );
+        let answer = Answer::parse(&response, &question).unwrap();
         for sample in [with_opt(raw, 512), response] {
             for end in 0..sample.len() {
                 let _ = Query::parse(&sample[..end]);
@@ -856,6 +909,7 @@ pub(super) mod tests {
                     if let Ok(query) = Query::parse(&mutated) {
                         let _ = query.encode_upstream(1);
                         let _ = nodata(&query, 1);
+                        let _ = answer.render(&query, 1, MAX_MESSAGE_BYTES);
                     }
                     let _ = Answer::parse(&mutated, &question);
                 }

@@ -2344,7 +2344,7 @@ direct_domains = ["cn.example"]
 reject_domains = ["ads.example"]
 
 [dns]
-listen = "127.0.0.1:0"
+listen = "0.0.0.0:0"
 local_upstream = "{local}"
 domestic_upstreams = ["{domestic}"]
 "#,
@@ -2363,7 +2363,7 @@ domestic_upstreams = ["{domestic}"]
     ));
     let map = server.ip_map();
     let listeners = DnsListeners::bind(&spec.listen).await?;
-    let address = listeners.local_addr()?;
+    let address = SocketAddr::from(([127, 0, 0, 1], listeners.local_addr()?.port()));
     let server_task = tokio::spawn(server.serve(listeners));
     let hits = || {
         [&local_hits, &domestic_hits, &remote_hits].map(|counter| counter.load(Ordering::SeqCst))

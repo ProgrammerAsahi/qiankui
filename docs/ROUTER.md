@@ -43,7 +43,27 @@ Prebuilt static binaries (`qiankui-router-x86_64-unknown-linux-musl` and `qianku
 
 ## 4. Example Router Configuration
 
-Store configuration and rule files on persistent storage (`/jffs/qiankui/` or USB), and keep status snapshots and logs strictly in RAM (`/tmp/`):
+Everything persistent lives in `/jffs/addons/qiankui/`; status snapshots and logs stay strictly in RAM (`/tmp/qiankui/`):
+
+| Path in `/jffs/addons/qiankui/` | Purpose |
+| --- | --- |
+| `qiankui-merlin.sh` | Firewall rules, process management, and upgrades |
+| `qiankui.conf` | Optional overrides for the script (`QK_*` shell variables) |
+| `config.toml` | Configuration of `qiankui` itself (below) |
+| `domestic-cidrs.txt` | Domestic IPv4 networks, used by the script and by `qiankui` |
+| `domestic-domains.txt` | Domestic domain names |
+| `slot-a/`, `slot-b/`, `current` | Binaries and the name of the active slot, managed by the script |
+
+`qiankui.conf` must at least name the relay addresses. The ports shown here are the defaults, and they have to match the `listen` addresses in `config.toml`:
+
+```sh
+QK_RELAY_IPS="203.0.113.10 203.0.113.20"  # IPv4 addresses of every relay
+QK_MODE=redirect                          # kind of the transparent inbound
+QK_TCP_PORT=7892                          # port of the transparent inbound
+QK_DNS_PORT=5354                          # port of [dns] listen
+```
+
+`config.toml`:
 
 ```toml
 schema_version = 2
@@ -54,7 +74,7 @@ region = "jp"
 transport = "h2-stream"
 endpoint = "https://relay.example.com:443"
 path = "/replace-with-random-path"
-token_file = "/jffs/qiankui/jp-vps.token"
+token_file = "/jffs/addons/qiankui/jp-vps.token"
 bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 connect_timeout_ms = 10000
 
@@ -64,9 +84,9 @@ region = "jp"
 transport = "h2-stream"
 endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
 path = "/qiankui/v2"
-ca = "/jffs/qiankui/azure-ca.pem"
+ca = "/jffs/addons/qiankui/azure-ca.pem"
 ca_mode = "custom_only"
-token_file = "/jffs/qiankui/jp-azure.token"
+token_file = "/jffs/addons/qiankui/jp-azure.token"
 bootstrap_dns = ["223.5.5.5:53"]
 
 [[relays]]
@@ -75,7 +95,7 @@ region = "us"
 transport = "h2-stream"
 endpoint = "https://us.example.com:443"
 path = "/replace-with-random-path"
-token_file = "/jffs/qiankui/us-vps.token"
+token_file = "/jffs/addons/qiankui/us-vps.token"
 bootstrap_dns = ["223.5.5.5:53"]
 
 [[groups]]
@@ -91,7 +111,7 @@ on_failure = "reject"
 [[inbounds]]
 name = "lan-tcp"
 kind = "redirect"
-listen = "0.0.0.0:12345"
+listen = "0.0.0.0:7892"
 group = "auto"
 sniff = true
 sniff_timeout_ms = 200
@@ -103,15 +123,15 @@ listen = "127.0.0.1:1081"
 group = "us-exit"
 
 [routing]
-direct_cidr_file = "/jffs/qiankui/cn-cidrs.txt"
-direct_domain_file = "/jffs/qiankui/cn-domains.txt"
+direct_cidr_file = "/jffs/addons/qiankui/domestic-cidrs.txt"
+direct_domain_file = "/jffs/addons/qiankui/domestic-domains.txt"
 
 [[routing.rules]]
 source_cidr = "192.168.50.200/32"
 action = "group:us-exit"
 
 [dns]
-listen = "127.0.0.1:5354"
+listen = "0.0.0.0:5354"
 local_upstream = "127.0.0.1:53"
 domestic_upstreams = ["223.5.5.5:53", "119.29.29.29:53"]
 relay_group = "auto"
@@ -127,33 +147,54 @@ wan_check_addr = "223.5.5.5:53"
 relay_group = "auto"
 fail_threshold = 6
 recover_threshold = 12
-heartbeat_command = ["/jffs/qiankui/qiankui-merlin.sh", "heartbeat"]
+heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 ```
+
+> **Never listen on `127.0.0.1` for LAN traffic.** `REDIRECT` rewrites the destination to the address of the interface a packet came in on (`br0`), not to loopback, so a loopback listener would never receive a single LAN query. `qiankui` therefore refuses to start when `[dns] listen` is a loopback address (which includes the default, `127.0.0.1:5354`) and any inbound is `redirect` or `tproxy`. Use `0.0.0.0:5354` or the LAN address of the router, such as `192.168.50.1:5354`. With `0.0.0.0`, make sure that the firewall drops unsolicited WAN connections, as Asuswrt-Merlin does by default.
+
+### What has to work before traffic is redirected
+
+The health thread only sends a heartbeat after a round in which all of these succeeded:
+
+- every `redirect` and `tproxy` inbound accepts a TCP connection;
+- the DNS server accepts a TCP connection and answers a UDP query for `health.qiankui.internal`. It answers this name by itself, so the check does not depend on any upstream resolver;
+- the WAN check and an end-to-end probe of the relay group succeed.
+
+In addition, `qiankui-merlin.sh heartbeat` turns the interception on only if the kernel shows listeners beyond loopback on both `QK_TCP_PORT` and `QK_DNS_PORT`. If the ports in `qiankui.conf` and `config.toml` differ, traffic therefore stays direct, and `qiankui-merlin.sh status` names the missing listener.
+
+### IPv6 on the LAN
+
+All rules are IPv4-only. If LAN devices have global IPv6 addresses, their IPv6 connections and DNS queries **bypass the gateway silently**. `qiankui-merlin.sh apply` therefore refuses to run while the LAN interface has a global-scope IPv6 address (unique local `fd00::/8` addresses count as well), and `probe-m0.sh` reports a warning. Either:
+
+- disable IPv6 for the LAN in the router's web interface (recommended), or
+- set `QK_ALLOW_IPV6=1` in `qiankui.conf` to accept that IPv6 traffic is never proxied.
+
+A refused `apply` changes nothing, so rules from an earlier `apply` stay in place; run `qiankui-merlin.sh remove` to delete them.
 
 ## 5. Lifecycle, Hot Reload & Safe A/B Upgrades
 
-1. **Firewall hooks**: Call `/jffs/qiankui/qiankui-merlin.sh apply` from `/jffs/scripts/nat-start`, `/jffs/scripts/firewall-start`, and `/jffs/scripts/wan-event`. The script uses a lockfile and `-C || -I` checks so repeated invocations never create duplicate rules.
-2. **Start daemon**:
+1. **Firewall hooks**: Call `/jffs/addons/qiankui/qiankui-merlin.sh apply` from `/jffs/scripts/nat-start`, `/jffs/scripts/firewall-start`, and `/jffs/scripts/wan-event`. Repeated invocations are safe: under a lock, the script flushes and rebuilds only its own dedicated chains (`QIANKUI_*`) and the jumps that lead to them. The firmware's chains and rules are never flushed or modified, and traffic is direct for the moment the rebuild takes.
+2. **Install and start**: The first `upgrade` installs the binary and starts it. Call `start` from `/jffs/scripts/services-start` to start it at boot.
    ```sh
-   /jffs/qiankui/current/qiankui --config /jffs/qiankui/config.toml --status-file /tmp/qiankui-status.toml
+   /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-router-aarch64-unknown-linux-musl
+   /jffs/addons/qiankui/qiankui-merlin.sh start
    ```
 3. **Inspect health**:
    ```sh
-   /jffs/qiankui/current/qiankui status --status-file /tmp/qiankui-status.toml
-   /jffs/qiankui/qiankui-merlin.sh status
+   /jffs/addons/qiankui/qiankui-merlin.sh status
    ```
 4. **Hot-reload rule files without dropping connections**:
    ```sh
-   kill -HUP "$(pidof qiankui)"
+   /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
    Invalid or sentinel-failing rule files are rejected while keeping the previous active routing table intact.
 5. **A/B binary upgrade with confirmed commit**:
    ```sh
-   /jffs/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
+   /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # Verify connectivity, then confirm within the rollback window:
-   /jffs/qiankui/qiankui-merlin.sh commit
+   /jffs/addons/qiankui/qiankui-merlin.sh commit
    # Or revert immediately:
-   /jffs/qiankui/qiankui-merlin.sh rollback
+   /jffs/addons/qiankui/qiankui-merlin.sh rollback
    ```
 
 ## 6. Virtual Router Fault-Injection Testbed

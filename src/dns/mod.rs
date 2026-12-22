@@ -9,6 +9,9 @@
 //!    tunnel to the relay's resolver. When the tunnel is down these queries fail; they
 //!    are never retried anywhere else.
 //!
+//! Proxied names have their own limit for concurrent queries, so a slow or dead relay never
+//! keeps local and domestic names from being resolved.
+//!
 //! Queried names are never logged.
 
 pub mod cache;
@@ -26,7 +29,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Semaphore, watch},
+    sync::watch,
     task::JoinSet,
     time::{Instant, sleep, timeout, timeout_at},
 };
@@ -42,13 +45,20 @@ use crate::{
     status::RingLog,
 };
 
+use cache::RecentFailures;
 pub use cache::{CacheHit, CacheKey, DnsCache, DnsIpMap, DnsView};
 use tunnel::DnsTunnel;
 use wire::{Answer, Query, QueryError};
 
-/// Default listen address. Port 5353 is avoided because mDNS uses it.
+/// Default listen address, for use on a single computer. Configurations with a transparent
+/// inbound must set another one, because redirected packets never arrive on loopback. Port
+/// 5353 is avoided because mDNS uses it.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:5354";
-pub const DEFAULT_CONCURRENT_QUERIES: usize = 128;
+pub const DEFAULT_DIRECT_QUERIES: usize = 64;
+pub const DEFAULT_PROXY_QUERIES: usize = 64;
+/// A name that the server answers by itself with an empty `NOERROR` response, so that
+/// [`probe`] can tell whether it works independently of any upstream resolver.
+pub const HEALTH_PROBE_NAME: &str = "health.qiankui.internal";
 /// Suffixes that always belong to the local network.
 pub const LOCAL_SUFFIXES: [&str; 4] = ["lan", "local", "home.arpa", "arpa"];
 
@@ -65,6 +75,8 @@ const PLAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PLAIN_ROUNDS: usize = 2;
 /// Time a TCP client may stay idle or take to accept a response.
 const TCP_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time after which an unanswered health probe is sent again.
+const PROBE_RESEND: Duration = Duration::from_secs(1);
 
 /// Settings for a [`DnsServer`].
 #[derive(Clone, Debug)]
@@ -80,7 +92,10 @@ pub struct DnsOptions {
     pub filter_https_rr_for_proxy: bool,
     pub cache_max_entries: usize,
     pub cache_max_bytes: usize,
-    pub max_concurrent_queries: usize,
+    /// Limit for concurrent queries about local and domestic names.
+    pub max_direct_queries: usize,
+    /// Limit for concurrent queries about proxied names.
+    pub max_proxy_queries: usize,
     /// Linux `SO_MARK` for queries to plain DNS servers.
     pub outbound_mark: Option<u32>,
 }
@@ -95,7 +110,8 @@ impl DnsOptions {
             filter_https_rr_for_proxy: true,
             cache_max_entries: cache::DEFAULT_CACHE_ENTRIES,
             cache_max_bytes: cache::DEFAULT_CACHE_BYTES,
-            max_concurrent_queries: DEFAULT_CONCURRENT_QUERIES,
+            max_direct_queries: DEFAULT_DIRECT_QUERIES,
+            max_proxy_queries: DEFAULT_PROXY_QUERIES,
             outbound_mark: None,
         }
     }
@@ -138,6 +154,13 @@ enum Dispatch {
     Forward(DnsView),
 }
 
+/// A client message after everything that needs no upstream resolver.
+enum Prepared {
+    /// The response, if the message deserves one.
+    Done(Option<Vec<u8>>),
+    Ask(Query, DnsView),
+}
+
 /// `None` when every upstream failed.
 type Resolution = Option<Arc<Answer>>;
 type Flights = HashMap<CacheKey, watch::Receiver<Option<Resolution>>>;
@@ -147,10 +170,13 @@ pub struct DnsServer {
     router: Router,
     tunnel: DnsTunnel,
     cache: DnsCache,
+    /// Proxied questions that the tunnel could not answer moments ago.
+    failures: RecentFailures,
     ip_map: Arc<DnsIpMap>,
     /// Questions being resolved. Locked before the cache, never after it.
     flights: Mutex<Flights>,
-    queries: Arc<Semaphore>,
+    direct_queries: Admission,
+    proxy_queries: Admission,
 }
 
 impl DnsServer {
@@ -164,11 +190,9 @@ impl DnsServer {
     ) -> Self {
         Self {
             cache: DnsCache::new(options.cache_max_entries, options.cache_max_bytes),
-            queries: Arc::new(Semaphore::new(
-                options
-                    .max_concurrent_queries
-                    .clamp(1, Semaphore::MAX_PERMITS),
-            )),
+            failures: RecentFailures::new(),
+            direct_queries: Admission::new("direct DNS queries", options.max_direct_queries),
+            proxy_queries: Admission::new("proxied DNS queries", options.max_proxy_queries),
             options,
             router,
             tunnel: DnsTunnel::new(group, log),
@@ -200,6 +224,9 @@ impl DnsServer {
         if matches!(question.qtype, wire::TYPE_AXFR | wire::TYPE_IXFR) {
             return Dispatch::Refuse;
         }
+        if *question.name == *HEALTH_PROBE_NAME {
+            return Dispatch::NoData;
+        }
         if self.is_local(&question.name) {
             return Dispatch::Forward(DnsView::Local);
         }
@@ -215,6 +242,10 @@ impl DnsServer {
                 let filtered = match question.qtype {
                     wire::TYPE_AAAA => self.options.filter_aaaa_for_proxy,
                     wire::TYPE_HTTPS | wire::TYPE_SVCB => self.options.filter_https_rr_for_proxy,
+                    // The answer would include the filtered types.
+                    wire::TYPE_ANY => {
+                        self.options.filter_aaaa_for_proxy || self.options.filter_https_rr_for_proxy
+                    }
                     _ => false,
                 };
                 if filtered {
@@ -229,27 +260,56 @@ impl DnsServer {
     /// Answers one client message, or returns `None` when it deserves no response.
     /// `over_udp` limits the response to the size the client accepts.
     pub async fn answer(&self, message: &[u8], over_udp: bool) -> Option<Vec<u8>> {
+        match self.prepare(message, over_udp) {
+            Prepared::Done(response) => response,
+            Prepared::Ask(query, view) => Some(self.ask(&query, view, over_udp).await),
+        }
+    }
+
+    /// Answers a message as far as that is possible without asking an upstream resolver.
+    fn prepare(&self, message: &[u8], over_udp: bool) -> Prepared {
         let query = match Query::parse(message) {
             Ok(query) => query,
-            Err(QueryError::Ignore) => return None,
-            Err(QueryError::Refuse(rcode)) => return wire::error_response(message, rcode),
+            Err(QueryError::Ignore) => return Prepared::Done(None),
+            Err(QueryError::Refuse(rcode)) => {
+                return Prepared::Done(wire::error_response(message, rcode));
+            }
         };
-        let view = match self.dispatch(&query.question) {
-            Dispatch::Refuse => return Some(wire::refused(&query)),
-            Dispatch::NoSuchName => return Some(wire::nxdomain(&query, SYNTHETIC_TTL)),
-            Dispatch::NoData => return Some(wire::nodata(&query, SYNTHETIC_TTL)),
-            Dispatch::Forward(view) => view,
+        let response = match self.dispatch(&query.question) {
+            Dispatch::Refuse => wire::refused(&query),
+            Dispatch::NoSuchName => wire::nxdomain(&query, SYNTHETIC_TTL),
+            Dispatch::NoData => wire::nodata(&query, SYNTHETIC_TTL),
+            Dispatch::Forward(view) => {
+                let key = CacheKey {
+                    question: query.question.clone(),
+                    view,
+                };
+                match self.recall(&key) {
+                    Some(resolution) => self.respond(&query, resolution, over_udp),
+                    None => return Prepared::Ask(query, view),
+                }
+            }
         };
-        let Some(CacheHit { answer, age }) = self.resolve(&query, view).await else {
-            return Some(wire::servfail(&query));
+        Prepared::Done(Some(response))
+    }
+
+    /// Answers a query with the help of the resolvers of `view`.
+    async fn ask(&self, query: &Query, view: DnsView, over_udp: bool) -> Vec<u8> {
+        let resolution = self.resolve(query, view).await;
+        self.respond(query, resolution, over_udp)
+    }
+
+    fn respond(&self, query: &Query, resolution: Option<CacheHit>, over_udp: bool) -> Vec<u8> {
+        let Some(CacheHit { answer, age }) = resolution else {
+            return wire::servfail(query);
         };
-        self.remember_addresses(&query, &answer, age);
+        self.remember_addresses(query, &answer, age);
         let limit = if over_udp {
             query.max_udp_response()
         } else {
             wire::MAX_MESSAGE_BYTES
         };
-        Some(answer.render(&query, age, limit))
+        answer.render(query, age, limit)
     }
 
     fn remember_addresses(&self, query: &Query, answer: &Answer, age: u32) {
@@ -263,6 +323,24 @@ impl DnsServer {
         let ttl = Duration::from_secs(ttl.max(MIN_MAPPING_TTL).into());
         for ip in &answer.addresses {
             self.ip_map.insert(*ip, domain.clone(), ttl);
+        }
+    }
+
+    /// What is already known about a question: an answer, or `Some(None)` when asking for
+    /// it failed moments ago.
+    fn recall(&self, key: &CacheKey) -> Option<Option<CacheHit>> {
+        let hit = self.cache.get(key);
+        if hit.is_some() || self.failures.contains(key) {
+            Some(hit)
+        } else {
+            None
+        }
+    }
+
+    fn admission(&self, view: DnsView) -> &Admission {
+        match view {
+            DnsView::Local | DnsView::Domestic => &self.direct_queries,
+            DnsView::Proxy => &self.proxy_queries,
         }
     }
 
@@ -283,8 +361,8 @@ impl DnsServer {
                 let mut flights = self.flights();
                 // Checked under the same lock, so an answer that was just stored is not
                 // missed between its flight and the cache.
-                if let Some(hit) = self.cache.get(&key) {
-                    return Some(hit);
+                if let Some(resolution) = self.recall(&key) {
+                    return resolution;
                 }
                 match flights.entry(key.clone()) {
                     Entry::Occupied(flight) => (flight.get().clone(), None),
@@ -304,8 +382,10 @@ impl DnsServer {
                     answer.shrink();
                     Arc::new(answer)
                 });
-                if let Some(answer) = &resolution {
-                    self.cache.insert(key.clone(), answer.clone());
+                match &resolution {
+                    Some(answer) => self.cache.insert(key.clone(), answer.clone()),
+                    None if view == DnsView::Proxy => self.failures.insert(key.clone()),
+                    None => {}
                 }
                 let _ = sender.send(Some(resolution.clone()));
                 return fresh(resolution);
@@ -387,17 +467,25 @@ impl DnsServer {
                     continue;
                 }
             };
-            // At capacity the query is dropped, and the client retries.
-            let Ok(permit) = self.queries.clone().try_acquire_owned() else {
+            let (query, view) = match self.prepare(&buffer[..length], true) {
+                Prepared::Ask(query, view) => (query, view),
+                Prepared::Done(response) => {
+                    if let Some(response) = response {
+                        // Never waits; if the socket is congested, the client retries.
+                        let _ = socket.try_send_to(&response, peer);
+                    }
+                    continue;
+                }
+            };
+            // At the capacity of its view the query is dropped, and the client retries.
+            let Ok(permit) = self.admission(view).try_acquire() else {
                 continue;
             };
-            let message = buffer[..length].to_vec();
             let (server, socket) = (self.clone(), socket.clone());
             tasks.spawn(async move {
                 let _permit = permit;
-                if let Some(response) = server.answer(&message, true).await {
-                    let _ = socket.send_to(&response, peer).await;
-                }
+                let response = server.ask(&query, view, true).await;
+                let _ = socket.send_to(&response, peer).await;
             });
         }
     }
@@ -405,7 +493,10 @@ impl DnsServer {
     async fn serve_tcp(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         let mut tasks = JoinSet::new();
         let mut backoff = AcceptBackoff::new();
-        let connections = Admission::new("DNS connections", self.options.max_concurrent_queries);
+        // More than both query limits together, so that clients waiting for proxied names
+        // leave room for others.
+        let queries = self.direct_queries.capacity() + self.proxy_queries.capacity();
+        let connections = Admission::new("DNS connections", queries.saturating_mul(2));
         loop {
             while tasks.try_join_next().is_some() {}
             let (stream, _) = accept_resilient(&listener, &mut backoff).await?;
@@ -424,12 +515,14 @@ impl DnsServer {
         while let Ok(Ok(Some(message))) =
             timeout(TCP_CLIENT_TIMEOUT, read_dns_frame(&mut stream)).await
         {
-            // Every query in progress is bounded in time, so this wait is too.
-            let Ok(_permit) = self.queries.acquire().await else {
-                return;
-            };
-            let Some(response) = self.answer(&message, false).await else {
-                return;
+            let response = match self.prepare(&message, false) {
+                Prepared::Done(Some(response)) => response,
+                Prepared::Done(None) => return,
+                // Failing at once, because waiting clients would use up the connections.
+                Prepared::Ask(query, view) => match self.admission(view).try_acquire() {
+                    Ok(_permit) => self.ask(&query, view, false).await,
+                    Err(_) => wire::servfail(&query),
+                },
             };
             let written = timeout(TCP_CLIENT_TIMEOUT, write_dns_frame(&mut stream, &response));
             if !matches!(written.await, Ok(Ok(()))) {
@@ -448,6 +541,22 @@ struct Landing<'a> {
 impl Drop for Landing<'_> {
     fn drop(&mut self) {
         self.server.flights().remove(self.key);
+    }
+}
+
+/// Asks the [`DnsServer`] at `address` about [`HEALTH_PROBE_NAME`] over UDP until it answers.
+/// The caller limits the time. No upstream resolver is involved.
+pub async fn probe(address: SocketAddr) -> io::Result<()> {
+    let name = DomainName::parse(HEALTH_PROBE_NAME).map_err(io::Error::other)?;
+    let query = Query::new(&name, wire::TYPE_A);
+    loop {
+        // Every attempt uses a fresh socket and message ID.
+        if let Ok(answer) = timeout(PROBE_RESEND, exchange_udp(address, &query, None)).await {
+            return match answer?.rcode {
+                wire::RCODE_NOERROR => Ok(()),
+                rcode => Err(io::Error::other(format!("response code {rcode}"))),
+            };
+        }
     }
 }
 
@@ -516,7 +625,7 @@ mod tests {
     use super::{
         wire::{
             HEADER_BYTES, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, TYPE_A,
-            TYPE_AAAA, TYPE_AXFR, TYPE_HTTPS, TYPE_SVCB,
+            TYPE_AAAA, TYPE_ANY, TYPE_AXFR, TYPE_HTTPS, TYPE_SVCB,
             tests::{query_bytes, response_bytes},
         },
         *,
@@ -579,10 +688,19 @@ mod tests {
     /// A server whose only relay is unreachable.
     fn server(local: SocketAddr, domestic: Vec<SocketAddr>) -> DnsServer {
         // Nothing listens on the discard port.
+        server_with_relay(9, Duration::from_millis(500), local, domestic)
+    }
+
+    fn server_with_relay(
+        relay_port: u16,
+        connect_timeout: Duration,
+        local: SocketAddr,
+        domestic: Vec<SocketAddr>,
+    ) -> DnsServer {
         let relay = H2StreamTransport::from_options(H2StreamOptions {
-            connect_timeout: Duration::from_millis(500),
+            connect_timeout,
             ..H2StreamOptions::new(
-                "https://127.0.0.1:9",
+                format!("https://127.0.0.1:{relay_port}"),
                 Token::parse("a-test-token-longer-than-16-bytes").unwrap(),
             )
         })
@@ -658,7 +776,7 @@ mod tests {
         // Rejected and filtered questions are answered without any upstream.
         let response = ask(&server, "www.ads.example", TYPE_A).await;
         assert_eq!(rcode(&response), RCODE_NXDOMAIN);
-        for qtype in [TYPE_AAAA, TYPE_HTTPS, TYPE_SVCB] {
+        for qtype in [TYPE_AAAA, TYPE_HTTPS, TYPE_SVCB, TYPE_ANY] {
             let response = ask(&server, "unknown.example", qtype).await;
             assert_eq!(rcode(&response), RCODE_NOERROR);
             assert_eq!(&response[6..8], &[0, 0], "no answers");
@@ -697,6 +815,134 @@ mod tests {
         let response = ask(&server, "cn.example", TYPE_A).await;
         assert_eq!(rcode(&response), RCODE_SERVFAIL);
         assert_eq!(domestic.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_tunnel_never_starves_other_names() {
+        const QUICK: Duration = Duration::from_secs(2);
+        let local = Upstream::start(1, 0, Duration::ZERO).await;
+        let domestic = Upstream::start(2, 0, Duration::ZERO).await;
+        // This relay accepts connections but never says anything.
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(server_with_relay(
+            relay.local_addr().unwrap().port(),
+            Duration::from_secs(60),
+            local.address,
+            vec![domestic.address],
+        ));
+        let listeners = DnsListeners::bind("127.0.0.1:0").await.unwrap();
+        let listen = listeners.local_addr().unwrap();
+        let task = tokio::spawn(server.clone().serve(listeners));
+
+        // Twice as many proxied questions as there are slots for them, over UDP and TCP.
+        let flood = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        flood.connect(listen).await.unwrap();
+        let mut streams = Vec::new();
+        for id in 0..DEFAULT_PROXY_QUERIES as u16 {
+            let query = query_bytes(id, &format!("a{id}.example"), TYPE_A);
+            flood.send(&query).await.unwrap();
+            let mut stream = TcpStream::connect(listen).await.unwrap();
+            let query = query_bytes(id, &format!("b{id}.example"), TYPE_A);
+            write_dns_frame(&mut stream, &query).await.unwrap();
+            streams.push(stream);
+        }
+        timeout(QUICK, async {
+            while server.proxy_queries.available() > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the proxied questions take every slot");
+
+        let started = Instant::now();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(listen).await.unwrap();
+        for index in 0..20 {
+            // Distinct names, so that the cache does not help.
+            for (name, last) in [
+                (format!("a{index}.cn.example"), 2),
+                (format!("printer{index}.lan"), 1),
+            ] {
+                socket.send(&query_bytes(7, &name, TYPE_A)).await.unwrap();
+                let mut buffer = [0_u8; 512];
+                let length = timeout(QUICK, socket.recv(&mut buffer))
+                    .await
+                    .expect("an immediate answer")
+                    .unwrap();
+                assert_eq!(
+                    addresses(&buffer[..length], &name, TYPE_A),
+                    [IpAddr::from([192, 0, 2, last])]
+                );
+            }
+        }
+        let mut stream = TcpStream::connect(listen).await.unwrap();
+        let query = query_bytes(7, "tcp.cn.example", TYPE_A);
+        write_dns_frame(&mut stream, &query).await.unwrap();
+        let response = timeout(QUICK, read_dns_frame(&mut stream)).await.unwrap();
+        assert_eq!(rcode(&response.unwrap().unwrap()), RCODE_NOERROR);
+        timeout(QUICK, probe(listen)).await.unwrap().unwrap();
+        assert!(started.elapsed() < QUICK);
+        assert_eq!(server.proxy_queries.available(), 0, "still stalled");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_proxied_questions_are_not_retried_at_once() {
+        let domestic = Upstream::start(2, RCODE_SERVFAIL, Duration::ZERO).await;
+        // This relay hangs up on every connection.
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server_with_relay(
+            relay.local_addr().unwrap().port(),
+            Duration::from_secs(5),
+            domestic.address,
+            vec![domestic.address],
+        );
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while relay.accept().await.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let response = ask(&server, "unknown.example", TYPE_A).await;
+        assert_eq!(rcode(&response), RCODE_SERVFAIL);
+        let attempts = connections.load(Ordering::SeqCst);
+        assert!(attempts > 0);
+        for id in 0..10 {
+            // Known to fail, so no slot is needed.
+            let query = query_bytes(id, "unknown.example", TYPE_A);
+            let Prepared::Done(Some(response)) = server.prepare(&query, true) else {
+                panic!("the question is asked again");
+            };
+            assert_eq!(rcode(&response), RCODE_SERVFAIL);
+            assert_eq!(response[..2], id.to_be_bytes());
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), attempts);
+
+        // Failures of plain resolvers are not remembered.
+        for asked in [1, 2] {
+            ask(&server, "cn.example", TYPE_A).await;
+            assert_eq!(domestic.count(), asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_health_probe_needs_no_upstream() {
+        // Every upstream is unreachable.
+        let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let listeners = DnsListeners::bind("127.0.0.1:0").await.unwrap();
+        let listen = listeners.local_addr().unwrap();
+        let task = tokio::spawn(Arc::new(server(nowhere, vec![nowhere])).serve(listeners));
+        let limit = Duration::from_secs(5);
+        timeout(limit, probe(listen)).await.unwrap().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!matches!(timeout(limit, probe(listen)).await, Ok(Ok(()))));
+
+        // Another resolver does not know the name.
+        let other = Upstream::start(1, RCODE_NXDOMAIN, Duration::ZERO).await;
+        assert!(timeout(limit, probe(other.address)).await.unwrap().is_err());
     }
 
     #[tokio::test]
