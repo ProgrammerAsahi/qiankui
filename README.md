@@ -182,6 +182,8 @@ Qiankui does not depend on a specific cloud provider. The repository contains tw
 - A conventional Linux host with Caddy front-door (`--h2c`) or standalone systemd TLS: [Deployment guide](docs/DEPLOYMENT.md)
 - Multi-region Azure Container Apps with shared ACR, Key Vault, managed identities, and GitHub OIDC: [Azure guide](docs/AZURE.md)
 - Linux / Asuswrt-Merlin transparent router gateway with split DNS and kernel fail-open: [Router guide](docs/ROUTER.md)
+- Always-on Mac as a LAN gateway with multi-region SOCKS5 and split DNS: [macOS gateway guide](docs/MACOS-GATEWAY.md)
+- Commented client configurations for a router, a Mac gateway, and a desktop: [`deploy/examples`](deploy/examples)
 - Wire protocol specification (`v2` `h2-stream`, `cmd=TCP/DNS/PING`): [Protocol specification](docs/PROTOCOL.md)
 
 The Azure layout builds the relay image once, then deploys it to every configured region. Shared resources live in `qiankui-shared`; regional resources use `qiankui-<region>` and `qiankui-infra-<region>` naming.

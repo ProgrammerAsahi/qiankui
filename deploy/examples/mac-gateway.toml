@@ -1,0 +1,95 @@
+# SOCKS5 and split DNS for the LAN on an always-on Mac, for the scripts in deploy/macos.
+#
+# Install as /usr/local/etc/qiankui/config.toml and replace the relay endpoints and paths,
+# and 192.168.50.1 with the address of your router. Before the first start, create the
+# token and CA files named below, and build the rule files with update-rules.sh.
+#
+# The guide is docs/MACOS-GATEWAY.md. The listeners below accept every device that can
+# reach this Mac, and SOCKS5 has no authentication: never forward these ports from the
+# internet.
+
+schema_version = 2
+
+# ----- Relays -----
+
+# Primary: a VPS with Caddy in front of the relay.
+[[relays]]
+name = "jp-vps"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://relay.example.com:443"
+path = "/replace-with-random-path"
+token_file = "/usr/local/etc/qiankui/jp-vps.token"
+bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
+
+# Backup: Azure Container Apps with a private CA.
+[[relays]]
+name = "jp-azure"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+path = "/qiankui/v2"
+ca = "/usr/local/etc/qiankui/azure-ca.pem"
+ca_mode = "custom_only"
+token_file = "/usr/local/etc/qiankui/jp-azure.token"
+bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
+
+[[relays]]
+name = "us-vps"
+region = "us"
+transport = "h2-stream"
+endpoint = "https://us.example.com:443"
+path = "/replace-with-random-path"
+token_file = "/usr/local/etc/qiankui/us-vps.token"
+bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
+
+# ----- Groups -----
+
+# Uses the first healthy member, in this order.
+[[groups]]
+name = "auto"
+members = ["jp-vps", "jp-azure"]
+on_failure = "reject"
+
+# Fixed region: connections fail rather than leave from another country.
+[[groups]]
+name = "us"
+members = ["us-vps"]
+on_failure = "reject"
+
+# ----- Inbounds: one SOCKS5 port per exit -----
+
+[[inbounds]]
+name = "auto-socks"
+kind = "socks5"
+listen = "0.0.0.0:1080"
+group = "auto"
+
+[[inbounds]]
+name = "us-socks"
+kind = "socks5"
+listen = "0.0.0.0:1081"
+group = "us"
+
+# ----- Split routing, for both SOCKS5 ports and for DNS -----
+
+# Listed destinations are connected to directly from this Mac.
+[routing]
+direct_cidr_file = "/usr/local/etc/qiankui/rules/direct-cidrs.txt"
+direct_domain_file = "/usr/local/etc/qiankui/rules/direct-domains.txt"
+
+# ----- Split DNS -----
+
+# Devices only ask port 53; the guide shows how they get here.
+[dns]
+listen = "0.0.0.0:5354"
+# Answers names of the local network, such as printer.lan.
+local_upstream = "192.168.50.1:53"
+domestic_upstreams = ["223.5.5.5:53", "119.29.29.29:53"]
+relay_group = "auto"
+
+# ----- Monitoring, shown by "qiankui-macos.sh status" -----
+
+[health]
+wan_check_addr = "223.5.5.5:53"
+relay_group = "auto"

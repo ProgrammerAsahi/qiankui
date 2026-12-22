@@ -3050,4 +3050,92 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
         assert!(router.snapshot().relay_ips()[0].is_loopback());
         Ok(())
     }
+
+    /// The files in `deploy/examples` have to load in every build, and must not contain
+    /// fields that the schema would silently ignore.
+    #[test]
+    fn deployment_examples_are_valid() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        fs::create_dir(base.join("rules"))?;
+        for file in ["jp-vps.token", "jp-azure.token", "us-vps.token"] {
+            fs::write(base.join(file), TOKEN_A)?;
+        }
+        for (file, contents) in [
+            ("azure-ca.pem", ""),
+            ("rules/direct-cidrs.txt", "114.114.0.0/16\n"),
+            ("rules/direct-domains.txt", "cn\n"),
+        ] {
+            fs::write(base.join(file), contents)?;
+        }
+        // Installed paths only exist on the target, so they become relative to `base`.
+        let load = |example: &str, installed: &str| {
+            let text = example.replace(&format!("\"{installed}/"), "\"");
+            for (index, line) in text.lines().enumerate() {
+                let Some((key, _)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if key.starts_with('#') {
+                    continue;
+                }
+                // No field accepts a table, so only an unknown one gets away with it.
+                let mut lines: Vec<_> = text.lines().collect();
+                let replaced = format!("{key} = {{}}");
+                lines[index] = &replaced;
+                let changed = lines.join("\n");
+                assert!(toml::from_str::<toml::Value>(&changed).is_ok(), "{line}");
+                assert!(parse_raw(&changed).is_err(), "unknown field: {line}");
+            }
+            let config = ResolvedConfig::from_toml_str(&text, Some(base), &Overrides::default())?;
+            config.build_router()?;
+            for (group, members) in [("auto", &["jp-vps", "jp-azure"][..]), ("us", &["us-vps"])] {
+                let group = config.group(group).unwrap();
+                assert_eq!(group.members, members);
+                assert_eq!(group.on_failure, GroupFailurePolicy::Reject);
+            }
+            anyhow::Ok(config)
+        };
+        let inbounds = |config: &ResolvedConfig| -> Vec<String> {
+            let describe = |inbound: &InboundSpec| {
+                format!("{} {} {}", inbound.kind, inbound.listen, inbound.group)
+            };
+            config.inbounds.iter().map(describe).collect()
+        };
+
+        let router = load(
+            include_str!("../deploy/examples/router-merlin.toml"),
+            "/jffs/addons/qiankui",
+        )?;
+        assert_eq!(
+            inbounds(&router),
+            ["redirect 0.0.0.0:7892 auto", "socks5 0.0.0.0:1081 us"]
+        );
+        assert!(router.routing.as_ref().unwrap().has_rule_files());
+        assert_eq!(router.dns.as_ref().unwrap().listen, "0.0.0.0:5354");
+        let heartbeat = router.health.unwrap().heartbeat_command.unwrap();
+        assert_eq!(heartbeat, ["qiankui-merlin.sh", "heartbeat"]);
+
+        let mac = load(
+            include_str!("../deploy/examples/mac-gateway.toml"),
+            "/usr/local/etc/qiankui",
+        )?;
+        assert_eq!(
+            inbounds(&mac),
+            ["socks5 0.0.0.0:1080 auto", "socks5 0.0.0.0:1081 us"]
+        );
+        assert!(mac.routing.as_ref().unwrap().has_rule_files());
+        assert_eq!(mac.dns.as_ref().unwrap().listen, "0.0.0.0:5354");
+        assert!(mac.health.is_some());
+
+        let desktop = load(
+            include_str!("../deploy/examples/desktop-multi-region.toml"),
+            "~/.config/qiankui",
+        )?;
+        assert_eq!(
+            inbounds(&desktop),
+            ["socks5 127.0.0.1:1080 auto", "socks5 127.0.0.1:1081 us"]
+        );
+        assert!(!desktop.uses_routing());
+        Ok(())
+    }
 }

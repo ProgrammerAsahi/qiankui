@@ -1,0 +1,71 @@
+# Two local SOCKS5 ports with different exits, for a desktop or laptop.
+#
+# Install as ~/.config/qiankui/config.toml with mode 0600 and replace the relay endpoints
+# and paths. Relative paths start at the directory of this file, so the tokens belong into
+# ~/.config/qiankui/jp-vps.token and so on.
+#
+# Check the result with `qiankui config show`, start `qiankui`, and test both exits:
+#
+#   curl --proxy socks5h://127.0.0.1:1080 https://example.com
+#   curl --proxy socks5h://127.0.0.1:1081 https://example.com
+
+schema_version = 2
+
+# ----- Relays -----
+
+# Primary: a VPS with Caddy in front of the relay.
+[[relays]]
+name = "jp-vps"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://relay.example.com:443"
+path = "/replace-with-random-path"
+token_file = "jp-vps.token"
+
+# Backup: Azure Container Apps with a private CA.
+[[relays]]
+name = "jp-azure"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+path = "/qiankui/v2"
+ca = "azure-ca.pem"
+ca_mode = "custom_only"
+token_file = "jp-azure.token"
+
+[[relays]]
+name = "us-vps"
+region = "us"
+transport = "h2-stream"
+endpoint = "https://us.example.com:443"
+path = "/replace-with-random-path"
+token_file = "us-vps.token"
+
+# ----- Groups -----
+
+# Uses the first healthy member, in this order.
+[[groups]]
+name = "auto"
+members = ["jp-vps", "jp-azure"]
+on_failure = "reject"
+
+# Fixed region: connections fail rather than leave from another country.
+[[groups]]
+name = "us"
+members = ["us-vps"]
+on_failure = "reject"
+
+# ----- Inbounds -----
+
+# Without a [routing] section, everything sent to a port leaves through its group.
+[[inbounds]]
+name = "auto-socks"
+kind = "socks5"
+listen = "127.0.0.1:1080"
+group = "auto"
+
+[[inbounds]]
+name = "us-socks"
+kind = "socks5"
+listen = "127.0.0.1:1081"
+group = "us"

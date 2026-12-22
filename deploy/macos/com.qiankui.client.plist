@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchDaemon for an always-on qiankui client. Install it with qiankui-macos.sh, which
+  creates the directories below and copies this file to /Library/LaunchDaemons.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qiankui.client</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/qiankui</string>
+        <string>--config</string>
+        <string>/usr/local/etc/qiankui/config.toml</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- Read by "qiankui-macos.sh status". -->
+        <key>QIANKUI_STATUS_FILE</key>
+        <string>/usr/local/var/run/qiankui/status.toml</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>/usr/local/etc/qiankui</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- Start again after a crash or an error, but not after a clean exit. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- Every proxied connection needs a file descriptor; the default limit is 256. -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/usr/local/var/log/qiankui/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/usr/local/var/log/qiankui/stderr.log</string>
+</dict>
+</plist>

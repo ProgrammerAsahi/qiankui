@@ -2,7 +2,7 @@
 
 [English](../ROUTER.md) | **简体中文**
 
-本文介绍如何将精简版 `qiankui` 单二进制部署在 Linux 路由器（如华硕 Asuswrt-Merlin 固件）或独立旁路由主机（Linux / macOS）上，提供全屋透明 TCP 代理与防污染分流 DNS。
+本文介绍如何将精简版 `qiankui` 单二进制部署在 Linux 路由器（如华硕 Asuswrt-Merlin 固件）或独立的 Linux 旁路由主机上，提供全屋透明 TCP 代理与防污染分流 DNS。透明拦截仅限 Linux；若想用常开的 Mac 提供 SOCKS5 与分流 DNS，请看 [macOS 网关指南](MACOS-GATEWAY.md)。
 
 ## 1. 内核级「不失联」架构
 
@@ -29,7 +29,7 @@ sh deploy/merlin/probe-m0.sh /tmp/qiankui-router-aarch64-unknown-linux-musl
 - 固件既有 `iptables` mark 位占用（Adaptive QoS、AiProtection、VPN Director 等）。
 - `/jffs` 与 `/tmp` 剩余空间。
 
-> **旁路由退路**：若实测关闭硬件加速后宽带掉速不可接受，可将 `qiankui` 改跑在局域网内常开的独立 Linux 或 macOS 旁路由主机上，让路由器专心负责 Wi-Fi 与硬件 NAT 加速。
+> **旁路由退路**：若实测关闭硬件加速后宽带掉速不可接受，可将 `qiankui` 改跑在局域网内常开的独立 Linux 主机或 Mac 上（见 [macOS 网关指南](MACOS-GATEWAY.md)，仅提供 SOCKS5 与分流 DNS），让路由器专心负责 Wi-Fi 与硬件 NAT 加速。
 
 ## 3. 构建精简路由器二进制
 
@@ -63,7 +63,7 @@ QK_TCP_PORT=7892                          # 透明入站的端口
 QK_DNS_PORT=5354                          # [dns] listen 的端口
 ```
 
-`config.toml`：
+`config.toml`（带注释的版本见 [`deploy/examples/router-merlin.toml`](../../deploy/examples/router-merlin.toml)）：
 
 ```toml
 schema_version = 2
@@ -188,7 +188,15 @@ heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
    /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
    新规则若格式损坏或未通过哨兵校验会被自动拒绝，继续沿用旧规则表。
-5. **A/B 双槽升级与确认式提交**：
+5. **更新规则列表**：`update-rules.sh` 可从 dnsmasq 格式或纯文本的域名列表，以及 APNIC 格式或纯文本的 IPv4 列表，在 `/jffs/addons/qiankui/rules` 中生成 `direct-domains.txt` 与 `direct-cidrs.txt`。下载失败、存在无效行或条目过少时，现有文件保持不变。
+   ```sh
+   /jffs/addons/qiankui/update-rules.sh \
+     --domains-url https://lists.example.com/domestic-domains.conf \
+     --cidrs-url https://ftp.apnic.net/stats/apnic/delegated-apnic-latest &&
+     /jffs/addons/qiankui/qiankui-merlin.sh reload
+   ```
+   防火墙与 `qiankui` 必须使用同一份文件：在 `qiankui.conf` 中设置 `QK_CN_FILE=/jffs/addons/qiankui/rules/direct-cidrs.txt`，并把 `config.toml` 中的 `direct_cidr_file` 与 `direct_domain_file` 指向新文件。`reload` 会同时更新两者；`--pid-file` 选项只通知 `qiankui`。加上 `--dry-run` 可先检查来源。如需定期更新，请在 `/jffs/scripts/services-start` 中用 `cru a` 添加该命令。
+6. **A/B 双槽升级与确认式提交**：
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # 验证连通后在回滚倒计时内确认：

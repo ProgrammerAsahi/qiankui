@@ -182,6 +182,8 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 - 常规 Linux 服务器 + Caddy 门面（`--h2c`）或独立 TLS systemd 服务：[部署指南](docs/zh-CN/DEPLOYMENT.md)
 - 多区域 Azure Container Apps（共享 ACR、Key Vault、托管身份与 GitHub OIDC）：[Azure 部署指南](docs/zh-CN/AZURE.md)
 - Linux / 华硕梅林路由器透明代理、分流 DNS 与内核不失联方案：[路由器指南](docs/zh-CN/ROUTER.md)
+- 用常开的 Mac 作局域网网关，提供多地区 SOCKS5 与分流 DNS：[macOS 网关指南](docs/zh-CN/MACOS-GATEWAY.md)
+- 带注释的客户端配置示例（路由器、Mac 网关、桌面端）：[`deploy/examples`](deploy/examples)
 - `v2` 线上协议规范（`h2-stream`、`cmd=TCP/DNS/PING`）：[协议规范](docs/zh-CN/PROTOCOL.md)
 
 Azure 架构只构建一次中继镜像，再分发至所有已配置区域。共享资源位于 `qiankui-shared`，区域资源按 `qiankui-<region>` 与 `qiankui-infra-<region>` 命名。

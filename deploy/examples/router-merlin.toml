@@ -1,0 +1,104 @@
+# Transparent gateway on an Asuswrt-Merlin router, for the scripts in deploy/merlin.
+#
+# Install as /jffs/addons/qiankui/config.toml and replace the relay endpoints and paths.
+# Before the first start, create the token and CA files named below, and build the rule
+# files with update-rules.sh. /jffs/addons/qiankui/qiankui.conf has to contain:
+#
+#   QK_RELAY_IPS="203.0.113.10 203.0.113.20"  # IPv4 addresses of every relay below
+#   QK_CN_FILE=/jffs/addons/qiankui/rules/direct-cidrs.txt
+#
+# The guide is docs/ROUTER.md. Check the result with: qiankui --config <file> config show
+
+schema_version = 2
+
+# ----- Relays -----
+
+# Primary: a VPS with Caddy in front of the relay.
+[[relays]]
+name = "jp-vps"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://relay.example.com:443"
+path = "/replace-with-random-path"
+token_file = "/jffs/addons/qiankui/jp-vps.token"
+# Resolves the endpoint without the router's own DNS, which may depend on this client.
+bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
+
+# Backup: Azure Container Apps with a private CA.
+[[relays]]
+name = "jp-azure"
+region = "jp"
+transport = "h2-stream"
+endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+path = "/qiankui/v2"
+ca = "/jffs/addons/qiankui/azure-ca.pem"
+ca_mode = "custom_only"
+token_file = "/jffs/addons/qiankui/jp-azure.token"
+bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
+
+[[relays]]
+name = "us-vps"
+region = "us"
+transport = "h2-stream"
+endpoint = "https://us.example.com:443"
+path = "/replace-with-random-path"
+token_file = "/jffs/addons/qiankui/us-vps.token"
+bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
+
+# ----- Groups -----
+
+# Uses the first healthy member, in this order.
+[[groups]]
+name = "auto"
+members = ["jp-vps", "jp-azure"]
+on_failure = "reject"
+
+# Fixed region: connections fail rather than leave from another country.
+[[groups]]
+name = "us"
+members = ["us-vps"]
+on_failure = "reject"
+
+# ----- Inbounds -----
+
+# Receives the TCP connections that the firewall redirects. The port is QK_TCP_PORT.
+[[inbounds]]
+name = "lan-tcp"
+kind = "redirect"
+listen = "0.0.0.0:7892"
+group = "auto"
+sniff = true
+sniff_timeout_ms = 200
+
+# SOCKS5 has no authentication. The firewall must drop connections from the WAN to this
+# port, as Asuswrt-Merlin does by default.
+[[inbounds]]
+name = "us-socks"
+kind = "socks5"
+listen = "0.0.0.0:1081"
+group = "us"
+
+# ----- Split routing, for every inbound above -----
+
+[routing]
+direct_cidr_file = "/jffs/addons/qiankui/rules/direct-cidrs.txt"
+direct_domain_file = "/jffs/addons/qiankui/rules/direct-domains.txt"
+
+# ----- Split DNS -----
+
+# The port is QK_DNS_PORT. A loopback address would never receive redirected queries.
+[dns]
+listen = "0.0.0.0:5354"
+local_upstream = "127.0.0.1:53"
+domestic_upstreams = ["223.5.5.5:53", "119.29.29.29:53"]
+relay_group = "auto"
+
+# ----- Dead man's switch -----
+
+# Traffic is only redirected while this command runs every few seconds.
+[health]
+interval_ms = 5000
+probe_timeout_ms = 3000
+wan_check_addr = "223.5.5.5:53"
+relay_group = "auto"
+heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]

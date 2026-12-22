@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/ROUTER.md)
 
-This guide explains how to run `qiankui` as a single-binary transparent TCP + split-DNS gateway on Linux routers (such as Asuswrt-Merlin) or a dedicated side-router host (Linux / macOS).
+This guide explains how to run `qiankui` as a single-binary transparent TCP + split-DNS gateway on Linux routers (such as Asuswrt-Merlin) or a dedicated Linux side-router host. Transparent interception needs Linux; for an always-on Mac that serves SOCKS5 and split DNS instead, see the [macOS gateway guide](MACOS-GATEWAY.md).
 
 ## 1. Fail-Open Architecture
 
@@ -29,7 +29,7 @@ Verify:
 - Existing `iptables` mark masks (Adaptive QoS, AiProtection, VPN Director).
 - Free space on `/jffs` and `/tmp`.
 
-> **Side-router fallback**: If disabling hardware NAT acceleration on an older router causes unacceptable WAN throughput loss, run `qiankui` on a dedicated always-on Linux host or macOS mini gateway on the LAN instead, leaving the router dedicated to Wi-Fi and hardware-accelerated NAT.
+> **Side-router fallback**: If disabling hardware NAT acceleration on an older router causes unacceptable WAN throughput loss, run `qiankui` on a dedicated always-on Linux host or on a Mac ([macOS gateway guide](MACOS-GATEWAY.md), SOCKS5 and split DNS only) on the LAN instead, leaving the router dedicated to Wi-Fi and hardware-accelerated NAT.
 
 ## 3. Lean Router Build
 
@@ -63,7 +63,7 @@ QK_TCP_PORT=7892                          # port of the transparent inbound
 QK_DNS_PORT=5354                          # port of [dns] listen
 ```
 
-`config.toml`:
+`config.toml` (a commented variant is in [`deploy/examples/router-merlin.toml`](../deploy/examples/router-merlin.toml)):
 
 ```toml
 schema_version = 2
@@ -188,7 +188,15 @@ A refused `apply` changes nothing, so rules from an earlier `apply` stay in plac
    /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
    Invalid or sentinel-failing rule files are rejected while keeping the previous active routing table intact.
-5. **A/B binary upgrade with confirmed commit**:
+5. **Update the rule lists**: `update-rules.sh` builds `direct-domains.txt` and `direct-cidrs.txt` in `/jffs/addons/qiankui/rules` from dnsmasq or plain domain lists and from APNIC or plain IPv4 lists. A failed download, an invalid line, or a list that is too short leaves the current files in place.
+   ```sh
+   /jffs/addons/qiankui/update-rules.sh \
+     --domains-url https://lists.example.com/domestic-domains.conf \
+     --cidrs-url https://ftp.apnic.net/stats/apnic/delegated-apnic-latest &&
+     /jffs/addons/qiankui/qiankui-merlin.sh reload
+   ```
+   The firewall and `qiankui` have to use the same files: set `QK_CN_FILE=/jffs/addons/qiankui/rules/direct-cidrs.txt` in `qiankui.conf`, and point `direct_cidr_file` and `direct_domain_file` in `config.toml` to the new files. `reload` updates both; the option `--pid-file` only notifies `qiankui`. Add `--dry-run` to check the sources first. For regular updates, add the command with `cru a` in `/jffs/scripts/services-start`.
+6. **A/B binary upgrade with confirmed commit**:
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # Verify connectivity, then confirm within the rollback window:
