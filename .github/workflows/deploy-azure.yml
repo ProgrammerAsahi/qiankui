@@ -118,49 +118,50 @@ jobs:
         shell: bash
         run: |
           resource_group="$BASE_NAME-${{ matrix.slug }}"
+          REV_SUFFIX="${DEPLOY_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           az containerapp update \
             --resource-group "$resource_group" \
             --name "$APP_NAME" \
             --image "${{ needs.publish.outputs.image }}" \
-            --revision-suffix "${DEPLOY_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --revision-suffix "$REV_SUFFIX" \
             --output none
+          echo "REV_SUFFIX=$REV_SUFFIX" >>"$GITHUB_ENV"
 
       - name: Verify active revision in ${{ matrix.slug }}
         shell: bash
+        env:
+          EXPECTED_IMAGE: ${{ needs.publish.outputs.image }}
         run: |
           resource_group="$BASE_NAME-${{ matrix.slug }}"
-          revision="$(az containerapp show \
-            --resource-group "$resource_group" \
-            --name "$APP_NAME" \
-            --query properties.latestRevisionName \
-            --output tsv)"
+          expected_revision="${APP_NAME}--${REV_SUFFIX}"
           for attempt in $(seq 1 30); do
-            health="$(az containerapp revision show \
+            if ! details="$(az containerapp revision show \
               --resource-group "$resource_group" \
               --name "$APP_NAME" \
-              --revision "$revision" \
-              --query properties.healthState \
-              --output tsv)"
-            state="$(az containerapp revision show \
-              --resource-group "$resource_group" \
-              --name "$APP_NAME" \
-              --revision "$revision" \
-              --query properties.runningState \
-              --output tsv)"
-            if [[ "$health" == "Healthy" \
-              && ( "$state" == "Running" || "$state" == "RunningAtMaxScale" ) ]]; then
-              az containerapp show \
+              --revision "$expected_revision" \
+              --query '[[name, properties.healthState, properties.runningState, properties.template.containers[0].image]]' \
+              --output tsv)"; then
+              sleep 10
+              continue
+            fi
+            IFS=$'\t' read -r revision health state image <<<"$details"
+            if [[ "$revision" == "$expected_revision" && "$state" == "Failed" ]]; then
+              printf 'Revision %s failed\n' "$expected_revision" >&2
+              exit 1
+            fi
+            if [[ "$revision" == "$expected_revision" && "$health" == "Healthy" \
+              && ( "$state" == "Running" || "$state" == "RunningAtMaxScale" ) \
+              && "$image" == "$EXPECTED_IMAGE" ]] \
+              && ready_revision="$(az containerapp show \
                 --resource-group "$resource_group" \
                 --name "$APP_NAME" \
-                --query "{fqdn:properties.configuration.ingress.fqdn,revision:properties.latestReadyRevisionName}" \
-                --output table
+                --query properties.latestReadyRevisionName \
+                --output tsv)" \
+              && [[ "$ready_revision" == "$expected_revision" ]]; then
+              printf 'Revision %s is healthy and ready\n' "$expected_revision"
               exit 0
-            fi
-            if [[ "$state" == "Failed" ]]; then
-              printf 'Revision %s failed\n' "$revision" >&2
-              exit 1
             fi
             sleep 10
           done
-          printf 'Revision %s did not become healthy in time\n' "$revision" >&2
+          printf 'Revision %s did not become healthy and ready with the expected image in time\n' "$expected_revision" >&2
           exit 1

@@ -39,10 +39,18 @@ echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 
 # The gateway reads this file after it has set PATH.
 cat >"$work/conf" <<CONF
+if [ -e "$work/bad-ports" ]; then
+    QK_TCP_DPORTS=http
+fi
 record() { echo "\$*" >>"$work/calls"; }
 iptables() {
     record iptables "\$@"
     case "\$*" in
+        *'-t filter -S' | *'-t filter -S FORWARD')
+            if [ -e "$work/strict-recovery" ]; then
+                echo '-A FORWARD -i br0 -j QIANKUI_STRICT_NEW'
+            fi
+            ;;
         *REDIRECT*) [ ! -e "$work/no-redirect" ] ;;
     esac
 }
@@ -178,14 +186,30 @@ check "a failed apply leaves the strict chain in place" \
     "-t filter -E QIANKUI_STRICT_NEW QIANKUI_STRICT" "$(rules STRICT | tail -n 1)"
 rm -f "$work/alive" "$work/no-redirect"
 
+: >"$work/strict-recovery"
+expect_success apply
+check "apply hooks the replacement before deleting the recovered chain" \
+    "-t filter -I FORWARD -i br0 -j QIANKUI_STRICT_TMP
+-t filter -D FORWARD -i br0 -j QIANKUI_STRICT_NEW
+-t filter -F QIANKUI_STRICT_NEW
+-t filter -X QIANKUI_STRICT_NEW
+-t filter -E QIANKUI_STRICT_TMP QIANKUI_STRICT" \
+    "$(rules '-[ID] FORWARD .*STRICT\|-[FX] QIANKUI_STRICT_NEW$\|-E QIANKUI_STRICT_TMP ')"
+rm -f "$work/strict-recovery"
+
 for strict_src in fd00::1 192.168.50 'nonsense 192.168.50.20' 0.0.0.0/0; do
     expect_failure apply
     check "strict source \"$strict_src\" changes no rule" "" "$(rules '-[NAIDFXE] ')"
 done
 unset strict_src
+: >"$work/bad-ports"
 expect_success remove
-check "remove deletes the strict chain" "-t filter -X QIANKUI_STRICT" \
-    "$(rules '-X QIANKUI_STRICT$')"
+check "remove deletes all strict chains with a malformed port list" \
+    "-t filter -X QIANKUI_STRICT
+-t filter -X QIANKUI_STRICT_NEW
+-t filter -X QIANKUI_STRICT_TMP" \
+    "$(rules '-X QIANKUI_STRICT')"
+rm -f "$work/bad-ports"
 
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>
@@ -239,7 +263,9 @@ check "a crashed client is started again" "qiankui 1" "$(running)"
 check "the restart is logged with the last output" 1 \
     "$(grep -c 'client died.*output of 1' "$work/output")"
 
+: >"$work/bad-ports"
 expect_success stop
+rm -f "$work/bad-ports"
 check "stop forgets DNS flows to the closed port" "conntrack -D -p udp --dport 53" \
     "$(grep '^conntrack' "$work/calls")"
 expect_quiet_watchdog "stopped on purpose" "not running"

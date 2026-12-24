@@ -221,14 +221,11 @@ impl CheckReport {
             }
         }
 
-        if let Some(dns) = &config.dns {
-            for group in config.domain_groups_without_dns() {
-                self.warnings.push(format!(
-                    "group {group} has no relay with transport = \"h2-stream\", so the names \
-                     that domain rules send to it are resolved through [dns] relay_group {}",
-                    dns.relay_group
-                ));
-            }
+        for group in config.domain_groups_without_dns() {
+            self.warnings.push(format!(
+                "group {group} has no relay with transport = \"h2-stream\". Names \
+                 that domain rules send to it receive SERVFAIL"
+            ));
         }
 
         // These depend on the machine and the user, which may not be the ones that will run

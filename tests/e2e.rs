@@ -2925,9 +2925,11 @@ async fn start_split_dns(
     domestic: SocketAddr,
     router: Router,
     group: Arc<RelayGroup>,
+    additional_groups: &[Arc<RelayGroup>],
 ) -> anyhow::Result<(SocketAddr, JoinHandle<std::io::Result<()>>)> {
     let options = DnsOptions::new(vec![domestic]);
-    let server = Arc::new(DnsServer::new(options, router, group, None));
+    let server =
+        Arc::new(DnsServer::new(options, router, group, None).with_groups(additional_groups));
     let listeners = DnsListeners::bind("127.0.0.1:0").await?;
     let address = listeners.local_addr()?;
     Ok((address, tokio::spawn(server.serve(listeners))))
@@ -2991,6 +2993,7 @@ group = "auto"
         domestic,
         Router::new(RoutingTable::new("auto")),
         group.clone(),
+        &[],
     )
     .await?;
     let echo_works = async |message: &str| {
@@ -3184,10 +3187,18 @@ async fn split_dns_shows_domestic_resolvers_only_direct_names() -> anyhow::Resul
         "hk",
         Carrier::H2Stream(h2_transport(relay_port, &pki.certificate, 1)?),
     )])?;
+    let legacy = Arc::new(RelayGroup::new(
+        "legacy",
+        vec![("h1".to_owned(), carrier(relay_port, &pki.certificate)?)],
+        SelectorPolicy::default(),
+        GroupFailurePolicy::Reject,
+    )?);
     let mut domains = DomainRuleSet::builder();
     domains.add("example.cn", &RouteAction::Direct)?;
+    domains.add("legacy.example", &RouteAction::Group("legacy".into()))?;
+    domains.add("missing.example", &RouteAction::Group("missing".into()))?;
     let table = RoutingTable::new("auto").with_domains(domains.build());
-    let (dns, dns_task) = start_split_dns(domestic, Router::new(table), group).await?;
+    let (dns, dns_task) = start_split_dns(domestic, Router::new(table), group, &[legacy]).await?;
 
     let answer = resolve_name(dns, "www.example.cn", TYPE_A).await?;
     assert_eq!(answer, (0, Some(DOMESTIC)));
@@ -3205,6 +3216,10 @@ async fn split_dns_shows_domestic_resolvers_only_direct_names() -> anyhow::Resul
     for qtype in [TYPE_AAAA, TYPE_HTTPS, TYPE_SVCB, TYPE_ANY] {
         let answer = resolve_name(dns, UNKNOWN, qtype).await?;
         assert_eq!(answer, (0, None), "type {qtype}");
+    }
+    // Neither the h1-only group nor the missing group has a DNS resolver slot.
+    for name in ["legacy.example", "missing.example"] {
+        assert_eq!(resolve_name(dns, name, TYPE_A).await?, (2, None), "{name}");
     }
     assert_eq!(taken(&remote_questions), Vec::<String>::new());
     assert_eq!(taken(&domestic_questions), Vec::<String>::new());

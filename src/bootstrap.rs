@@ -806,7 +806,9 @@ mod tests {
             delay: Duration::from_millis(100),
         })
         .await;
-        let resolver = Arc::new(resolver(server.address, Duration::from_secs(30)));
+        let mut resolver = resolver(server.address, Duration::from_secs(30));
+        resolver.options.query_timeout = Duration::from_millis(1500);
+        let resolver = Arc::new(resolver);
         let lookups = (0..8)
             .map(|_| {
                 let resolver = resolver.clone();

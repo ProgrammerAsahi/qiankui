@@ -153,7 +153,6 @@ check_settings() {
     esac
     check_port QK_TCP_PORT "$QK_TCP_PORT"
     check_port QK_DNS_PORT "$QK_DNS_PORT"
-    check_tcp_dports
     is_number "$QK_ALIVE_TIMEOUT" && [ "$QK_ALIVE_TIMEOUT" -ge 1 ] ||
         die "QK_ALIVE_TIMEOUT must be a number of seconds"
     is_number "$QK_COMMIT_SECS" && [ "$QK_COMMIT_SECS" -ge 1 ] ||
@@ -448,20 +447,38 @@ add_udp_rules() {
 # that the client runs and not that the interception is in place. The new chain takes effect
 # before the old one goes away, so there is no moment in which they could slip through.
 apply_strict_rules() {
-    strict_new=${STRICT_CHAIN}_NEW
-    delete_chain filter "$strict_new"
     if [ -z "$QK_STRICT_SRC" ]; then
-        delete_chain filter "$STRICT_CHAIN"
+        remove_strict_rules
         return 0
     fi
+    strict_new=${STRICT_CHAIN}_NEW
+    strict_old=${STRICT_CHAIN}_TMP
+    # An interrupted apply may leave a temporary chain hooked. Keep the first
+    # hooked replacement in place while preparing the next one.
+    strict_hooks=$(ipt -t filter -S FORWARD) || return 1
+    strict_active=$(printf '%s\n' "$strict_hooks" |
+        sed -n "s/^-A FORWARD .* -j \(${STRICT_CHAIN}_NEW\|${STRICT_CHAIN}_TMP\) *$/\1/p" |
+        head -n 1)
+    if [ "$strict_active" = "$strict_new" ]; then
+        strict_new=${STRICT_CHAIN}_TMP
+        strict_old=${STRICT_CHAIN}_NEW
+    fi
+    delete_chain filter "$strict_new"
     if fill_strict_chain "$strict_new" &&
         ipt -t filter -I FORWARD -i "$QK_LAN_IF" -j "$strict_new"; then
         delete_chain filter "$STRICT_CHAIN"
+        delete_chain filter "$strict_old"
         ipt -t filter -E "$strict_new" "$STRICT_CHAIN"
         return
     fi
     delete_chain filter "$strict_new"
     return 1
+}
+
+remove_strict_rules() {
+    for strict_chain in "$STRICT_CHAIN" "${STRICT_CHAIN}_NEW" "${STRICT_CHAIN}_TMP"; do
+        delete_chain filter "$strict_chain"
+    done
 }
 
 fill_strict_chain() {
@@ -540,8 +557,7 @@ cmd_apply() {
 
 cmd_remove() {
     remove_rules
-    delete_chain filter "$STRICT_CHAIN"
-    delete_chain filter "${STRICT_CHAIN}_NEW"
+    remove_strict_rules
     for set in "$SET_ALIVE" "$SET_CN" "$SET_BYPASS"; do
         ipset destroy "${set}_new" 2>/dev/null
         ! set_exists "$set" || ipset destroy "$set" || say "warning: ipset $set is in use" >&2
@@ -922,6 +938,7 @@ command=${1:-}
 case $command in
     apply | remove | reload)
         check_settings
+        [ "$command" != apply ] || check_tcp_dports
         detect_iptables
         lock
         "cmd_$command"
@@ -929,6 +946,7 @@ case $command in
     heartbeat) cmd_heartbeat ;;
     check)
         check_settings
+        check_tcp_dports
         cmd_check "$@"
         ;;
     status)

@@ -151,6 +151,7 @@ impl DnsListeners {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Dispatch {
     Refuse,
+    Servfail,
     NoSuchName,
     NoData,
     Forward(DnsView),
@@ -208,11 +209,15 @@ impl DnsServer {
         group: Arc<RelayGroup>,
         log: Option<Arc<RingLog>>,
     ) -> Self {
+        let mut slots = HashMap::new();
+        if group.supports_dns() {
+            slots.insert(group.name().to_owned(), 0);
+        }
         Self {
             cache: DnsCache::new(options.cache_max_entries, options.cache_max_bytes),
             failures: RecentFailures::new(),
             direct_queries: Admission::new("direct DNS queries", options.max_direct_queries),
-            slots: HashMap::from([(group.name().to_owned(), 0)]),
+            slots,
             proxies: vec![ProxyResolver::new(group, &options, log.clone())],
             options,
             router,
@@ -223,7 +228,7 @@ impl DnsServer {
     }
 
     /// Resolves names whose domain rule selects one of `groups` through that group. Groups
-    /// without an `h2-stream` member cannot carry DNS; their names use the default group.
+    /// without an `h2-stream` member cannot carry DNS and return SERVFAIL for those names.
     pub fn with_groups<'a>(
         mut self,
         groups: impl IntoIterator<Item = &'a Arc<RelayGroup>>,
@@ -285,8 +290,13 @@ impl DnsServer {
             Some(RouteAction::Group(_)) | None => {
                 let slot = match action {
                     // The name is empty if the rule selects the default group.
-                    Some(RouteAction::Group(name)) => self.slots.get(name).copied(),
-                    _ => None,
+                    Some(RouteAction::Group(name)) if !name.is_empty() => {
+                        let Some(&slot) = self.slots.get(name) else {
+                            return Dispatch::Servfail;
+                        };
+                        slot
+                    }
+                    _ => 0,
                 };
                 let filtered = match question.qtype {
                     wire::TYPE_AAAA => self.options.filter_aaaa_for_proxy,
@@ -300,7 +310,7 @@ impl DnsServer {
                 if filtered {
                     Dispatch::NoData
                 } else {
-                    Dispatch::Forward(DnsView::Proxy(slot.unwrap_or(0)))
+                    Dispatch::Forward(DnsView::Proxy(slot))
                 }
             }
         }
@@ -326,6 +336,7 @@ impl DnsServer {
         };
         let response = match self.dispatch(&query.question) {
             Dispatch::Refuse => wire::refused(&query),
+            Dispatch::Servfail => wire::servfail(&query),
             Dispatch::NoSuchName => wire::nxdomain(&query, SYNTHETIC_TTL),
             Dispatch::NoData => wire::nodata(&query, SYNTHETIC_TTL),
             Dispatch::Forward(view) => {
@@ -977,7 +988,6 @@ mod tests {
         for (name, slot) in [
             ("www.other.example", 1),
             ("main.example", 0),
-            ("legacy.example", 0),
             ("default.example", 0),
             ("unknown.example", 0),
         ] {
@@ -988,6 +998,11 @@ mod tests {
                 "{name}"
             );
         }
+        let query = query_bytes(7, "legacy.example", TYPE_AAAA);
+        assert_eq!(
+            rcode(&server.answer(&query, true).await.unwrap()),
+            RCODE_SERVFAIL
+        );
 
         // Questions stuck on one group take no slots from another.
         let stuck: Vec<_> = (0..DEFAULT_PROXY_QUERIES)

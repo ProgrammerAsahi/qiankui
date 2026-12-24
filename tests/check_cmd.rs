@@ -250,7 +250,7 @@ fn an_implausible_address_list_is_only_a_warning() -> anyhow::Result<()> {
 }
 
 #[test]
-fn domain_rules_for_groups_without_dns_are_only_a_warning() -> anyhow::Result<()> {
+fn domain_rules_for_strict_groups_require_dns_support() -> anyhow::Result<()> {
     const WARNING: &str = "group legacy has no relay with transport = \"h2-stream\"";
     let fixture = Fixture::new()?;
     let config = format!(
@@ -261,23 +261,34 @@ fn domain_rules_for_groups_without_dns_are_only_a_warning() -> anyhow::Result<()
     let rule = |matches: &str, group: &str| {
         format!("[[routing.rules]]\n{matches}\naction = \"group:{group}\"\n")
     };
-    let two_rules =
-        rule("domain = \"a.example\"", "legacy") + &rule("domain = \"b.example\"", "legacy");
-    for (rules, warnings) in [
-        (two_rules, 1),
-        (rule("domain = \"a.example\"", "auto"), 0),
+    let legacy_rule = rule("domain = \"a.example\"", "legacy");
+    fixture.write_config(&format!("{config}{legacy_rule}"))?;
+    let (passed, shown) = fixture.check(&[])?;
+    assert!(!passed, "{shown}");
+    for expected in [
+        "group legacy",
+        "on_failure = \"reject\"",
+        "domain rule",
+        "h2-stream",
+    ] {
+        assert!(shown.contains(expected), "{shown}");
+    }
+    for rules in [
+        rule("domain = \"a.example\"", "auto"),
         // DNS queries are not routed by their source.
-        (rule("source_cidr = \"192.0.2.8/32\"", "legacy"), 0),
+        rule("source_cidr = \"192.0.2.8/32\"", "legacy"),
     ] {
         fixture.write_config(&format!("{config}{rules}"))?;
         let (passed, shown) = fixture.check(&[])?;
         assert!(passed, "{shown}");
-        assert_eq!(shown.matches(WARNING).count(), warnings, "{shown}");
-        assert_eq!(
-            shown.matches("[dns] relay_group auto").count(),
-            warnings,
-            "{shown}"
-        );
+        assert!(!shown.contains(WARNING), "{shown}");
+    }
+    if !cfg!(feature = "router") {
+        fixture.write_config(&format!("{config}on_failure = \"direct\"\n{legacy_rule}"))?;
+        let (passed, shown) = fixture.check(&[])?;
+        assert!(passed, "{shown}");
+        assert_eq!(shown.matches(WARNING).count(), 1, "{shown}");
+        assert!(shown.contains("receive SERVFAIL"), "{shown}");
     }
     Ok(())
 }

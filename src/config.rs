@@ -660,8 +660,7 @@ impl RoutingSpec {
 #[derive(Clone, Debug)]
 pub struct DnsSpec {
     pub listen: String,
-    /// The group whose `h2-stream` relays resolve proxied names, except for names with a
-    /// rule for another group that has such relays itself.
+    /// The group whose `h2-stream` relays resolve proxied names without an explicit group.
     pub relay_group: String,
     pub options: DnsOptions,
 }
@@ -1427,6 +1426,17 @@ impl ResolvedConfig {
         }
         if let Some(dns) = &self.dns {
             dns.validate(self).context("[dns]")?;
+            for name in self.domain_groups_without_dns() {
+                if self
+                    .group(name)
+                    .is_some_and(|group| group.on_failure == GroupFailurePolicy::Reject)
+                {
+                    bail!(
+                        "[dns]: group {name} requires at least one member with transport = \"h2-stream\" \
+                         because it has on_failure = \"reject\" and a domain rule targets it while [dns] is enabled"
+                    );
+                }
+            }
         }
         if let Some(health) = &self.health {
             health.validate(&group_names).context("[health]")?;
@@ -3050,6 +3060,28 @@ action = "group:us"
              [[inbounds]]\nname = \"lan\"\nlisten = \"127.0.0.1:1080\"\ngroup = \"main\"\n\
              {sections}"
         )
+    }
+
+    #[test]
+    fn dns_requires_h2_members_for_explicit_strict_domain_groups() -> anyhow::Result<()> {
+        let rule = "[[routing.rules]]\ndomain = \"region.example\"\naction = \"group:web\"\n";
+        let dns = "[dns]\ndomestic_upstreams = [\"192.0.2.53:53\"]\nrelay_group = \"main\"\n";
+        let error = resolve(
+            &gateway_config(&format!("{rule}{dns}")),
+            &Overrides::default(),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        for expected in [
+            "group web",
+            "on_failure = \"reject\"",
+            "domain rule",
+            "h2-stream",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        resolve(&gateway_config(rule), &Overrides::default())?;
+        Ok(())
     }
 
     #[test]

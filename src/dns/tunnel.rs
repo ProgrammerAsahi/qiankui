@@ -10,8 +10,8 @@ use std::{
 };
 
 use tokio::{
-    sync::{mpsc, oneshot},
-    time::{Instant, timeout_at},
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, timeout, timeout_at},
 };
 
 use super::wire::{Answer, Query};
@@ -33,6 +33,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Streams are replaced after this time, so that DNS returns to a recovered primary.
 const MAX_STREAM_AGE: Duration = Duration::from_secs(600);
+const DNS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Queries waiting to be written to the stream.
 const WRITE_QUEUE: usize = 64;
 const DNS_STAGE: &str = "relay_dns";
@@ -125,12 +126,19 @@ impl DnsTunnel {
 #[derive(Default)]
 struct Pending {
     closed: bool,
-    waiting: HashMap<u16, oneshot::Sender<Vec<u8>>>,
+    next_token: u64,
+    waiting: HashMap<u16, Waiting>,
+}
+
+struct Waiting {
+    token: u64,
+    tx: oneshot::Sender<Vec<u8>>,
 }
 
 #[derive(Default)]
 struct Shared {
     pending: Mutex<Pending>,
+    retired: Notify,
     /// Responses received so far.
     received: AtomicU64,
 }
@@ -170,18 +178,14 @@ impl Channel {
     }
 
     async fn exchange(&self, query: &Query, deadline: Instant) -> Result<Answer, TransportError> {
-        let (id, mut response) = self.register()?;
-        let _registration = Registration {
-            shared: &self.shared,
-            id,
-        };
+        let (registration, mut response) = self.register(random_id)?;
         let received = self.shared.received.load(Ordering::Relaxed);
         let first_deadline = deadline.min(Instant::now() + SILENCE_TIMEOUT);
         let timed_out = TransportError::DeadlineExceeded { stage: DNS_STAGE };
 
         match timeout_at(
             first_deadline,
-            self.outgoing.send(query.encode_upstream(id)),
+            self.outgoing.send(query.encode_upstream(registration.id)),
         )
         .await
         {
@@ -209,14 +213,18 @@ impl Channel {
         })
     }
 
-    /// Keeps new queries off this stream without disturbing those in flight.
+    /// Stops the stream and releases any queries still waiting on it.
     fn retire(&self) {
         self.retired.store(true, Ordering::Relaxed);
+        self.shared.retired.notify_one();
     }
 
     /// Reserves an unused message ID. It is unpredictable because the relay uses it for
     /// its own upstream query.
-    fn register(&self) -> Result<(u16, oneshot::Receiver<Vec<u8>>), TransportError> {
+    fn register(
+        &self,
+        mut next_id: impl FnMut() -> u16,
+    ) -> Result<(Registration<'_>, oneshot::Receiver<Vec<u8>>), TransportError> {
         let mut pending = self.shared.pending();
         if pending.closed {
             return Err(TransportError::SessionClosed);
@@ -225,25 +233,44 @@ impl Channel {
             return Err(TransportError::LocalOverloaded("DNS query"));
         }
         let id = loop {
-            let id = random_id();
+            let id = next_id();
             if !pending.waiting.contains_key(&id) {
                 break id;
             }
         };
         let (sender, receiver) = oneshot::channel();
-        pending.waiting.insert(id, sender);
-        Ok((id, receiver))
+        let token = pending.next_token;
+        pending.next_token += 1;
+        pending.waiting.insert(id, Waiting { token, tx: sender });
+        let registration = Registration {
+            shared: &self.shared,
+            id,
+            token,
+        };
+        Ok((registration, receiver))
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 
 struct Registration<'a> {
     shared: &'a Shared,
     id: u16,
+    token: u64,
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.shared.pending().waiting.remove(&self.id);
+        let mut pending = self.shared.pending();
+        if let std::collections::hash_map::Entry::Occupied(entry) = pending.waiting.entry(self.id)
+            && entry.get().token == self.token
+        {
+            entry.remove();
+        }
     }
 }
 
@@ -256,18 +283,22 @@ async fn drive(stream: BoxedStream, mut queue: mpsc::Receiver<Vec<u8>>, shared: 
             if let Some(id) = message.first_chunk::<2>()
                 && let Some(waiting) = shared.pending().waiting.remove(&u16::from_be_bytes(*id))
             {
-                let _ = waiting.send(message);
+                let _ = waiting.tx.send(message);
             }
         }
     };
     let write = async {
         while let Some(message) = queue.recv().await {
-            if write_dns_frame(&mut writer, &message).await.is_err() {
+            if !matches!(
+                timeout(DNS_WRITE_TIMEOUT, write_dns_frame(&mut writer, &message)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
     };
     tokio::select! {
+        _ = shared.retired.notified() => {}
         () = read => {}
         () = write => {}
     }
@@ -279,7 +310,7 @@ async fn drive(stream: BoxedStream, mut queue: mpsc::Receiver<Vec<u8>>, shared: 
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, duplex};
 
     use super::*;
     use crate::dns::wire::{
@@ -289,6 +320,54 @@ mod tests {
 
     fn query(name: &str) -> Query {
         Query::parse(&query_bytes(1, name, TYPE_A)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropping_an_old_registration_preserves_the_reused_id() {
+        let (client, mut relay) = duplex(4096);
+        let channel = Channel::start(Box::new(client));
+        let id = 42;
+        let (old, first_response) = channel.register(|| id).unwrap();
+        let first = query_bytes(id, "first.example", TYPE_A);
+        let first = response_bytes(&first, 0, &[]);
+        write_dns_frame(&mut relay, &first).await.unwrap();
+        assert_eq!(
+            timeout(QUERY_TIMEOUT, first_response)
+                .await
+                .unwrap()
+                .unwrap(),
+            first
+        );
+
+        let (_new, second_response) = channel.register(|| id).unwrap();
+        drop(old);
+        let second = query_bytes(id, "second.example", TYPE_A);
+        let second = response_bytes(&second, 0, &[]);
+        write_dns_frame(&mut relay, &second).await.unwrap();
+        assert_eq!(
+            timeout(QUERY_TIMEOUT, second_response)
+                .await
+                .unwrap()
+                .unwrap(),
+            second
+        );
+    }
+
+    #[tokio::test]
+    async fn retiring_the_channel_cancels_a_blocked_write() {
+        let (client, mut relay) = duplex(1);
+        let channel = Channel::start(Box::new(client));
+        let (registration, response) = channel.register(|| 42).unwrap();
+        let message = query("blocked.example").encode_upstream(registration.id);
+        channel.outgoing.send(message).await.unwrap();
+        timeout(SILENCE_TIMEOUT, relay.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+
+        channel.retire();
+        assert!(timeout(SILENCE_TIMEOUT, response).await.unwrap().is_err());
+        assert!(channel.shared.pending().closed);
     }
 
     #[tokio::test]
