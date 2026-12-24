@@ -598,12 +598,14 @@ async fn run_proxy(
             "dns listening on {address} -> group {}",
             dns.relay_group
         ));
-        let server = Arc::new(DnsServer::new(
+        let server = DnsServer::new(
             dns.options.clone(),
             router.clone(),
             groups[&dns.relay_group].clone(),
             Some(log.clone()),
-        ));
+        )
+        .with_groups(groups.values());
+        let server = Arc::new(server);
         dns_map = Some(server.ip_map());
         servers.spawn(async move { ("dns".to_owned(), server.serve(bound).await) });
     }

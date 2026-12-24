@@ -304,7 +304,7 @@ fn supported_target() -> anyhow::Result<&'static str> {
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        anyhow::bail!("v0.1 updates are available only for macOS arm64")
+        anyhow::bail!("updates are available only for macOS arm64")
     }
 }
 

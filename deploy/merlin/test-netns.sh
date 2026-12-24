@@ -193,7 +193,7 @@ PYTHON
 
 cat >"$work/hammer.py" <<'PYTHON'
 """hammer.py address port file: connects until the file exists, and prints how many
-connections were made and how many got through."""
+connections were made and how many got through to the internet."""
 import os
 import socket
 import sys
@@ -202,8 +202,8 @@ tried = passed = 0
 while not os.path.exists(sys.argv[3]):
     tried += 1
     try:
-        socket.create_connection((sys.argv[1], int(sys.argv[2])), 1).close()
-        passed += 1
+        with socket.create_connection((sys.argv[1], int(sys.argv[2])), 1) as connection:
+            passed += connection.recv(64) != b"proxy"
     except OSError:
         pass
 print("enough" if tried > 100 else tried, passed)
@@ -365,9 +365,29 @@ test_strict() {
     done
     check "strict devices do not slip through during apply" "enough 0" "$(finish)"
 
+    # The client keeps the switch armed while the interception is replaced.
+    for port_number in 80 22; do
+        expect_success heartbeat
+        in_background hammer.py "$OVERSEAS" "$port_number"
+        for _ in 1 2 3; do
+            expect_success heartbeat
+            expect_success apply
+        done
+        check "strict devices do not slip through on port $port_number while armed" \
+            "enough 0" "$(finish)"
+    done
+
     expect_success heartbeat
     check "strict on: overseas TCP is intercepted" proxy "$(ask tcp "$OVERSEAS" 80)"
-    check "strict on: overseas QUIC is rejected" refused "$(ask udp "$OVERSEAS" 443)"
+    check "strict on: other overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 22)"
+    for port_number in 443 3478; do
+        check "strict on: overseas UDP $port_number is refused" refused \
+            "$(ask udp "$OVERSEAS" "$port_number")"
+    done
+    check "strict on: DNS is split" split-dns "$(ask udp "$OVERSEAS" 53)"
+    check "strict on: domestic TCP is direct" direct "$(ask tcp "$DOMESTIC" 80)"
+    check "strict on: other devices reach other ports" direct \
+        "$(ask tcp "$OVERSEAS" 22 192.168.50.3)"
     sleep 5
     check "strict expired: overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 80)"
 
@@ -444,6 +464,18 @@ test_firewall() {
     tcp_dports=
     expect_success apply
     check "every port can be intercepted" proxy "$(ask tcp "$OVERSEAS" 22)"
+
+    # The kernel takes 15 ports, of which a range uses two; more must not break anything.
+    for tcp_dports in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+        1:2,3:4,5:6,7:8,9:10,11:12,13:14,15; do
+        expect_success apply
+    done
+    ports_before=$(rules)
+    for tcp_dports in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 \
+        1:2,3:4,5:6,7:8,9:10,11:12,13:14,15:16 80,443, ,80 80,,443 : 100:80; do
+        expect_failure apply
+        check "port list \"$tcp_dports\" changes nothing" "$ports_before" "$(rules)"
+    done
     unset tcp_dports
 
     # A set that rules refer to cannot simply be created again.

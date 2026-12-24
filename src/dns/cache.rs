@@ -91,8 +91,9 @@ pub enum DnsView {
     Local,
     /// The resolvers for directly routed names.
     Domestic,
-    /// The relay's trusted resolver, reached through the encrypted tunnel.
-    Proxy,
+    /// The trusted resolver of a relay group, reached through the encrypted tunnel in this
+    /// slot. Slot 0 belongs to the default group for DNS.
+    Proxy(u16),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -381,15 +382,23 @@ mod tests {
             answer("a.example", 0, &[([192, 0, 2, 1], 60)]),
         );
         assert!(cache.get(&key("a.example", DnsView::Domestic)).is_some());
-        assert!(cache.get(&key("a.example", DnsView::Proxy)).is_none());
+        assert!(cache.get(&key("a.example", DnsView::Proxy(0))).is_none());
         assert!(cache.get(&key("a.example", DnsView::Local)).is_none());
+
+        // Neither do relay groups.
+        cache.insert(
+            key("b.example", DnsView::Proxy(1)),
+            answer("b.example", 0, &[([192, 0, 2, 2], 60)]),
+        );
+        assert!(cache.get(&key("b.example", DnsView::Proxy(1))).is_some());
+        assert!(cache.get(&key("b.example", DnsView::Proxy(0))).is_none());
     }
 
     #[test]
     fn entries_age_and_expire() {
         let cache = DnsCache::new(8, DEFAULT_CACHE_BYTES);
         let start = Instant::now();
-        let positive = key("a.example", DnsView::Proxy);
+        let positive = key("a.example", DnsView::Proxy(0));
         cache.insert_at(
             positive.clone(),
             answer(
@@ -404,7 +413,7 @@ mod tests {
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
 
         // Negative answers are kept briefly; failures and zero TTLs not at all.
-        let negative = key("none.example", DnsView::Proxy);
+        let negative = key("none.example", DnsView::Proxy(0));
         for rcode in [RCODE_NXDOMAIN, RCODE_NOERROR] {
             cache.insert_at(negative.clone(), answer("none.example", rcode, &[]), start);
             assert!(cache.get_at(&negative, after(start, 29)).is_some());
@@ -423,7 +432,7 @@ mod tests {
     fn failures_are_remembered_briefly_and_bounded() {
         let failures = RecentFailures::new();
         let start = Instant::now();
-        let failed = key("a.example", DnsView::Proxy);
+        let failed = key("a.example", DnsView::Proxy(0));
         failures.insert_at(failed.clone(), start);
         assert!(failures.contains_at(&failed, after(start, 2)));
         assert!(!failures.contains_at(&key("a.example", DnsView::Domestic), start));
@@ -432,7 +441,7 @@ mod tests {
 
         failures.insert_at(failed.clone(), start);
         for index in 0..MAX_FAILURES {
-            failures.insert_at(key(&format!("a{index}.example"), DnsView::Proxy), start);
+            failures.insert_at(key(&format!("a{index}.example"), DnsView::Proxy(0)), start);
         }
         assert_eq!(lock(&failures.0).len(), MAX_FAILURES);
         assert!(!failures.contains_at(&failed, start));
@@ -443,11 +452,11 @@ mod tests {
         let cache = DnsCache::new(2, DEFAULT_CACHE_BYTES);
         let insert = |name: &str| {
             cache.insert(
-                key(name, DnsView::Proxy),
+                key(name, DnsView::Proxy(0)),
                 answer(name, 0, &[([192, 0, 2, 1], 60)]),
             );
         };
-        let present = |name: &str| cache.get(&key(name, DnsView::Proxy)).is_some();
+        let present = |name: &str| cache.get(&key(name, DnsView::Proxy(0))).is_some();
         insert("a.example");
         insert("b.example");
         assert!(present("a.example"));
@@ -460,7 +469,7 @@ mod tests {
     #[test]
     fn memory_is_bounded_independently_of_the_entry_count() {
         let one = entry_cost(
-            &key("a0.example", DnsView::Proxy),
+            &key("a0.example", DnsView::Proxy(0)),
             &answer("a0.example", 0, &[([192, 0, 2, 1], 60)]),
         );
         let cache = DnsCache::new(1000, 3 * one);
@@ -469,7 +478,7 @@ mod tests {
             // Replacing an entry must not count it twice.
             for _ in 0..2 {
                 cache.insert(
-                    key(&name, DnsView::Proxy),
+                    key(&name, DnsView::Proxy(0)),
                     answer(&name, 0, &[([192, 0, 2, 1], 60)]),
                 );
             }
@@ -480,7 +489,7 @@ mod tests {
         // An entry that can never fit does not flush the others.
         let large = vec![([192, 0, 2, 1], 60); 200];
         cache.insert(
-            key("large.example", DnsView::Proxy),
+            key("large.example", DnsView::Proxy(0)),
             answer("large.example", 0, &large),
         );
         assert_eq!(cache.len(), 3);

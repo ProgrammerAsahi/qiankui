@@ -62,8 +62,14 @@ impl DnsTunnel {
             && let Some(log) = &self.log
         {
             match &result {
-                Ok(_) => log.info("encrypted DNS recovered"),
-                Err(error) => log.warn(&format!("encrypted DNS failed: {error}")),
+                Ok(_) => log.info(&format!(
+                    "encrypted DNS recovered (group {})",
+                    self.group.name()
+                )),
+                Err(error) => log.warn(&format!(
+                    "encrypted DNS failed (group {}): {error}",
+                    self.group.name()
+                )),
             }
         }
         result

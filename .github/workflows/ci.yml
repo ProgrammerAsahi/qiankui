@@ -54,8 +54,14 @@ jobs:
           fi
       - name: Build release binaries
         run: cargo build --release --locked
-      - name: Check Azure deployment scripts
-        run: bash -n deploy/azure/*.sh
+      - name: Check deployment script syntax
+        run: |
+          for f in deploy/azure/*.sh; do bash -n "$f"; done
+          for f in deploy/merlin/*.sh deploy/macos/*.sh; do sh -n "$f"; done
+      - name: Test Merlin scripts
+        run: |
+          sh deploy/merlin/test-update-rules.sh
+          sh deploy/merlin/test-gateway.sh
       - name: Validate Azure region manifest
         run: |
           jq -e '
@@ -76,6 +82,17 @@ jobs:
           az bicep build --file deploy/azure/region.bicep --outfile /tmp/qiankui-region.json
           az bicep build --file deploy/azure/secret-access.bicep --outfile /tmp/qiankui-secret-access.json
           az bicep build --file deploy/azure/app.bicep --outfile /tmp/qiankui-app.json
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Run tests
+        run: cargo test --all-targets --locked
+      - name: Build release client
+        run: cargo build --release --locked --bin qiankui
 
   router-arm64:
     name: router build (aarch64-unknown-linux-musl)

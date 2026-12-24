@@ -110,6 +110,7 @@ sudo systemctl status qiankui-relay caddy
 - 中继监听非特权端口 `8443`，单元无需 `CAP_NET_BIND_SERVICE`，能力集为空。
 - 单元设置了资源保护：`MemoryHigh=256M`、`MemoryMax=512M`、`TasksMax=256`，并以 `StartLimitIntervalSec=60`、`StartLimitBurst=5` 限制重启频率。
 - `--ports 80,443` 限制中继允许连接的目标端口，请保持最小集合。
+- `--dns-upstream` 指定为客户端 DNS 查询服务的解析器，见[客户端的 DNS 查询](#客户端的-dns-查询)。
 - 前置 Caddy 后，证书续期由 Caddy 负责，中继无需重新加载任何内容。
 
 ## 5. 在 VPS 上启用 BBR
@@ -211,6 +212,16 @@ sudo journalctl -u qiankui-relay
 
 示例单元默认监听 TCP `443`，仅允许目标端口 `80` 和 `443`。若改用 `8443` 等非特权端口，可删去单元文件中两行 `CAP_NET_BIND_SERVICE` 配置。
 
+### 客户端的 DNS 查询
+
+配置了 `[dns]` 的客户端（例如路由器）会通过隧道，以带认证的 DNS 流发送 DNS 查询。中继把它们转发给一个解析器，默认为 `1.1.1.1:53`。该解析器能看到域名和中继的地址，但看不到客户端的地址。要改用其他解析器，请在 `ExecStart` 中加上 `--dns-upstream`，值为 IP 地址加端口，然后重启中继；本节与第 4 节的单元都适用：
+
+```text
+--dns-upstream 9.9.9.9:53
+```
+
+该选项不影响 TCP 连接：TCP 目标的域名由中继主机的系统解析器解析。
+
 ### 减少可被探测的特征
 
 独立 TLS 中继会为旧版 `h1-connect` 传输应答 HTTP/1.1 请求，返回 `400`、`401` 等状态码。对单元做以下两处修改，可以让主动探测得到更少的信息：
@@ -298,7 +309,7 @@ token = "replace-with-a-long-random-token"
 
 [[groups]]
 name = "asia"
-members = ["tokyo", "singapore"]   # priority order
+members = ["tokyo", "singapore"]   # 按优先级排列
 on_failure = "reject"
 
 [[inbounds]]

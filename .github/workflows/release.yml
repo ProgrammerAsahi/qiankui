@@ -97,7 +97,7 @@ jobs:
 
   macos-arm64:
     needs: linux-router
-    runs-on: macos-14
+    runs-on: macos-15
     environment: release
     steps:
       - name: Check out release tag
@@ -210,7 +210,7 @@ jobs:
       - name: Install Minisign
         run: brew install minisign
 
-      - name: Sign and verify update manifest
+      - name: Sign update manifest and checksums
         if: steps.release_state.outputs.state == 'absent'
         shell: bash
         env:
@@ -226,20 +226,21 @@ jobs:
           chmod 600 "$key_file"
           export MINISIGN_KEY_FILE="$key_file"
 
-          /usr/bin/expect <<'EXPECT'
+          # sign <file> <trusted comment>: writes <file>.minisig
+          sign() {
+            SIGN_FILE="$1" SIGN_COMMENT="$2" /usr/bin/expect <<'EXPECT'
           log_user 0
           set timeout 120
-          spawn minisign -S -s $env(MINISIGN_KEY_FILE) -m dist/qiankui-update.json -x dist/qiankui-update.json.minisig -t "qiankui stable $env(GITHUB_REF_NAME)"
+          spawn minisign -S -s $env(MINISIGN_KEY_FILE) -m $env(SIGN_FILE) -x $env(SIGN_FILE).minisig -t $env(SIGN_COMMENT)
           expect "Password: "
           send -- "$env(MINISIGN_PASSWORD)\r"
           expect eof
           catch wait result
           exit [lindex $result 3]
           EXPECT
+          }
 
-          minisign -Vm dist/qiankui-update.json \
-            -x dist/qiankui-update.json.minisig \
-            -p packaging/qiankui-release.pub
+          sign dist/qiankui-update.json "qiankui stable $GITHUB_REF_NAME"
           router_assets=()
           for router_target in $ROUTER_TARGETS; do
             asset="qiankui-router-$router_target"
@@ -255,6 +256,32 @@ jobs:
               qiankui-update.json \
               qiankui-update.json.minisig >SHA256SUMS
           )
+          sign dist/SHA256SUMS "qiankui checksums $GITHUB_REF_NAME"
+
+      # Also covers a draft that an earlier run left behind.
+      - name: Verify signatures and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          # verify <file> <trusted comment>: the comment is signed too, so it ties the file to
+          # this release. With -Q, minisign prints nothing else.
+          verify() {
+            local comment
+            comment="$(minisign -V -Q -m "$1" -x "$1.minisig" -p packaging/qiankui-release.pub)"
+            if [[ "$comment" != "$2" ]]; then
+              printf '%s is signed for "%s", not for "%s"\n' "$1" "$comment" "$2" >&2
+              exit 1
+            fi
+          }
+          verify dist/qiankui-update.json "qiankui stable $GITHUB_REF_NAME"
+          verify dist/SHA256SUMS "qiankui checksums $GITHUB_REF_NAME"
+          (
+            cd dist
+            shasum -a 256 -c SHA256SUMS
+          )
+          for router_target in $ROUTER_TARGETS; do
+            grep -q " qiankui-router-${router_target}\$" dist/SHA256SUMS
+          done
 
       - name: Publish GitHub Release
         shell: bash
@@ -302,17 +329,6 @@ jobs:
             printf 'GitHub did not attest an immutable release in time\n' >&2
             exit 1
           fi
-
-          minisign -Vm dist/qiankui-update.json \
-            -x dist/qiankui-update.json.minisig \
-            -p packaging/qiankui-release.pub
-          (
-            cd dist
-            shasum -a 256 -c SHA256SUMS
-          )
-          for router_target in $ROUTER_TARGETS; do
-            grep -q " qiankui-router-${router_target}\$" dist/SHA256SUMS
-          done
 
           artifact_sha256="$(shasum -a 256 "dist/$artifact" | awk '{print $1}')"
           artifact_size="$(stat -f '%z' "dist/$artifact")"

@@ -19,7 +19,8 @@
 # Interception only happens while the ipset `qiankui_alive` has entries. They expire on
 # their own, so a crashed, hung, or disconnected qiankui gives the LAN its ordinary
 # connection back without any process having to clean up. Only the devices listed in
-# QK_STRICT_SRC are cut off from foreign addresses instead.
+# QK_STRICT_SRC never get a direct connection to foreign addresses, with or without a
+# heartbeat: the local proxy is their only way there.
 #
 # This script never touches the OUTPUT chain or the configuration of dnsmasq. Its rules
 # cover IPv4 only, so `apply` refuses to run while the LAN has global IPv6 addresses.
@@ -50,11 +51,12 @@ fi
 : "${QK_TCP_PORT:=7892}"                     # Port of the redirect or tproxy inbound
 : "${QK_DNS_PORT:=5354}"                     # Port of [dns] listen
 # TCP ports to intercept, separated by commas. The relays refuse every port that is not in
-# their --ports, so this must be a subset of it. Set to "", it intercepts every port.
+# their --ports, so this must be a subset of it. A range such as 8000:8100 counts as two of
+# the 15 ports that iptables accepts. Set to "", it intercepts every port.
 : "${QK_TCP_DPORTS=80,443}"
 : "${QK_RELAY_IPS:=}"                        # Relay IPv4 addresses, separated by spaces
 : "${QK_BYPASS_NETS:=}"                      # More IPv4 networks that stay direct
-: "${QK_STRICT_SRC:=}"                       # LAN IPv4 addresses that never fail open
+: "${QK_STRICT_SRC:=}"                       # LAN IPv4 addresses without direct foreign traffic
 : "${QK_ALLOW_IPV6:=0}"                      # 1 accepts that LAN IPv6 bypasses every rule
 : "${QK_ALIVE_TIMEOUT:=15}"                  # Seconds without a heartbeat until fail-open
 : "${QK_COMMIT_SECS:=300}"                   # Seconds to confirm an upgrade
@@ -108,6 +110,39 @@ check_port() {
     fi
 }
 
+# One entry of a port list. iptables would read a leading zero as octal.
+is_listed_port() {
+    case $1 in
+        '' | *[!0-9]* | 0?* | ??????*) return 1 ;;
+    esac
+    [ "$1" -le 65535 ]
+}
+
+# Checked before any rule is touched: iptables would only refuse the list after the old rules
+# are gone.
+check_tcp_dports() {
+    [ -n "$QK_TCP_DPORTS" ] || return 0
+    port_slots=0
+    port_list=$QK_TCP_DPORTS,
+    while [ -n "$port_list" ]; do
+        port_item=${port_list%%,*}
+        port_list=${port_list#*,}
+        port_first=${port_item%%:*}
+        port_last=${port_item#*:}
+        if ! is_listed_port "$port_first" || ! is_listed_port "$port_last" ||
+            [ "$port_first" -gt "$port_last" ]; then
+            die "QK_TCP_DPORTS must look like 80,443 or 80,8000:8100, but has the entry" \
+                "\"$port_item\""
+        fi
+        port_slots=$((port_slots + 1))
+        case $port_item in
+            *:*) port_slots=$((port_slots + 1)) ;;
+        esac
+    done
+    [ "$port_slots" -le 15 ] ||
+        die "QK_TCP_DPORTS needs $port_slots ports, but iptables accepts 15; a range counts as 2"
+}
+
 check_settings() {
     case $QK_LAN_IF in
         '' | *[!A-Za-z0-9._-]*) die "QK_LAN_IF is not an interface name" ;;
@@ -118,9 +153,7 @@ check_settings() {
     esac
     check_port QK_TCP_PORT "$QK_TCP_PORT"
     check_port QK_DNS_PORT "$QK_DNS_PORT"
-    case $QK_TCP_DPORTS in
-        *[!0-9,:]*) die "QK_TCP_DPORTS must look like 80,443" ;;
-    esac
+    check_tcp_dports
     is_number "$QK_ALIVE_TIMEOUT" && [ "$QK_ALIVE_TIMEOUT" -ge 1 ] ||
         die "QK_ALIVE_TIMEOUT must be a number of seconds"
     is_number "$QK_COMMIT_SECS" && [ "$QK_COMMIT_SECS" -ge 1 ] ||
@@ -409,9 +442,11 @@ add_udp_rules() {
             -j REJECT --reject-with icmp-port-unreachable
 }
 
-# Without a heartbeat, everyone else falls back to a direct connection, but devices that
-# must only ever appear in one region are refused. The new chain takes effect before the
-# old one goes away, so there is no moment in which they could slip through.
+# Devices that must only ever appear in one region get no direct connection to foreign
+# addresses. Intercepted traffic goes to a local socket and never passes FORWARD, so whatever
+# arrives here would leave directly. That must not depend on the heartbeat, which only says
+# that the client runs and not that the interception is in place. The new chain takes effect
+# before the old one goes away, so there is no moment in which they could slip through.
 apply_strict_rules() {
     strict_new=${STRICT_CHAIN}_NEW
     delete_chain filter "$strict_new"
@@ -430,12 +465,10 @@ apply_strict_rules() {
 }
 
 fill_strict_chain() {
-    ipt -t filter -N "$1" &&
-        ipt -t filter -A "$1" -m set --match-set "$SET_ALIVE" dst -j RETURN &&
-        bypass filter "$1" || return 1
+    ipt -t filter -N "$1" && bypass filter "$1" || return 1
     for source in $QK_STRICT_SRC; do
         ipt -t filter -A "$1" -s "$source" -p tcp -j REJECT --reject-with tcp-reset &&
-            ipt -t filter -A "$1" -s "$source" -p udp \
+            ipt -t filter -A "$1" -s "$source" \
                 -j REJECT --reject-with icmp-port-unreachable || return 1
     done
 }
@@ -498,8 +531,11 @@ cmd_apply() {
     fi
     remove_rules
     flush_flow_cache
-    die "could not install the rules; removed them again, traffic is direct" \
-        "${QK_STRICT_SRC:+except for QK_STRICT_SRC, whose foreign traffic is refused}"
+    if [ -n "$QK_STRICT_SRC" ]; then
+        die "could not install the interception rules and removed them; traffic is direct, except" \
+            "that QK_STRICT_SRC cannot reach foreign addresses until apply succeeds"
+    fi
+    die "could not install the interception rules and removed them; traffic is direct"
 }
 
 cmd_remove() {

@@ -3217,6 +3217,127 @@ async fn split_dns_shows_domestic_resolvers_only_direct_names() -> anyhow::Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn domain_rules_resolve_through_their_own_group() -> anyhow::Result<()> {
+    const DOMESTIC: [u8; 4] = [114, 114, 1, 1];
+    const AUTO: [u8; 4] = [93, 184, 216, 1];
+    const US: [u8; 4] = [93, 184, 216, 2];
+    const SERVFAIL: (u8, Option<[u8; 4]>) = (2, None);
+    let pki = self_signed_pki()?;
+    // Each relay has its own resolver, so an answer tells which relay carried the query.
+    let (domestic, domestic_questions, domestic_task) = start_recording_dns(DOMESTIC).await?;
+    let (auto_dns, auto_questions, auto_dns_task) = start_recording_dns(AUTO).await?;
+    let (us_dns, us_questions, us_dns_task) = start_recording_dns(US).await?;
+    let relay = |dns| anyhow::Ok(tls_relay_config(&pki, &[443])?.with_dns_upstream(dns));
+    let (auto_relay, auto_task) = serve_config(relay(auto_dns)?).await?;
+    let (us_relay, us_task) = serve_config(relay(us_dns)?).await?;
+    // The default group is down from the start.
+    let (auto_port, auto, auto_proxy) = switched_proxy(auto_relay, false).await?;
+    let (us_port, us, us_proxy) = switched_proxy(us_relay, true).await?;
+
+    let config = ResolvedConfig::from_toml_str(
+        &format!(
+            r#"
+schema_version = 1
+{}{}
+[[groups]]
+name = "auto"
+members = ["tokyo"]
+
+[[groups]]
+name = "us"
+members = ["virginia"]
+
+[[inbounds]]
+name = "socks"
+listen = "127.0.0.1:0"
+group = "auto"
+
+[[routing.rules]]
+domain = "us.example"
+action = "group:us"
+
+[dns]
+listen = "127.0.0.1:0"
+domestic_upstreams = ["{domestic}"]
+relay_group = "auto"
+"#,
+            h2_relay_with_token("tokyo", auto_port, &pki.certificate, TOKEN),
+            h2_relay_with_token("virginia", us_port, &pki.certificate, TOKEN),
+        ),
+        None,
+        &Overrides::default(),
+    )?;
+    let spec = config.dns.as_ref().context("[dns] is configured")?;
+    // Open breakers are retried almost at once, so that recovery needs no long waits.
+    let cooldown = Duration::from_millis(20);
+    let groups = config.build_groups(&SelectorPolicy {
+        base_cooldown: cooldown,
+        max_cooldown: cooldown,
+        min_state_hold: Duration::ZERO,
+        ..SelectorPolicy::default()
+    })?;
+    let server = DnsServer::new(
+        spec.options.clone(),
+        config.build_router()?,
+        groups[&spec.relay_group].clone(),
+        None,
+    )
+    .with_groups(groups.values());
+    let listeners = DnsListeners::bind(&spec.listen).await?;
+    let dns = listeners.local_addr()?;
+    let dns_task = tokio::spawn(Arc::new(server).serve(listeners));
+
+    // Names without a rule fail with the default group, but the names of `us` do not.
+    let answer = resolve_name(dns, "unknown.example", TYPE_A).await?;
+    assert_eq!(answer, SERVFAIL);
+    let attempts = auto.accepted();
+    assert!(attempts > 0, "the default group is tried");
+    for name in ["us.example", "www.us.example"] {
+        let answer = resolve_name(dns, name, TYPE_A).await?;
+        assert_eq!(answer, (0, Some(US)), "{name}");
+    }
+    assert_eq!(auto.accepted(), attempts, "connections to the auto relay");
+    assert_eq!(taken(&us_questions), ["us.example 1", "www.us.example 1"]);
+    assert_eq!(taken(&auto_questions), Vec::<String>::new());
+
+    // The other way round: the names of `us` never move to another region.
+    auto.turn_on();
+    us.turn_off().await?;
+    let recovered = timeout(STEP, async {
+        // Every name is new, because failures are remembered for a moment.
+        for index in 0.. {
+            let name = format!("auto-{index}.example");
+            if resolve_name(dns, &name, TYPE_A).await? == (0, Some(AUTO)) {
+                break;
+            }
+            tokio::time::sleep(cooldown).await;
+        }
+        anyhow::Ok(())
+    });
+    recovered.await.context("no recovery")??;
+    taken(&auto_questions);
+    let answer = resolve_name(dns, "new.us.example", TYPE_A).await?;
+    assert_eq!(answer, SERVFAIL);
+    assert_eq!(taken(&auto_questions), Vec::<String>::new());
+    assert_eq!(taken(&us_questions), Vec::<String>::new());
+    assert_eq!(taken(&domestic_questions), Vec::<String>::new());
+
+    stop(dns_task).await;
+    for task in [
+        auto_proxy,
+        us_proxy,
+        auto_dns_task,
+        us_dns_task,
+        domestic_task,
+    ] {
+        task.abort();
+    }
+    stop(auto_task).await;
+    stop(us_task).await;
+    Ok(())
+}
+
 /// Runs the real binary with a relay that is down and one that rejects the token, and
 /// checks what `qiankui status` and the status file reveal.
 #[cfg(unix)]

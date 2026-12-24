@@ -9,8 +9,10 @@
 //!    tunnel to the relay's resolver. When the tunnel is down these queries fail; they
 //!    are never retried anywhere else.
 //!
-//! Proxied names have their own limit for concurrent queries, so a slow or dead relay never
-//! keeps local and domestic names from being resolved.
+//! Every relay group has its own tunnel. Names with a rule for a group use the tunnel of that
+//! group, and all others the one of the default group for DNS. Each tunnel has its own limit
+//! for concurrent queries, so a slow or dead relay never keeps local names, domestic names,
+//! or names of another group from being resolved.
 //!
 //! Queried names are never logged.
 
@@ -94,7 +96,7 @@ pub struct DnsOptions {
     pub cache_max_bytes: usize,
     /// Limit for concurrent queries about local and domestic names.
     pub max_direct_queries: usize,
-    /// Limit for concurrent queries about proxied names.
+    /// Limit for concurrent queries about proxied names, for each relay group.
     pub max_proxy_queries: usize,
     /// Linux `SO_MARK` for queries to plain DNS servers.
     pub outbound_mark: Option<u32>,
@@ -165,10 +167,29 @@ enum Prepared {
 type Resolution = Option<Arc<Answer>>;
 type Flights = HashMap<CacheKey, watch::Receiver<Option<Resolution>>>;
 
+/// The encrypted resolver of one relay group.
+struct ProxyResolver {
+    tunnel: DnsTunnel,
+    queries: Admission,
+}
+
+impl ProxyResolver {
+    fn new(group: Arc<RelayGroup>, options: &DnsOptions, log: Option<Arc<RingLog>>) -> Self {
+        Self {
+            tunnel: DnsTunnel::new(group, log),
+            queries: Admission::new("proxied DNS queries", options.max_proxy_queries),
+        }
+    }
+}
+
 pub struct DnsServer {
     options: DnsOptions,
     router: Router,
-    tunnel: DnsTunnel,
+    /// Indexed by the slot in [`DnsView::Proxy`]. Slot 0, the default, always exists.
+    proxies: Vec<ProxyResolver>,
+    /// The slots of the groups that can resolve names.
+    slots: HashMap<String, u16>,
+    log: Option<Arc<RingLog>>,
     cache: DnsCache,
     /// Proxied questions that the tunnel could not answer moments ago.
     failures: RecentFailures,
@@ -176,12 +197,11 @@ pub struct DnsServer {
     /// Questions being resolved. Locked before the cache, never after it.
     flights: Mutex<Flights>,
     direct_queries: Admission,
-    proxy_queries: Admission,
 }
 
 impl DnsServer {
     /// Creates a server that takes its domain rules from `router` and resolves proxied
-    /// names through `group`.
+    /// names through `group`. See [`Self::with_groups`] for rules that name other groups.
     pub fn new(
         options: DnsOptions,
         router: Router,
@@ -192,13 +212,37 @@ impl DnsServer {
             cache: DnsCache::new(options.cache_max_entries, options.cache_max_bytes),
             failures: RecentFailures::new(),
             direct_queries: Admission::new("direct DNS queries", options.max_direct_queries),
-            proxy_queries: Admission::new("proxied DNS queries", options.max_proxy_queries),
+            slots: HashMap::from([(group.name().to_owned(), 0)]),
+            proxies: vec![ProxyResolver::new(group, &options, log.clone())],
             options,
             router,
-            tunnel: DnsTunnel::new(group, log),
+            log,
             ip_map: Arc::default(),
             flights: Mutex::default(),
         }
+    }
+
+    /// Resolves names whose domain rule selects one of `groups` through that group. Groups
+    /// without an `h2-stream` member cannot carry DNS; their names use the default group.
+    pub fn with_groups<'a>(
+        mut self,
+        groups: impl IntoIterator<Item = &'a Arc<RelayGroup>>,
+    ) -> Self {
+        for group in groups {
+            if !group.supports_dns() || self.slots.contains_key(group.name()) {
+                continue;
+            }
+            let Ok(slot) = u16::try_from(self.proxies.len()) else {
+                break;
+            };
+            self.slots.insert(group.name().to_owned(), slot);
+            self.proxies.push(ProxyResolver::new(
+                group.clone(),
+                &self.options,
+                self.log.clone(),
+            ));
+        }
+        self
     }
 
     /// The names behind recently resolved addresses.
@@ -234,11 +278,16 @@ impl DnsServer {
         let table = self.router.snapshot();
         let action = DomainName::parse(&question.name)
             .ok()
-            .and_then(|name| table.domains().lookup(&name).cloned());
+            .and_then(|name| table.domains().lookup(&name));
         match action {
             Some(RouteAction::Reject) => Dispatch::NoSuchName,
             Some(RouteAction::Direct) => Dispatch::Forward(DnsView::Domestic),
             Some(RouteAction::Group(_)) | None => {
+                let slot = match action {
+                    // The name is empty if the rule selects the default group.
+                    Some(RouteAction::Group(name)) => self.slots.get(name).copied(),
+                    _ => None,
+                };
                 let filtered = match question.qtype {
                     wire::TYPE_AAAA => self.options.filter_aaaa_for_proxy,
                     wire::TYPE_HTTPS | wire::TYPE_SVCB => self.options.filter_https_rr_for_proxy,
@@ -251,7 +300,7 @@ impl DnsServer {
                 if filtered {
                     Dispatch::NoData
                 } else {
-                    Dispatch::Forward(DnsView::Proxy)
+                    Dispatch::Forward(DnsView::Proxy(slot.unwrap_or(0)))
                 }
             }
         }
@@ -340,8 +389,12 @@ impl DnsServer {
     fn admission(&self, view: DnsView) -> &Admission {
         match view {
             DnsView::Local | DnsView::Domestic => &self.direct_queries,
-            DnsView::Proxy => &self.proxy_queries,
+            DnsView::Proxy(slot) => &self.proxy(slot).queries,
         }
+    }
+
+    fn proxy(&self, slot: u16) -> &ProxyResolver {
+        &self.proxies[usize::from(slot)]
     }
 
     fn flights(&self) -> MutexGuard<'_, Flights> {
@@ -384,7 +437,7 @@ impl DnsServer {
                 });
                 match &resolution {
                     Some(answer) => self.cache.insert(key.clone(), answer.clone()),
-                    None if view == DnsView::Proxy => self.failures.insert(key.clone()),
+                    None if matches!(view, DnsView::Proxy(_)) => self.failures.insert(key.clone()),
                     None => {}
                 }
                 let _ = sender.send(Some(resolution.clone()));
@@ -407,7 +460,7 @@ impl DnsServer {
                 self.query_plain(&self.options.domestic_upstreams, query)
                     .await
             }
-            DnsView::Proxy => self.tunnel.resolve(query).await.ok(),
+            DnsView::Proxy(slot) => self.proxy(slot).tunnel.resolve(query).await.ok(),
         }
     }
 
@@ -493,9 +546,12 @@ impl DnsServer {
     async fn serve_tcp(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         let mut tasks = JoinSet::new();
         let mut backoff = AcceptBackoff::new();
-        // More than both query limits together, so that clients waiting for proxied names
+        // More than all query limits together, so that clients waiting for proxied names
         // leave room for others.
-        let queries = self.direct_queries.capacity() + self.proxy_queries.capacity();
+        let limits = [&self.direct_queries]
+            .into_iter()
+            .chain(self.proxies.iter().map(|proxy| &proxy.queries));
+        let queries = limits.fold(0, |sum: usize, limit| sum.saturating_add(limit.capacity()));
         let connections = Admission::new("DNS connections", queries.saturating_mul(2));
         loop {
             while tasks.try_join_next().is_some() {}
@@ -634,7 +690,7 @@ mod tests {
         auth::Token,
         routing::{DomainRuleSet, RoutingTable},
         selector::{GroupFailurePolicy, SelectorPolicy},
-        transport::{H2StreamOptions, H2StreamTransport},
+        transport::{Carrier, H2StreamOptions, H2StreamTransport, HttpConnectTransport},
     };
 
     struct Upstream {
@@ -847,7 +903,7 @@ mod tests {
             streams.push(stream);
         }
         timeout(QUICK, async {
-            while server.proxy_queries.available() > 0 {
+            while server.proxies[0].queries.available() > 0 {
                 sleep(Duration::from_millis(1)).await;
             }
         })
@@ -882,8 +938,64 @@ mod tests {
         assert_eq!(rcode(&response.unwrap().unwrap()), RCODE_NOERROR);
         timeout(QUICK, probe(listen)).await.unwrap().unwrap();
         assert!(started.elapsed() < QUICK);
-        assert_eq!(server.proxy_queries.available(), 0, "still stalled");
+        assert_eq!(server.proxies[0].queries.available(), 0, "still stalled");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn every_group_has_its_own_view_and_limit() {
+        let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let token = || Token::parse("a-test-token-longer-than-16-bytes").unwrap();
+        let group = |name: &str, carrier: Carrier| {
+            let members = vec![("only".to_owned(), carrier)];
+            let (policy, on_failure) = (SelectorPolicy::default(), GroupFailurePolicy::Reject);
+            Arc::new(RelayGroup::new(name, members, policy, on_failure).unwrap())
+        };
+        let endpoint = "https://127.0.0.1:9";
+        let h2 = H2StreamTransport::from_options(H2StreamOptions::new(endpoint, token())).unwrap();
+        let h1 = HttpConnectTransport::new(endpoint, token(), None, false, Duration::from_secs(1));
+        let groups = [
+            group("main", h2.clone().into()),
+            group("other", h2.into()),
+            group("legacy", h1.unwrap().into()),
+        ];
+        let server = server(nowhere, vec![nowhere]).with_groups(&groups);
+        assert_eq!(server.proxies.len(), 2, "main is the default already");
+
+        let mut rules = DomainRuleSet::builder();
+        for (name, action) in [
+            ("other.example", RouteAction::Group("other".into())),
+            ("main.example", RouteAction::Group("main".into())),
+            ("legacy.example", RouteAction::Group("legacy".into())),
+            ("default.example", RouteAction::default_group()),
+        ] {
+            rules.add(name, &action).unwrap();
+        }
+        server
+            .router
+            .reload(RoutingTable::new("main").with_domains(rules.build()));
+        for (name, slot) in [
+            ("www.other.example", 1),
+            ("main.example", 0),
+            ("legacy.example", 0),
+            ("default.example", 0),
+            ("unknown.example", 0),
+        ] {
+            let query = Query::parse(&query_bytes(7, name, TYPE_A)).unwrap();
+            assert_eq!(
+                server.dispatch(&query.question),
+                Dispatch::Forward(DnsView::Proxy(slot)),
+                "{name}"
+            );
+        }
+
+        // Questions stuck on one group take no slots from another.
+        let stuck: Vec<_> = (0..DEFAULT_PROXY_QUERIES)
+            .map(|_| server.admission(DnsView::Proxy(0)).try_acquire().unwrap())
+            .collect();
+        assert!(server.admission(DnsView::Proxy(0)).try_acquire().is_err());
+        assert!(server.admission(DnsView::Proxy(1)).try_acquire().is_ok());
+        drop(stuck);
     }
 
     #[tokio::test]

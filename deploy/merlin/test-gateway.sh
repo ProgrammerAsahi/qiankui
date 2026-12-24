@@ -40,10 +40,16 @@ echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 # The gateway reads this file after it has set PATH.
 cat >"$work/conf" <<CONF
 record() { echo "\$*" >>"$work/calls"; }
-iptables() { record iptables "\$@"; }
+iptables() {
+    record iptables "\$@"
+    case "\$*" in
+        *REDIRECT*) [ ! -e "$work/no-redirect" ] ;;
+    esac
+}
 ipset() {
     case \$1 in
-        list | test) return 1 ;;
+        list) return 1 ;;
+        test) [ -e "$work/alive" ]; return ;;
         *restore) cat >/dev/null ;;
     esac
     record ipset "\$@"
@@ -101,25 +107,77 @@ expect_success apply
 check "an empty port list intercepts every port" \
     "-t nat -A QIANKUI_TCP -p tcp -j REDIRECT --to-ports 7892" \
     "$(rules 'A QIANKUI_TCP .*REDIRECT')"
+ports_15=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+ranges_15=1:2,3:4,5:6,7:8,9:10,11:12,13:14,15
+for tcp_dports in 443 80,443,8000:8100 0:65535 "$ports_15" "$ranges_15"; do
+    expect_success apply
+    check "port list \"$tcp_dports\" is used as it is" 1 \
+        "$(rules "--dports $tcp_dports -j REDIRECT" | grep -c .)"
+done
+for tcp_dports in "$ports_15,16" "$ranges_15,16" "1:2,$ranges_15"; do
+    expect_failure apply
+    check "port list \"$tcp_dports\" is too long" 1 "$(grep -c 'accepts 15' "$work/output")"
+    check "port list \"$tcp_dports\" changes nothing" "" "$(cat "$work/calls")"
+done
+for tcp_dports in 80,443, ,80 80,,443 , : 80: :80 1:2:3 100:80 65536 99999999999999999999 \
+    0443 '80, 443' 80-90 http; do
+    expect_failure apply
+    check "port list \"$tcp_dports\" is malformed" 1 \
+        "$(grep -c 'must look like' "$work/output")"
+    check "port list \"$tcp_dports\" changes nothing" "" "$(cat "$work/calls")"
+done
 unset tcp_dports
+
+# strict_verdict <protocol>: the target of the first rule in the recorded strict chain that
+# matches a packet from 192.168.50.20 to a foreign address. The switch counts as armed.
+strict_verdict() {
+    rules '-A QIANKUI_STRICT_NEW ' | awk -v protocol="$1" '
+        {
+            matches = 1
+            for (i = 1; i < NF; i++) {
+                if ($i == "--match-set") matches = matches && $(i + 1) == "qiankui_alive"
+                if ($i == "-s") matches = matches && $(i + 1) == "192.168.50.20"
+                if ($i == "-p") matches = matches && $(i + 1) == protocol
+                if ($i == "-j") target = $(i + 1)
+            }
+            if (matches) { print target; found = 1; exit }
+        }
+        END { if (!found) print "RETURN" }'
+}
 
 strict_src='192.168.50.20 192.168.50.64/27'
 expect_success apply
-check "the strict chain refuses only what is neither intercepted nor direct" \
+check "the strict chain refuses everything but bypassed and domestic addresses" \
     "-t filter -N QIANKUI_STRICT_NEW
--t filter -A QIANKUI_STRICT_NEW -m set --match-set qiankui_alive dst -j RETURN
 -t filter -A QIANKUI_STRICT_NEW -m set --match-set qiankui_bypass dst -j RETURN
 -t filter -A QIANKUI_STRICT_NEW -m set --match-set qiankui_cn dst -j RETURN
 -t filter -A QIANKUI_STRICT_NEW -s 192.168.50.20 -p tcp -j REJECT --reject-with tcp-reset
--t filter -A QIANKUI_STRICT_NEW -s 192.168.50.20 -p udp -j REJECT --reject-with icmp-port-unreachable
+-t filter -A QIANKUI_STRICT_NEW -s 192.168.50.20 -j REJECT --reject-with icmp-port-unreachable
 -t filter -A QIANKUI_STRICT_NEW -s 192.168.50.64/27 -p tcp -j REJECT --reject-with tcp-reset
--t filter -A QIANKUI_STRICT_NEW -s 192.168.50.64/27 -p udp -j REJECT --reject-with icmp-port-unreachable
+-t filter -A QIANKUI_STRICT_NEW -s 192.168.50.64/27 -j REJECT --reject-with icmp-port-unreachable
 -t filter -I FORWARD -i br0 -j QIANKUI_STRICT_NEW
 -t filter -E QIANKUI_STRICT_NEW QIANKUI_STRICT" \
     "$(rules '-[NAIE] .*QIANKUI_STRICT')"
 check "the new chain is in place before the old one goes" \
     "-t filter -I FORWARD -i br0 -j QIANKUI_STRICT_NEW -t filter -F QIANKUI_STRICT" \
     "$(rules '-I FORWARD .*STRICT\|-F QIANKUI_STRICT$' | tr '\n' ' ' | sed 's/ $//')"
+
+# A heartbeat only shows that the client runs, so it must not open the strict chain.
+: >"$work/alive"
+expect_success apply
+for protocol in tcp udp icmp; do
+    check "strict devices cannot forward $protocol while the switch is armed" REJECT \
+        "$(strict_verdict "$protocol")"
+done
+: >"$work/no-redirect"
+expect_failure apply
+check "a failed apply names the guarantee" 1 \
+    "$(grep -c 'QK_STRICT_SRC cannot reach foreign addresses' "$work/output")"
+check "a failed apply still refuses strict devices" REJECT "$(strict_verdict tcp)"
+check "a failed apply leaves the strict chain in place" \
+    "-t filter -E QIANKUI_STRICT_NEW QIANKUI_STRICT" "$(rules STRICT | tail -n 1)"
+rm -f "$work/alive" "$work/no-redirect"
+
 for strict_src in fd00::1 192.168.50 'nonsense 192.168.50.20' 0.0.0.0/0; do
     expect_failure apply
     check "strict source \"$strict_src\" changes no rule" "" "$(rules '-[NAIDFXE] ')"

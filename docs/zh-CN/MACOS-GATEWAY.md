@@ -95,7 +95,7 @@ curl --proxy socks5h://192.168.50.2:1080 https://example.com
 
 ## 5. 分流 DNS
 
-DNS 服务把国内列表中的域名发给 `domestic_upstreams`，把本地域名发给 `local_upstream`，其余全部经加密隧道解析。中继不可用时，这部分域名会解析失败，绝不会泄露给其他解析器。
+DNS 服务把国内列表中的域名发给 `domestic_upstreams`，把本地域名发给 `local_upstream`，其余全部经加密隧道解析。所用的隧道属于 `[dns] relay_group`；如果有 `domain` 规则把域名指向另一个含 `h2-stream` 中继的组，则使用该组的隧道。中继不可用时，这部分域名会解析失败，绝不会泄露给其他解析器。
 
 DNS 只负责解析，不承载流量：设备若只用这台 Mac 做 DNS 而没有设置 SOCKS5，连接仍然是直连。使用 `socks5h` 的应用则完全不需要这个 DNS 服务。
 

@@ -23,7 +23,7 @@ sh deploy/merlin/probe-m0.sh /tmp/qiankui-router-aarch64-unknown-linux-musl
 ```
 
 重点核对以下能力矩阵：
-- 静态二进制执行情况（`aarch64-unknown-linux-musl` 与用户态 ABI 兼容）。
+- 静态二进制能否执行（`aarch64-unknown-linux-musl`，以及只有 32 位用户态的机型所需的 `armv7`）。
 - `iptables` `REDIRECT` / `TPROXY` 及 `ipset` `timeout`、`swap` 支持情况。
 - 加上 `--active` 时（会创建并删除一个临时集合）：`ipset -exist add ... timeout` 能否为已有条目续期。心跳依赖这一点。
 - `awk` 能否正确处理 32 位整数，`update-rules.sh` 依赖这一点。
@@ -35,13 +35,13 @@ sh deploy/merlin/probe-m0.sh /tmp/qiankui-router-aarch64-unknown-linux-musl
 
 ## 3. 构建精简路由器二进制
 
-构建时关闭桌面自更新模块，并启用 `router` 特性（该特性会在编译与校验期硬禁用 `--insecure` 和 `on_failure = "direct"`）：
+构建时关闭桌面自更新模块，并启用 `router` 特性。启用该特性的构建在启动时会拒绝 `--insecure`、`insecure = true` 与 `on_failure = "direct"`：
 
 ```sh
 cargo build --release --locked --no-default-features --features router --bin qiankui
 ```
 
-每个 GitHub Release 也会自动附带静态链接的 `qiankui-router-x86_64-unknown-linux-musl` 与 `qiankui-router-aarch64-unknown-linux-musl` 成品包。
+每个 GitHub Release 也会自动附带静态链接的 `qiankui-router-x86_64-unknown-linux-musl` 与 `qiankui-router-aarch64-unknown-linux-musl` 二进制。安装前请先[验证带签名的哈希列表](RELEASE.md#linux-路由器二进制)。
 
 ## 4. 路由器完整配置示例
 
@@ -52,20 +52,27 @@ cargo build --release --locked --no-default-features --features router --bin qia
 | `qiankui-merlin.sh` | 防火墙规则、进程管理与升级 |
 | `qiankui.conf` | 可选，覆盖脚本默认值（`QK_*` shell 变量） |
 | `config.toml` | `qiankui` 自身的配置（见下） |
-| `domestic-cidrs.txt` | 国内 IPv4 网段，脚本与 `qiankui` 共用 |
-| `domestic-domains.txt` | 国内域名 |
+| `*.token` | 各中继的 Token（`token_file`），只允许所有者读取（权限 `0600`） |
+| `azure-ca.pem` | 中继的私有 CA（`ca`），没有则不需要 |
+| `update-rules.sh` | 用公开或本地列表生成下面两个规则文件 |
+| `rules/direct-cidrs.txt` | 国内 IPv4 网段，脚本与 `qiankui` 共用 |
+| `rules/direct-domains.txt` | 国内域名 |
 | `slot-a/`、`slot-b/`、`current` | 二进制与当前槽位名，由脚本维护 |
 
-`qiankui.conf` 至少要写明中继地址。下面其他各项的值就是默认值，其中 `QK_TCP_PORT` 与 `QK_DNS_PORT` 必须与 `config.toml` 里的 `listen` 一致：
+`qiankui.conf` 至少要写明中继地址与国内网段文件。下面其他各项的值就是默认值，其中 `QK_TCP_PORT` 与 `QK_DNS_PORT` 必须与 `config.toml` 里的 `listen` 一致：
 
 ```sh
 QK_RELAY_IPS="203.0.113.10 203.0.113.20"  # 所有中继的 IPv4 地址
+QK_CN_FILE=/jffs/addons/qiankui/rules/direct-cidrs.txt  # 与 direct_cidr_file 相同
 QK_MODE=redirect                          # 透明入站的 kind
 QK_TCP_PORT=7892                          # 透明入站的端口
 QK_DNS_PORT=5354                          # [dns] listen 的端口
 QK_TCP_DPORTS=80,443                      # 送往中继的目标端口
-QK_STRICT_SRC=""                          # 绝不允许回落直连的设备
+QK_STRICT_SRC=""                          # 绝不允许直连境外的设备
+QK_COMMIT_SECS=300                        # 确认升级的时限（秒）
 ```
+
+首次 `apply` 和首次启动之前，请先创建 Token 与 CA 文件，并用 [`update-rules.sh`](#5-运维规则热重载与-ab-双槽安全升级) 生成规则文件；缺少它们时两者都会失败。
 
 `config.toml`（带注释的版本见 [`deploy/examples/router-merlin.toml`](../../deploy/examples/router-merlin.toml)）：
 
@@ -117,7 +124,7 @@ members = ["jp-vps", "jp-azure"]
 on_failure = "reject"
 
 [[groups]]
-name = "us-exit"
+name = "us"
 members = ["us-vps"]
 on_failure = "reject"
 
@@ -133,15 +140,15 @@ sniff_timeout_ms = 200
 name = "us-socks"
 kind = "socks5"
 listen = "192.168.50.1:1081"
-group = "us-exit"
+group = "us"
 
 [routing]
-direct_cidr_file = "/jffs/addons/qiankui/domestic-cidrs.txt"
-direct_domain_file = "/jffs/addons/qiankui/domestic-domains.txt"
+direct_cidr_file = "/jffs/addons/qiankui/rules/direct-cidrs.txt"
+direct_domain_file = "/jffs/addons/qiankui/rules/direct-domains.txt"
 
 [[routing.rules]]
 source_cidr = "192.168.50.200/32"
-action = "group:us-exit"
+action = "group:us"
 
 [dns]
 listen = "0.0.0.0:5354"
@@ -163,6 +170,12 @@ recover_threshold = 12
 heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 ```
 
+### 域名由哪些中继解析
+
+没有命中直连规则的域名，会经加密隧道由中继一侧的解析器解析。如果某个域名有指向中继组的 `domain` 规则，例如 `action = "group:us"`，它就通过**该组**解析，因此解析结果与连接的出口区域一致，也不依赖其他组。该组故障时，这个域名会解析失败，绝不会改用其他组或其他解析器。
+
+其余域名都通过 `[dns] relay_group` 解析。这也包括两种情况：由 `source_cidr` 指定中继组的设备所查询的域名；规则指向的组没有 `h2-stream` 中继的域名，因为只有这种中继能承载 DNS 查询。`qiankui check` 会对这样的组给出警告。
+
 > **接收局域网流量时绝不能监听 `127.0.0.1`。** `REDIRECT` 会把目的地址改写成数据包进入的接口（`br0`）的地址，而不是回环地址，因此只监听回环的服务收不到任何局域网查询。只要存在 `redirect` 或 `tproxy` 入站，而 `[dns] listen` 是回环地址（包括默认值 `127.0.0.1:5354`），`qiankui` 就会拒绝启动。请改用 `0.0.0.0:5354`，或路由器的局域网地址，例如 `192.168.50.1:5354`。使用 `0.0.0.0` 时，请确认防火墙会丢弃来自 WAN 的主动连接（梅林固件默认如此）。
 
 > **SOCKS5 入站请绑定局域网地址，绝不要绑定 `0.0.0.0`。** 它没有认证，任何能访问该端口的人都能使用你的中继。`192.168.50.1` 代表路由器的局域网地址；如果没有局域网设备需要它，请改用 `127.0.0.1`。
@@ -171,7 +184,7 @@ heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 
 `QK_TCP_DPORTS` 列出送往中继的 TCP 目标端口，默认为 `80,443`。它**必须是每个中继 `--ports` 的子集**，后者默认同样是 `80,443`。中继会拒绝其他端口，这样的连接会直接失败，而不会改走直连。
 
-其他端口（如 SSH、IMAPS、推送通知）的连接一律直连。若要让更多端口走中继，请先在**每个**中继上扩充 `--ports`，再设置 `QK_TCP_DPORTS`（用逗号分隔，范围写作 `8000:8100`），然后执行 `apply`。显式设为空（`QK_TCP_DPORTS=""`）会拦截所有端口，要求中继放行全部端口。
+其他端口（如 SSH、IMAPS、推送通知）的连接一律直连；对[严格设备](#绝不允许直连境外的设备)则一律拒绝。若要让更多端口走中继，请先在**每个**中继上扩充 `--ports`，再设置 `QK_TCP_DPORTS`（用逗号分隔，范围写作 `8000:8100`），然后执行 `apply`。`iptables` 最多接受 15 个端口，一个范围算两个；列表过长或格式错误时，脚本会在改动任何规则之前拒绝。显式设为空（`QK_TCP_DPORTS=""`）会拦截所有端口，要求中继放行全部端口。
 
 ### 连接数上限与内存
 
@@ -217,20 +230,20 @@ heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 
 在此之前，访问需要代理的目标时，新连接会失败。中继故障后的延迟是有意为之，避免短暂抖动让全屋出口来回切换。恢复走中继需要连续 `recover_threshold` 轮成功，按上面的值约为一分钟。
 
-### 绝不允许回落直连的设备
+### 绝不允许直连境外的设备
 
-回落直连意味着，固定区域的设备（例如上文规则中走 `us-exit` 的 `192.168.50.200`）在拦截关闭期间会**用你的宽带 IP 直接访问**境外网站。如果不能接受，请在 `qiankui.conf` 中列出该设备，然后执行 `apply`：
+回落直连意味着，固定区域的设备（例如上文规则中走 `us` 的 `192.168.50.200`）在拦截关闭期间会**用你的宽带 IP 直接访问**境外网站；未拦截的端口则任何时候都是如此。如果不能接受，请在 `qiankui.conf` 中列出该设备，然后执行 `apply`：
 
 ```sh
 QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
 ```
 
-在 `qiankui_alive` 未生效期间（客户端停止、重启、升级，或中继故障），这些来源发往境外地址的 TCP 与 UDP 转发流量会被拒绝。国内、私网与中继地址仍可访问，其他设备照常回落直连。请注意它的边界：
+此后，除国内、私网与中继地址外，路由器会拒绝转发这些来源的**一切**流量，而且**任何时候都如此**，无论 `qiankui_alive` 是否生效。被拦截的连接在本地代理终结，不经过转发，因此这些设备只能通过本地代理访问境外目标。防护装好之后，再次执行 `apply` 期间以及 `apply` 失败时也同样有效。其他设备照常回落直连。请注意它的影响与边界：
 
-- 这道防护只在**拦截关闭期间**起作用。拦截开启时，这些设备同样适用普通规则：`QK_TCP_DPORTS` 以外的 TCP 端口，以及 443 以外的 UDP 端口，仍然直连。
-- 开关跟随 `[health]` 所指的中继组，而不是设备自己的组。因此该组故障时，即使设备自己的中继正常，它也会断网。只有设备自己的组故障时，则由 `on_failure = "reject"` 让连接失败。
-- 这些设备的 DNS 查询仍会回落到 `dnsmasq` 及其 ISP 上游。
-- 开机后首次 `apply` 之前、固件重启防火墙到 `firewall-start` 中的 `apply` 执行之前，以及 `remove` 之后，这道防护都不存在。它也不覆盖 IPv6。
+- 在这些设备上，`QK_TCP_DPORTS` 以外的 TCP 端口和所有境外 UDP 都无法使用，包括语音通话、游戏与 NTP。从公网到这些设备的端口转发也无法使用，因为发往境外地址的应答会被拒绝。
+- 开关跟随 `[health]` 所指的中继组，而不是设备自己的组。因此该组故障时，即使设备自己的中继正常，它也无法访问境外网站。只有设备自己的组故障时，则由 `on_failure = "reject"` 让连接失败。
+- 这些设备发给路由器的 DNS 查询仍会回落到 `dnsmasq` 及其 ISP 上游。
+- 开机后首次成功 `apply` 之前、固件重启防火墙到 `firewall-start` 中的 `apply` 执行之前，以及 `remove` 之后，这道防护都不存在。它也不覆盖 IPv6。
 - 规则按地址匹配，请为设备分配固定的 DHCP 地址。
 
 ### 局域网 IPv6
@@ -244,7 +257,7 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
 
 ## 5. 运维、规则热重载与 A/B 双槽安全升级
 
-1. **挂载梅林防火墙钩子**：在 `/jffs/scripts/nat-start`、`/jffs/scripts/firewall-start` 与 `/jffs/scripts/wan-event` 中调用 `/jffs/addons/qiankui/qiankui-merlin.sh apply`。重复执行是安全的：脚本先加锁，然后只清空并重建自己的专用链（`QIANKUI_*`）以及指向它们的跳转规则；固件自带的链与规则不会被清空或修改，重建的瞬间流量保持直连。
+1. **挂载梅林防火墙钩子**：在 `/jffs/scripts/nat-start`、`/jffs/scripts/firewall-start` 与 `/jffs/scripts/wan-event` 中调用 `/jffs/addons/qiankui/qiankui-merlin.sh apply`。重复执行是安全的：脚本先加锁，然后只清空并重建自己的专用链（`QIANKUI_*`）以及指向它们的跳转规则；固件自带的链与规则不会被清空或修改，重建的瞬间流量保持直连，但 `QK_STRICT_SRC` 的境外流量始终被拒绝。
 2. **安装并启动**：首次执行 `upgrade` 会安装二进制并启动服务。在 `/jffs/scripts/services-start` 中调用 `start` 即可开机自启，并请在同一处加上看门狗：
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-router-aarch64-unknown-linux-musl
@@ -272,15 +285,16 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
      --cidrs-url https://ftp.apnic.net/stats/apnic/delegated-apnic-latest &&
      /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
-   防火墙与 `qiankui` 必须使用同一份文件：在 `qiankui.conf` 中设置 `QK_CN_FILE=/jffs/addons/qiankui/rules/direct-cidrs.txt`，并把 `config.toml` 中的 `direct_cidr_file` 与 `direct_domain_file` 指向新文件。`reload` 会同时更新两者；`--pid-file` 选项只通知 `qiankui`。加上 `--dry-run` 可先检查来源。如需定期更新，请在 `/jffs/scripts/services-start` 中用 `cru a` 添加该命令。
+   防火墙与 `qiankui` 必须使用同一份网段列表，因此 `qiankui.conf` 中的 `QK_CN_FILE` 与 `config.toml` 中的 `direct_cidr_file` 必须指向同一个文件，如上文示例。首次安装之前，请单独运行该命令，不带 `reload`。`reload` 会同时更新两者；`--pid-file` 选项只通知 `qiankui`。加上 `--dry-run` 可先检查来源。如需定期更新，请在 `/jffs/scripts/services-start` 中用 `cru a` 添加该命令。
 6. **A/B 双槽升级与确认式提交**：
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # 验证连通后在回滚倒计时内确认：
    /jffs/addons/qiankui/qiankui-merlin.sh commit
-   # 若异常可立即手动回退（未确认也会在倒计时结束后自动回滚）：
+   # 若异常可立即手动回退：
    /jffs/addons/qiankui/qiankui-merlin.sh rollback
    ```
+   如果没有在 `QK_COMMIT_SECS`（默认 300 秒）内执行 `commit`，会自动恢复之前的二进制。
 
 ## 6. 虚拟路由器故障注入演练
 

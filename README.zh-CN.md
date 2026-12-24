@@ -15,11 +15,11 @@
 ## 架构
 
 ```text
-本地应用
-  | SOCKS5
+本地应用或局域网设备
+  | SOCKS5，或由 Linux 路由器透明拦截
   v
-qiankui                         运行在本地设备
-  | TLS 1.3 + HTTP CONNECT
+qiankui                         运行在电脑或路由器
+  | TLS 1.3：h2-stream（HTTP/2 多路复用）或 h1-connect（HTTP/1.1 CONNECT）
   v
 qiankui-relay                   运行在 Azure Container Apps 或自有服务器
   | TCP
@@ -29,17 +29,30 @@ qiankui-relay                   运行在 Azure Container Apps 或自有服务�
 
 客户端只需 `qiankui`，服务器只需 `qiankui-relay`。两个二进制程序在运行时均不依赖 Cargo 或 Rust 工具链。
 
-当前客户端是应用级 SOCKS5 代理，而非全局或智能分流代理。请为需要走代理的应用配置 `127.0.0.1:1080`；未配置该代理的应用继续走默认网络。
+客户端有两种用法：
+
+- **桌面 SOCKS5 代理**：为需要走代理的应用配置 `127.0.0.1:1080`，未配置的应用继续走默认网络。
+- **Linux 路由器透明网关**：拦截局域网设备的 TCP 连接与 DNS 查询，按地址和域名分流，国内目标保持直连，其余走中继。详见[路由器指南](docs/zh-CN/ROUTER.md)。
+
+SOCKS5 监听同样可以使用按地址和域名分流。
 
 ## 安装
 
-目前预编译客户端仅支持 Apple Silicon Mac：
+Apple Silicon Mac 可用 Homebrew 安装预编译客户端：
 
 ```sh
 brew install ProgrammerAsahi/qiankui/qiankui
 ```
 
-也可以从 [GitHub Releases](https://github.com/ProgrammerAsahi/qiankui/releases) 直接下载 `qiankui-aarch64-apple-darwin`。客户端发布包不包含服务端二进制。
+[GitHub Releases](https://github.com/ProgrammerAsahi/qiankui/releases) 提供以下预编译客户端：
+
+| 文件 | 平台 |
+| --- | --- |
+| `qiankui-aarch64-apple-darwin` | Apple Silicon Mac |
+| `qiankui-router-x86_64-unknown-linux-musl` | x86_64 Linux 路由器与主机，静态链接 |
+| `qiankui-router-aarch64-unknown-linux-musl` | ARM64 Linux 路由器与主机，静态链接 |
+
+路由器二进制没有自更新，下载后请先[校验](docs/zh-CN/RELEASE.md#linux-路由器二进制)。发布产物不包含服务端二进制。
 
 检查更新：
 
@@ -132,21 +145,30 @@ qiankui check --probe-relays
 ## 客户端选项
 
 ```text
-config init            创建或覆盖本地配置文件
+run                    启动配置中的监听（默认子命令）
+config init            创建本地配置文件
+  --token-stdin        从标准输入读取 Token
+  --force              覆盖已有的配置文件
 config show            查看配置（自动脱敏 Token）
 config path            打印配置文件路径
 check                  校验配置及其规则文件
-check --probe-relays   同时连接每个中继并验证 Token
-run                    启动 SOCKS5 监听（默认子命令）
+  --probe-relays       同时连接每个中继并验证 Token
+  --timeout-secs <n>   每个探测的时限，1 到 60 秒，默认 5
+  --json               以 JSON 输出报告
+status                 读取状态文件，显示运行中客户端的状态
 update                 验证并安装更新的签名客户端版本
 update --check         仅检查更新，不下载安装
--c, --config <toml>    指定其他配置文件路径
+-c, --config <toml>    指定其他配置文件路径，也可用 QIANKUI_CONFIG
+--status-file <path>   run 写入、status 读取的状态文件，
+                       也可用 QIANKUI_STATUS_FILE；默认不写
 --listen <host:port>   SOCKS5 监听地址，默认 127.0.0.1:1080
 --relay <https-url>    中继服务地址
 --token <secret>       Bearer Token（优先使用配置文件或 QIANKUI_TOKEN）
 --ca <pem>             私有 CA 或自签名证书路径
---insecure             关闭 TLS 证书校验（仅限本地临时调试）
+--insecure             关闭 TLS 证书校验（仅限本地临时调试），
+                       路由器版会拒绝该选项
 --connect-timeout <ms> 连接超时时间，默认 10000 毫秒
+--group <name>         只为该中继组启动一个 SOCKS5 监听
 ```
 
 ## 本地端到端测试
@@ -186,14 +208,20 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 
 `--insecure` 仅用于短时本地联调，请勿用于常规运行。
 
-## 中继部署
+## 部署
 
-潜逵不绑定特定云厂商，仓库提供两条现成部署路径：
+潜逵不绑定特定云厂商。仓库提供两种中继部署方式：
 
 - 常规 Linux 服务器 + Caddy 门面（`--h2c`）或独立 TLS systemd 服务：[部署指南](docs/zh-CN/DEPLOYMENT.md)
 - 多区域 Azure Container Apps（共享 ACR、Key Vault、托管身份与 GitHub OIDC）：[Azure 部署指南](docs/zh-CN/AZURE.md)
+
+两种把客户端用作局域网网关的方式：
+
 - Linux / 华硕梅林路由器透明代理、分流 DNS 与内核不失联方案：[路由器指南](docs/zh-CN/ROUTER.md)
 - 用常开的 Mac 作局域网网关，提供多地区 SOCKS5 与分流 DNS：[macOS 网关指南](docs/zh-CN/MACOS-GATEWAY.md)
+
+以及参考资料：
+
 - 带注释的客户端配置示例（路由器、Mac 网关、桌面端）：[`deploy/examples`](deploy/examples)
 - `v2` 线上协议规范（`h2-stream`、`cmd=TCP/DNS/PING`）：[协议规范](docs/zh-CN/PROTOCOL.md)
 
@@ -203,9 +231,20 @@ Azure 架构只构建一次中继镜像，再分发至所有已配置区域。�
 
 ```text
 --listen <host:port>   监听地址，默认 0.0.0.0:8443
---cert <pem>           TLS 证书 PEM 路径
---key <pem>            TLS 私钥 PEM 路径
---token <secret>       Bearer Token，可通过 QIANKUI_TOKEN 传入
+--cert <pem>           TLS 证书 PEM 路径，未使用 --h2c 时必填
+--key <pem>            TLS 私钥 PEM 路径，未使用 --h2c 时必填
+--h2c                  明文 HTTP/2，供本机的 TLS 反向代理（如 Caddy）使用，
+                       不能与 --cert、--key 同用
+--h2-only              拒绝 HTTP/1.1，h1-connect 客户端因此无法连接
+--path <path>          h2-stream 客户端的请求路径，默认 /qiankui/v2
+--path-file <path>     存放秘密请求路径的文件，也可用 QIANKUI_RELAY_PATH
+--auth-header <name>   h2-stream 客户端携带 Token 的请求头，
+                       默认 authorization
+--token <secret>       单个 Bearer Token，也可用 QIANKUI_TOKEN
+--credentials-file <toml>
+                       任意多个具名 Token，用来代替 --token
+--dns-upstream <ip:port>
+                       为客户端 DNS 查询服务的解析器，默认 1.1.1.1:53
 --ports <list>         允许访问的目标端口，默认 80,443
 --allow-private        允许访问私网、回环和保留地址（默认禁止）
 --connect-timeout <ms> 出站连接超时时间，默认 10000 毫秒

@@ -110,6 +110,7 @@ Notes:
 - The relay listens on the unprivileged port `8443`, so the unit needs no `CAP_NET_BIND_SERVICE`; its capability set is empty.
 - The unit sets resource protections: `MemoryHigh=256M`, `MemoryMax=512M`, `TasksMax=256`, and restart rate limiting with `StartLimitIntervalSec=60` and `StartLimitBurst=5`.
 - `--ports 80,443` limits the destination ports the relay will dial. Keep the list minimal.
+- `--dns-upstream` sets the resolver for the clients' DNS queries; see [DNS queries of the clients](#dns-queries-of-the-clients).
 - With Caddy in front, certificate renewal is handled by Caddy. There is nothing for the relay to reload.
 
 ## 5. Enable BBR on the VPS
@@ -210,6 +211,16 @@ sudo journalctl -u qiankui-relay
 ```
 
 The sample unit listens on TCP `443` and permits destination ports `80` and `443`. If you listen on `8443` instead, you can remove both `CAP_NET_BIND_SERVICE` lines from the unit file.
+
+### DNS queries of the clients
+
+Clients with a `[dns]` section, such as routers, send their DNS queries through the tunnel as authenticated DNS streams. The relay forwards them to one resolver, `1.1.1.1:53` by default. That resolver sees the names together with the address of the relay, but not the address of the client. To use another one, add `--dns-upstream` with an IP address and port to `ExecStart`, in this unit or in the one of section 4, and restart the relay:
+
+```text
+--dns-upstream 9.9.9.9:53
+```
+
+The option does not affect TCP connections: the relay resolves the destination names of those with the system resolver of its host.
 
 ### Reducing what probes can see
 

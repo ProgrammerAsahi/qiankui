@@ -95,7 +95,7 @@ With a `[routing]` section, listed domestic destinations are connected to direct
 
 ## 5. Split DNS
 
-The DNS server sends names from the domestic list to `domestic_upstreams`, local names to `local_upstream`, and everything else through the encrypted tunnel. If the relays are down, those other names fail; they never leak to another resolver.
+The DNS server sends names from the domestic list to `domestic_upstreams`, local names to `local_upstream`, and everything else through the encrypted tunnel. That is the tunnel of `[dns] relay_group`, unless a `domain` rule assigns the name to another group with an `h2-stream` relay. If the relays are down, those other names fail; they never leak to another resolver.
 
 DNS only answers names and does not move any traffic: a device that uses the Mac for DNS but not for SOCKS5 still connects directly. Applications that use `socks5h` do not need this server at all.
 

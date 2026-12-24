@@ -15,11 +15,11 @@ Highlights:
 ## Architecture
 
 ```text
-Local application
-  | SOCKS5
+Applications or LAN devices
+  | SOCKS5, or transparent interception on a Linux router
   v
-qiankui                         runs on your computer
-  | TLS 1.3 + HTTP CONNECT
+qiankui                         runs on your computer or router
+  | TLS 1.3: h2-stream (multiplexed HTTP/2) or h1-connect (HTTP/1.1 CONNECT)
   v
 qiankui-relay                   Azure Container Apps or your own server
   | TCP
@@ -27,19 +27,32 @@ qiankui-relay                   Azure Container Apps or your own server
 Destination service
 ```
 
-Only `qiankui` belongs on the client computer. Only `qiankui-relay` belongs on the server. Neither binary needs Cargo or a Rust toolchain at runtime.
+Only `qiankui` belongs on the client computer or router. Only `qiankui-relay` belongs on the server. Neither binary needs Cargo or a Rust toolchain at runtime.
 
-The current client is an application-level SOCKS5 proxy, not a global or smart-routing proxy. Configure individual applications to use `127.0.0.1:1080`; applications that do not use that SOCKS5 endpoint keep their normal network path.
+The client works in two ways:
+
+- **Desktop SOCKS5 proxy**: configure individual applications to use `127.0.0.1:1080`. Applications that do not use this endpoint keep their normal network path.
+- **Transparent gateway on a Linux router**: TCP connections and DNS queries of LAN devices are intercepted and split by address and domain, so that domestic destinations stay direct and the rest goes through the relays. See the [router guide](docs/ROUTER.md).
+
+Split routing by address and domain is also available to SOCKS5 listeners.
 
 ## Install
 
-The packaged client currently supports Apple Silicon Macs:
+On Apple Silicon Macs, install the packaged client with Homebrew:
 
 ```sh
 brew install ProgrammerAsahi/qiankui/qiankui
 ```
 
-You may also download `qiankui-aarch64-apple-darwin` from [GitHub Releases](https://github.com/ProgrammerAsahi/qiankui/releases). Server binaries are not included in the client package.
+[GitHub Releases](https://github.com/ProgrammerAsahi/qiankui/releases) contain these prebuilt clients:
+
+| File | Platform |
+| --- | --- |
+| `qiankui-aarch64-apple-darwin` | macOS on Apple Silicon |
+| `qiankui-router-x86_64-unknown-linux-musl` | Linux routers and hosts, x86_64, static |
+| `qiankui-router-aarch64-unknown-linux-musl` | Linux routers and hosts, ARM64, static |
+
+[Verify the router binaries](docs/RELEASE.md#linux-router-binaries) after downloading them; they do not update themselves. Server binaries are not part of the releases.
 
 Check for updates:
 
@@ -132,21 +145,30 @@ The default configuration file is `~/.config/qiankui/config.toml`. Qiankui creat
 ## Client Options
 
 ```text
-config init            Create or replace the local configuration
+run                    Start the configured listeners; also the default command
+config init            Create the local configuration
+  --token-stdin        Read the token from standard input
+  --force              Replace an existing configuration
 config show            Show configuration with the token redacted
 config path            Print the configuration path
 check                  Validate the configuration and its rule files
-check --probe-relays   Also connect to every relay and verify the token
-run                    Start the SOCKS5 listener; also the default command
+  --probe-relays       Also connect to every relay and verify the token
+  --timeout-secs <n>   Time limit for each probe, 1 to 60; default 5
+  --json               Print the report as JSON
+status                 Show the status of a running client from its status file
 update                 Verify and install a newer signed client release
 update --check         Check for an update without installing it
--c, --config <toml>    Use a different configuration file
+-c, --config <toml>    Use a different configuration file; or QIANKUI_CONFIG
+--status-file <path>   Status file that run writes and status reads;
+                       or QIANKUI_STATUS_FILE; none by default
 --listen <host:port>   SOCKS5 listener; default 127.0.0.1:1080
 --relay <https-url>    Relay endpoint
 --token <secret>       Bearer token; prefer the config file or QIANKUI_TOKEN
 --ca <pem>             Private CA certificate or self-signed certificate
---insecure             Disable TLS verification for local testing only
+--insecure             Disable TLS verification for local testing only;
+                       rejected by router builds
 --connect-timeout <ms> Connection timeout; default 10000
+--group <name>         Serve a single SOCKS5 listener for this relay group
 ```
 
 ## Local End-to-End Test
@@ -186,14 +208,20 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 
 `--insecure` exists only for short-lived local debugging. Do not use it for normal operation.
 
-## Relay Deployment
+## Deployment
 
-Qiankui does not depend on a specific cloud provider. The repository contains two deployment paths:
+Qiankui does not depend on a specific cloud provider. The repository contains two ways to deploy the relay:
 
 - A conventional Linux host with Caddy front-door (`--h2c`) or standalone systemd TLS: [Deployment guide](docs/DEPLOYMENT.md)
 - Multi-region Azure Container Apps with shared ACR, Key Vault, managed identities, and GitHub OIDC: [Azure guide](docs/AZURE.md)
+
+Two ways to run the client as a gateway for a LAN:
+
 - Linux / Asuswrt-Merlin transparent router gateway with split DNS and kernel fail-open: [Router guide](docs/ROUTER.md)
 - Always-on Mac as a LAN gateway with multi-region SOCKS5 and split DNS: [macOS gateway guide](docs/MACOS-GATEWAY.md)
+
+And reference material:
+
 - Commented client configurations for a router, a Mac gateway, and a desktop: [`deploy/examples`](deploy/examples)
 - Wire protocol specification (`v2` `h2-stream`, `cmd=TCP/DNS/PING`): [Protocol specification](docs/PROTOCOL.md)
 
@@ -203,9 +231,20 @@ Relay options:
 
 ```text
 --listen <host:port>   Listener; default 0.0.0.0:8443
---cert <pem>           TLS certificate
---key <pem>            TLS private key
---token <secret>       Bearer token; may come from QIANKUI_TOKEN
+--cert <pem>           TLS certificate; required without --h2c
+--key <pem>            TLS private key; required without --h2c
+--h2c                  Plaintext HTTP/2 for a local TLS reverse proxy such as Caddy;
+                       cannot be combined with --cert and --key
+--h2-only              Refuse HTTP/1.1, and with it h1-connect clients
+--path <path>          Request path of h2-stream clients; default /qiankui/v2
+--path-file <path>     File with a secret request path; or QIANKUI_RELAY_PATH
+--auth-header <name>   Header with the token of h2-stream clients;
+                       default authorization
+--token <secret>       Single bearer token; or QIANKUI_TOKEN
+--credentials-file <toml>
+                       Any number of named tokens, instead of --token
+--dns-upstream <ip:port>
+                       Resolver for DNS queries of the clients; default 1.1.1.1:53
 --ports <list>         Allowed destination ports; default 80,443
 --allow-private        Permit private, loopback, and reserved destinations
 --connect-timeout <ms> Outbound connection timeout; default 10000

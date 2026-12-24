@@ -249,6 +249,39 @@ fn an_implausible_address_list_is_only_a_warning() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn domain_rules_for_groups_without_dns_are_only_a_warning() -> anyhow::Result<()> {
+    const WARNING: &str = "group legacy has no relay with transport = \"h2-stream\"";
+    let fixture = Fixture::new()?;
+    let config = format!(
+        "{}{}\n[[groups]]\nname = \"legacy\"\nmembers = [\"old\"]\n",
+        gateway_config(),
+        relay_entry("old", "h1-connect", 9, "token_file = \"relay.token\"")
+    );
+    let rule = |matches: &str, group: &str| {
+        format!("[[routing.rules]]\n{matches}\naction = \"group:{group}\"\n")
+    };
+    let two_rules =
+        rule("domain = \"a.example\"", "legacy") + &rule("domain = \"b.example\"", "legacy");
+    for (rules, warnings) in [
+        (two_rules, 1),
+        (rule("domain = \"a.example\"", "auto"), 0),
+        // DNS queries are not routed by their source.
+        (rule("source_cidr = \"192.0.2.8/32\"", "legacy"), 0),
+    ] {
+        fixture.write_config(&format!("{config}{rules}"))?;
+        let (passed, shown) = fixture.check(&[])?;
+        assert!(passed, "{shown}");
+        assert_eq!(shown.matches(WARNING).count(), warnings, "{shown}");
+        assert_eq!(
+            shown.matches("[dns] relay_group auto").count(),
+            warnings,
+            "{shown}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn probes_verify_the_relay_and_the_token() -> anyhow::Result<()> {
     let fixture = Arc::new(Fixture::new()?);

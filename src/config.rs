@@ -660,7 +660,8 @@ impl RoutingSpec {
 #[derive(Clone, Debug)]
 pub struct DnsSpec {
     pub listen: String,
-    /// The group whose `h2-stream` relays resolve proxied names.
+    /// The group whose `h2-stream` relays resolve proxied names, except for names with a
+    /// rule for another group that has such relays itself.
     pub relay_group: String,
     pub options: DnsOptions,
 }
@@ -754,12 +755,7 @@ impl DnsSpec {
         let group = config
             .group(&self.relay_group)
             .with_context(|| format!("relay_group {} is not defined", self.relay_group))?;
-        let encrypted = group
-            .members
-            .iter()
-            .filter_map(|member| config.relay(member))
-            .any(|relay| relay.transport == TransportKind::H2Stream);
-        if !encrypted {
+        if !config.supports_dns(group) {
             bail!(
                 "relay_group {} needs at least one relay with transport = \"h2-stream\"",
                 self.relay_group
@@ -1450,6 +1446,34 @@ impl ResolvedConfig {
         self.routing
             .as_ref()
             .and_then(|routing| routing.outbound_mark)
+    }
+
+    /// Whether any relay of `group` can carry encrypted DNS.
+    fn supports_dns(&self, group: &GroupSpec) -> bool {
+        group
+            .members
+            .iter()
+            .filter_map(|member| self.relay(member))
+            .any(|relay| relay.transport == TransportKind::H2Stream)
+    }
+
+    /// The groups that domain rules send names to although none of their relays can resolve
+    /// them, in the order of the rules. Always empty without a `[dns]` section.
+    pub fn domain_groups_without_dns(&self) -> Vec<&str> {
+        let mut found = Vec::new();
+        let (Some(_), Some(routing)) = (&self.dns, &self.routing) else {
+            return found;
+        };
+        for rule in &routing.rules {
+            if let (RuleMatch::Domain(_), RouteAction::Group(name)) = (&rule.matches, &rule.action)
+                && let Some(group) = self.group(name)
+                && !self.supports_dns(group)
+                && !found.contains(&name.as_str())
+            {
+                found.push(name.as_str());
+            }
+        }
+        found
     }
 
     /// Whether any inbound or the DNS server needs a [`Router`].
@@ -3273,7 +3297,12 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
         for file in ["jp-vps.token", "jp-azure.token", "us-vps.token"] {
             fs::write(directory.path().join(file), TOKEN_A)?;
         }
-        for file in ["azure-ca.pem", "domestic-cidrs.txt", "domestic-domains.txt"] {
+        fs::create_dir(directory.path().join("rules"))?;
+        for file in [
+            "azure-ca.pem",
+            "rules/direct-cidrs.txt",
+            "rules/direct-domains.txt",
+        ] {
             fs::write(directory.path().join(file), "")?;
         }
         let config = resolve(&english.replace(BASE, base), &Overrides::default())?;
