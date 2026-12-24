@@ -118,6 +118,15 @@ qiankui config show
 qiankui config path
 ```
 
+Validate the configuration and every file it names, and optionally test the relays:
+
+```sh
+qiankui check
+qiankui check --probe-relays
+```
+
+The check also reports misspelled fields, which a normal start ignores. It exits with a non-zero status if anything is wrong, never prints tokens, and has a `--json` output for scripts.
+
 The default configuration file is `~/.config/qiankui/config.toml`. Qiankui creates the directory with mode `0700` and the file with mode `0600`. `--config` or `QIANKUI_CONFIG` selects another file. Command-line options and `QIANKUI_TOKEN` can temporarily override stored values without rewriting the file.
 
 ## Client Options
@@ -126,10 +135,12 @@ The default configuration file is `~/.config/qiankui/config.toml`. Qiankui creat
 config init            Create or replace the local configuration
 config show            Show configuration with the token redacted
 config path            Print the configuration path
+check                  Validate the configuration and its rule files
+check --probe-relays   Also connect to every relay and verify the token
 run                    Start the SOCKS5 listener; also the default command
 update                 Verify and install a newer signed client release
 update --check         Check for an update without installing it
---config <toml>        Use a different configuration file
+-c, --config <toml>    Use a different configuration file
 --listen <host:port>   SOCKS5 listener; default 127.0.0.1:1080
 --relay <https-url>    Relay endpoint
 --token <secret>       Bearer token; prefer the config file or QIANKUI_TOKEN

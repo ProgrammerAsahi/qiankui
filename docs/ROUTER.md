@@ -152,6 +152,24 @@ heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 
 > **Never listen on `127.0.0.1` for LAN traffic.** `REDIRECT` rewrites the destination to the address of the interface a packet came in on (`br0`), not to loopback, so a loopback listener would never receive a single LAN query. `qiankui` therefore refuses to start when `[dns] listen` is a loopback address (which includes the default, `127.0.0.1:5354`) and any inbound is `redirect` or `tproxy`. Use `0.0.0.0:5354` or the LAN address of the router, such as `192.168.50.1:5354`. With `0.0.0.0`, make sure that the firewall drops unsolicited WAN connections, as Asuswrt-Merlin does by default.
 
+### Check the configuration first
+
+Run `qiankui check` after every change of `config.toml`, before you apply firewall rules or restart the client:
+
+```sh
+/tmp/qiankui-router-aarch64-unknown-linux-musl check \
+  --config /jffs/addons/qiankui/config.toml --probe-relays
+# The same with the installed binary:
+/jffs/addons/qiankui/qiankui-merlin.sh check --probe-relays
+```
+
+It loads everything that a start loads, including token, CA, and rule files, and reports the size of the routing table in memory. It opens no listener, writes no file, and runs no `heartbeat_command`. The exit status is 0 only if there are no errors and every probe succeeded.
+
+- **Errors** include fields that `qiankui` does not know. A normal start ignores them, so a misspelled option would otherwise go unnoticed.
+- **Warnings** do not change the exit status: for example, a `direct_cidr_file` that does not contain well-known domestic resolvers or that contains foreign ones, or an `outbound_mark` that the current user may not set.
+- **`--probe-relays`** connects to every relay, for at most 5 seconds each (`--timeout-secs`, 1 to 60), and reports the round-trip time. `h2-ping` means that an `h2-stream` relay echoed an authenticated `PING`. `h1-auth` means that an `h1-connect` relay completed the TLS handshake and did not reject the token; no tunnel is opened.
+- **`--json`** prints the same report for scripts. Tokens never appear in any output.
+
 ### What has to work before traffic is redirected
 
 The health thread only sends a heartbeat after a round in which all of these succeeded:

@@ -7,7 +7,7 @@
 #   QK_RELAY_IPS="203.0.113.10 203.0.113.20"  # IPv4 addresses of every relay below
 #   QK_CN_FILE=/jffs/addons/qiankui/rules/direct-cidrs.txt
 #
-# The guide is docs/ROUTER.md. Check the result with: qiankui --config <file> config show
+# The guide is docs/ROUTER.md. Check the result with: qiankui check --config <file>
 
 schema_version = 2
 

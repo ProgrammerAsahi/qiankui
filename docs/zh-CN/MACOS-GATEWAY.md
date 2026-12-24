@@ -120,6 +120,7 @@ dig @192.168.50.2 -p 5354 example.com   # 或 -p 53
 ## 6. 日常运维
 
 ```sh
+sudo deploy/macos/qiankui-macos.sh check --probe-relays  # 校验 config.toml 并实测中继
 sudo deploy/macos/qiankui-macos.sh status     # launchd 任务、中继状态与近期事件
 sudo deploy/macos/qiankui-macos.sh reload     # 加载更新后的规则文件，不断开连接
 sudo deploy/macos/qiankui-macos.sh restart    # 使 config.toml 的改动生效
@@ -127,6 +128,7 @@ sudo deploy/macos/qiankui-macos.sh stop       # 停止，直到下次 start 或�
 sudo deploy/macos/qiankui-macos.sh uninstall  # 保留二进制、配置与日志
 ```
 
+- 修改 `config.toml` 后，先执行 `check` 再执行 `restart`。它还会报告拼写错误的字段（启动时会被忽略），详见[路由器指南](ROUTER.md#先检查配置)。
 - 需要更新列表时，按第 3 节运行 `update-rules.sh`，再执行 `reload`。文件损坏或条目减少超过一半时会被拒绝，客户端继续使用当前规则；结果可在 `status` 中查看。
 - 客户端崩溃或启动失败后，launchd 会在 10 秒后重新启动它，例如开机时局域网地址尚未就绪的情况。
 - 如果客户端无法持续运行，请查看 `/usr/local/var/log/qiankui/stderr.log`。

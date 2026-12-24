@@ -57,6 +57,10 @@ impl HttpConnectOptions {
     }
 }
 
+/// A `CONNECT` authority that is well-formed HTTP but that no relay can dial: port 0 does
+/// not exist, and neither does the reserved name.
+const UNDIALABLE_AUTHORITY: &str = "qiankui.invalid:0";
+
 #[derive(Clone)]
 pub struct HttpConnectTransport {
     relay_host: String,
@@ -136,8 +140,39 @@ impl HttpConnectTransport {
     ) -> Result<BoxedStream, TransportError> {
         let relay_deadline = ctx.deadline.min(Instant::now() + self.connect_timeout);
         let mut stream = BufReader::new(self.connect_tls(relay_deadline).await?);
+        let status = self
+            .request(
+                &mut stream,
+                &target.authority(),
+                relay_deadline,
+                ctx.deadline,
+                TARGET_DIAL_STAGE,
+            )
+            .await?;
+        match status {
+            200 => Ok(Box::new(stream)),
+            401 => Err(TransportError::AuthenticationRejected),
+            403 => Err(TransportError::PolicyDenied),
+            502 => Err(TransportError::TargetConnectFailed),
+            503 => Err(TransportError::RelayOverloaded),
+            504 => Err(TransportError::DeadlineExceeded {
+                stage: TARGET_DIAL_STAGE,
+            }),
+            status => Err(TransportError::UnexpectedResponse { status }),
+        }
+    }
+}
 
-        let authority = target.authority();
+impl HttpConnectTransport {
+    /// Sends an authenticated `CONNECT` request and returns the HTTP status of the answer.
+    async fn request(
+        &self,
+        stream: &mut BufReader<TlsStream<TcpStream>>,
+        authority: &str,
+        write_deadline: Instant,
+        response_deadline: Instant,
+        response_stage: &'static str,
+    ) -> Result<u16, TransportError> {
         let request = format!(
             "CONNECT {authority} HTTP/1.1\r\n\
              Host: {authority}\r\n\
@@ -145,7 +180,7 @@ impl HttpConnectTransport {
              Connection: keep-alive\r\n\r\n",
             self.token.expose()
         );
-        let written = timeout_at(relay_deadline, async {
+        let written = timeout_at(write_deadline, async {
             stream.write_all(request.as_bytes()).await?;
             stream.flush().await
         })
@@ -164,10 +199,10 @@ impl HttpConnectTransport {
             Ok(Ok(())) => {}
         }
 
-        let header = match timeout_at(ctx.deadline, read_header(&mut stream)).await {
+        let header = match timeout_at(response_deadline, read_header(stream)).await {
             Err(_) => {
                 return Err(TransportError::DeadlineExceeded {
-                    stage: TARGET_DIAL_STAGE,
+                    stage: response_stage,
                 });
             }
             Ok(Err(HeaderError::UnexpectedEof)) => {
@@ -181,21 +216,9 @@ impl HttpConnectTransport {
             Ok(Err(error)) => return Err(TransportError::ProtocolViolation(error.to_string())),
             Ok(Ok(header)) => header,
         };
-        match parse_status(&header)? {
-            200 => Ok(Box::new(stream)),
-            401 => Err(TransportError::AuthenticationRejected),
-            403 => Err(TransportError::PolicyDenied),
-            502 => Err(TransportError::TargetConnectFailed),
-            503 => Err(TransportError::RelayOverloaded),
-            504 => Err(TransportError::DeadlineExceeded {
-                stage: TARGET_DIAL_STAGE,
-            }),
-            status => Err(TransportError::UnexpectedResponse { status }),
-        }
+        parse_status(&header)
     }
-}
 
-impl HttpConnectTransport {
     /// Resolves and connects to the relay, and verifies its TLS identity.
     async fn connect_tls(&self, deadline: Instant) -> Result<TlsStream<TcpStream>, TransportError> {
         let addrs = self
@@ -217,12 +240,40 @@ impl HttpConnectTransport {
 
     /// Checks that the relay completes a TLS handshake, and returns how long it took.
     ///
-    /// The credential is not verified, because HTTP `CONNECT` has no probe request.
+    /// The credential is not verified, because HTTP `CONNECT` has no probe request; see
+    /// [`Self::verify_credential`].
     pub async fn probe(&self, ctx: &OpenContext) -> Result<Duration, TransportError> {
         let started = Instant::now();
         let deadline = ctx.deadline.min(started + self.connect_timeout);
         self.connect_tls(deadline).await?;
         Ok(started.elapsed())
+    }
+
+    /// Checks that the relay accepts the credential, without opening a tunnel, and returns
+    /// the round-trip time of the request on the established connection.
+    ///
+    /// Relays verify the credential before they look at the destination. A request for a
+    /// destination that is never valid is therefore answered with 401 for a wrong
+    /// credential and with 400 for a good one, and the relay connects to nothing.
+    pub async fn verify_credential(&self, ctx: &OpenContext) -> Result<Duration, TransportError> {
+        let deadline = ctx.deadline.min(Instant::now() + self.connect_timeout);
+        let mut stream = BufReader::new(self.connect_tls(deadline).await?);
+        let started = Instant::now();
+        let status = self
+            .request(
+                &mut stream,
+                UNDIALABLE_AUTHORITY,
+                deadline,
+                deadline,
+                "relay_response",
+            )
+            .await?;
+        match status {
+            400 => Ok(started.elapsed()),
+            401 => Err(TransportError::AuthenticationRejected),
+            503 => Err(TransportError::RelayOverloaded),
+            status => Err(TransportError::UnexpectedResponse { status }),
+        }
     }
 }
 

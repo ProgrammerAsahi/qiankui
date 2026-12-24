@@ -253,6 +253,10 @@ impl RoutingTable {
         &self.domains
     }
 
+    pub fn source_rules(&self) -> &[SourceRule] {
+        &self.source_rules
+    }
+
     pub fn relay_ips(&self) -> &[IpAddr] {
         &self.relay_ips
     }

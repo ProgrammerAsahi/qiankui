@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -18,6 +18,7 @@ use qiankui::update::{self, UpdateStatus};
 use qiankui::{
     TransportError,
     auth::Token,
+    check::{self, CheckOptions},
     config::{
         self, CURRENT_SCHEMA_VERSION, ClientConfig, HealthSpec, LOOPBACK_DNS_HINT, Overrides,
         ResolvedConfig,
@@ -43,7 +44,7 @@ use tokio::task::JoinSet;
 #[command(name = "qiankui", version, about = "Qiankui local proxy client")]
 struct Args {
     /// Path to client config file (or set QIANKUI_CONFIG)
-    #[arg(long, global = true)]
+    #[arg(short, long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 
     /// Write a runtime status snapshot to this file while running, and read it for
@@ -99,6 +100,20 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Validate the configuration and its rule files without starting anything
+    Check {
+        /// Also connect to every relay and verify its certificate and the token
+        #[arg(long)]
+        probe_relays: bool,
+
+        /// Time limit for each relay probe, from 1 to 60 seconds
+        #[arg(long, value_name = "N", default_value_t = 5)]
+        timeout_secs: u64,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the status of a running client from its status file
     Status,
     /// Check for and install signed client updates
@@ -134,6 +149,7 @@ async fn main() -> ExitCode {
     let failure = match &args.command {
         #[cfg(feature = "client-update")]
         Some(Command::Update { .. }) => "Qiankui update failed",
+        Some(Command::Check { .. }) => "Qiankui check failed",
         Some(Command::Status) => "Qiankui status unavailable",
         _ => "Qiankui failed to start",
     };
@@ -163,6 +179,30 @@ async fn dispatch(args: Args) -> anyhow::Result<()> {
         Some(Command::Config { command }) => {
             let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
             handle_config(command, &config_path, proxy)
+        }
+        Some(Command::Check {
+            probe_relays,
+            timeout_secs,
+            json,
+        }) => {
+            let config_path = config.map(Ok).unwrap_or_else(config::default_path)?;
+            let options = CheckOptions {
+                overrides: overrides(proxy, std::env::var("QIANKUI_TOKEN").ok()),
+                probe_timeout: probe_relays.then(|| Duration::from_secs(timeout_secs.clamp(1, 60))),
+            };
+            let report = check::check(&config_path, &options).await;
+            let text = if json {
+                report.to_json()
+            } else {
+                report.render()
+            };
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+                .context("could not print the report")?;
+            // Returning would wait for a system DNS lookup that outlived its probe.
+            std::process::exit(if report.is_ok() { 0 } else { 1 });
         }
         Some(Command::Status) => show_status(status_file.as_deref()),
         Some(Command::Run) | None => {
@@ -686,7 +726,12 @@ fn resolve_config_with_env(
     options: ProxyOptions,
     env_token: Option<String>,
 ) -> anyhow::Result<ResolvedConfig> {
-    let overrides = Overrides {
+    ResolvedConfig::load(path, &overrides(options, env_token))
+        .with_context(|| format!("could not load config {}", path.display()))
+}
+
+fn overrides(options: ProxyOptions, env_token: Option<String>) -> Overrides {
+    Overrides {
         relay: options.relay,
         token: options.token.or(env_token),
         listen: options.listen,
@@ -694,9 +739,7 @@ fn resolve_config_with_env(
         insecure: options.insecure,
         connect_timeout_ms: options.connect_timeout,
         group: options.group,
-    };
-    ResolvedConfig::load(path, &overrides)
-        .with_context(|| format!("could not load config {}", path.display()))
+    }
 }
 
 fn validate_transport(config: &ClientConfig) -> anyhow::Result<()> {

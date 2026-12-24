@@ -8,6 +8,8 @@
 #   stop       Stop the service until the next `start` or restart of the Mac
 #   restart    Stop and start the service, for example after a change of config.toml
 #   reload     Load changed address and domain lists without a restart (SIGHUP)
+#   check [--probe-relays]
+#              Check config.toml and its rule files; optionally test the relays as well
 #   status     Show the launchd job and the status of the client
 #
 # Every command except `status` needs sudo. An existing config.toml is never replaced.
@@ -186,6 +188,11 @@ cmd_reload() {
     say "lists are being reloaded; see \"status\" for the result"
 }
 
+cmd_check() {
+    [ -x "$BINARY" ] || die "$BINARY is missing; run: $0 install --binary <path>"
+    "$BINARY" --config "$CONFIG" check "$@"
+}
+
 cmd_status() {
     if ! is_loaded; then
         echo "Service: not loaded"
@@ -208,7 +215,7 @@ cmd_status() {
 command=${1:-}
 [ $# -eq 0 ] || shift
 case $command in
-    install | uninstall | start | stop | restart | reload | status)
+    install | uninstall | start | stop | restart | reload | check | status)
         [ "$(uname -s)" = Darwin ] || die "this script is for macOS"
         [ "$command" = status ] || require_root
         "cmd_$command" "$@"

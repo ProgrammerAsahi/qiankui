@@ -17,6 +17,7 @@
 
 - TLS 1.3（ALPN `http/1.1`），单条 TCP 代理流对应一条 TLS 连接。
 - `CONNECT <authority> HTTP/1.1` + `Authorization: Bearer <token>`。
+- 中继必须先验证凭据，再检查 `<authority>`。因此客户端可以用永远无效的目标（`qiankui.invalid:0`）测试凭据：`401` 表示凭据被拒绝，`400` 表示凭据被接受，中继不会发起任何连接。
 - 保留用于向后兼容与故障隔离对照。
 
 ### 2.2 `h2-stream`（v2 主力承载）

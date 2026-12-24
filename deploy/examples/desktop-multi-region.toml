@@ -4,7 +4,7 @@
 # and paths. Relative paths start at the directory of this file, so the tokens belong into
 # ~/.config/qiankui/jp-vps.token and so on.
 #
-# Check the result with `qiankui config show`, start `qiankui`, and test both exits:
+# Check the result with `qiankui check`, start `qiankui`, and test both exits:
 #
 #   curl --proxy socks5h://127.0.0.1:1080 https://example.com
 #   curl --proxy socks5h://127.0.0.1:1081 https://example.com

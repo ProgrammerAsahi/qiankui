@@ -10,8 +10,9 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de, forward_to_deserialize_any};
 use tokio::time::Instant;
+use toml::de::{DeTable, DeValue};
 use url::{Host, Url};
 
 use crate::{
@@ -48,8 +49,9 @@ const MIN_HEALTH_MS: u64 = 100;
 const MAX_HEALTH_INTERVAL_MS: u64 = 60_000;
 const MAX_HEALTH_TIMEOUT_MS: u64 = 30_000;
 const MAX_HEALTH_THRESHOLD: u32 = 1_000;
-/// Well-known public resolvers in mainland China and elsewhere. A reloaded address list
-/// must agree with the running one about them, or it is most likely the wrong file.
+/// Well-known public resolvers: two in mainland China, then two elsewhere. A reloaded
+/// address list must agree with the running one about them, or it is most likely the wrong
+/// file.
 const RELOAD_SENTINELS: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)),
     IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
@@ -1400,6 +1402,21 @@ impl ResolvedConfig {
         Ok(())
     }
 
+    /// Judges the direct address list of `table` by well-known resolvers, without a running
+    /// table to compare it with. A failure is only a hint: the list may be meant for another
+    /// region.
+    pub fn check_direct_cidrs(&self, table: &RoutingTable) -> anyhow::Result<()> {
+        let routing = self.routing.as_ref();
+        let Some(path) = routing.and_then(|routing| routing.direct_cidr_file.as_ref()) else {
+            return Ok(());
+        };
+        let (domestic, foreign) = RELOAD_SENTINELS.split_at(2);
+        table
+            .direct_cidrs()
+            .validate_sentinels(domestic, foreign, 1)
+            .with_context(|| format!("direct_cidr_file {}", path.display()))
+    }
+
     fn build_table(&self) -> anyhow::Result<RoutingTable> {
         let mut table = RoutingTable::new(DEFAULT_NAME)
             .with_relay_ips(self.relays.iter().flat_map(RelaySpec::fixed_ips));
@@ -1671,6 +1688,98 @@ fn parse_raw(contents: &str) -> Result<RawConfig, String> {
     // The TOML error is not chained: its rendering quotes source lines, which would
     // print a bearer token.
     toml::from_str(contents).map_err(|error| crate::auth::toml_error_location(contents, &error))
+}
+
+/// The fields that serde accepts for the struct `T`.
+fn field_names<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    /// Notes the field names a struct asks for, and then gives up.
+    struct Recorder<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> Deserializer<'de> for Recorder<'_> {
+        type Error = de::value::Error;
+
+        fn deserialize_struct<V: de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            self.deserialize_any(visitor)
+        }
+
+        fn deserialize_any<V: de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("there is no value"))
+        }
+
+        forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum
+            identifier ignored_any
+        }
+    }
+
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Recorder(&mut fields));
+    fields
+}
+
+/// Finds the fields that loading a config silently ignores, such as misspelled ones, and
+/// describes each with its line. Values are never quoted.
+pub fn unknown_fields(contents: &str) -> anyhow::Result<Vec<String>> {
+    let document = DeTable::parse(contents)
+        .map_err(|error| anyhow::anyhow!(crate::auth::toml_error_location(contents, &error)))?;
+    let root = document.get_ref();
+    let mut sections = vec![(root, "at the top level", field_names::<RawConfig>())];
+    for (key, section, known) in [
+        ("relays", "in [[relays]]", field_names::<RawRelay>()),
+        ("groups", "in [[groups]]", field_names::<RawGroup>()),
+        ("inbounds", "in [[inbounds]]", field_names::<RawInbound>()),
+        ("routing", "in [routing]", field_names::<RawRouting>()),
+        ("dns", "in [dns]", field_names::<RawDns>()),
+        ("health", "in [health]", field_names::<RawHealth>()),
+    ] {
+        sections.extend(tables(root, key).map(|table| (table, section, known)));
+    }
+    for routing in tables(root, "routing") {
+        let known = field_names::<RawRule>();
+        sections
+            .extend(tables(routing, "rules").map(|table| (table, "in [[routing.rules]]", known)));
+    }
+
+    let mut found: Vec<_> = sections
+        .into_iter()
+        .flat_map(|(table, section, known)| {
+            table
+                .keys()
+                .filter(|key| !known.contains(&key.get_ref().as_ref()))
+                .map(move |key| (key.span().start, key.get_ref(), section))
+        })
+        .collect();
+    found.sort_unstable();
+    Ok(found
+        .into_iter()
+        .map(|(offset, key, section)| {
+            let line = contents[..offset].matches('\n').count() + 1;
+            format!(
+                "line {line}: unknown field `{}` {section}",
+                key.escape_debug()
+            )
+        })
+        .collect())
+}
+
+/// The table, or the tables of the array, stored under `key`.
+fn tables<'a, 'i>(table: &'a DeTable<'i>, key: &str) -> impl Iterator<Item = &'a DeTable<'i>> {
+    let value = table.get(key).map(|value| value.get_ref());
+    let values = match value {
+        Some(DeValue::Array(values)) => values.iter().map(|value| value.get_ref()).collect(),
+        value => Vec::from_iter(value),
+    };
+    values.into_iter().filter_map(|value| match value {
+        DeValue::Table(table) => Some(table),
+        _ => None,
+    })
 }
 
 fn resolve_relay(
@@ -3051,6 +3160,69 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
         Ok(())
     }
 
+    #[test]
+    fn unknown_fields_are_found_in_every_section() -> anyhow::Result<()> {
+        const SECRET: &str = "a-secret-value-0123456789";
+        // Every section with one field that exists and one that does not.
+        let text = format!(
+            r#"schema_version = 2
+tokn = "{SECRET}"
+relays = [{{ name = "inline", endpont = "x" }}]
+"quoted\nkey" = 1
+
+[[groups]]
+name = "g"
+on_failur = "direct"
+
+[[groups]]
+member = []
+
+[[inbounds]]
+kind = "socks5"
+lisen = "127.0.0.1:1"
+
+[routing]
+direct_domains = []
+proxy_domain_file = "x"
+
+[[routing.rules]]
+action = "direct"
+source = "192.0.2.0/24"
+
+[dns]
+listen = "127.0.0.1:0"
+domestic_upstream = []
+
+[health]
+interval = 1
+
+[extra]
+name = "not looked into"
+"#
+        );
+        let found = unknown_fields(&text)?;
+        assert_eq!(
+            found,
+            [
+                "line 2: unknown field `tokn` at the top level",
+                "line 3: unknown field `endpont` in [[relays]]",
+                "line 4: unknown field `quoted\\nkey` at the top level",
+                "line 8: unknown field `on_failur` in [[groups]]",
+                "line 11: unknown field `member` in [[groups]]",
+                "line 15: unknown field `lisen` in [[inbounds]]",
+                "line 19: unknown field `proxy_domain_file` in [routing]",
+                "line 23: unknown field `source` in [[routing.rules]]",
+                "line 27: unknown field `domestic_upstream` in [dns]",
+                "line 30: unknown field `interval` in [health]",
+                "line 32: unknown field `extra` at the top level",
+            ]
+        );
+
+        let error = unknown_fields(&format!("token = \"{SECRET}\" junk")).unwrap_err();
+        assert!(!format!("{error:#}").contains(SECRET));
+        Ok(())
+    }
+
     /// The files in `deploy/examples` have to load in every build, and must not contain
     /// fields that the schema would silently ignore.
     #[test]
@@ -3071,21 +3243,7 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
         // Installed paths only exist on the target, so they become relative to `base`.
         let load = |example: &str, installed: &str| {
             let text = example.replace(&format!("\"{installed}/"), "\"");
-            for (index, line) in text.lines().enumerate() {
-                let Some((key, _)) = line.split_once(" = ") else {
-                    continue;
-                };
-                if key.starts_with('#') {
-                    continue;
-                }
-                // No field accepts a table, so only an unknown one gets away with it.
-                let mut lines: Vec<_> = text.lines().collect();
-                let replaced = format!("{key} = {{}}");
-                lines[index] = &replaced;
-                let changed = lines.join("\n");
-                assert!(toml::from_str::<toml::Value>(&changed).is_ok(), "{line}");
-                assert!(parse_raw(&changed).is_err(), "unknown field: {line}");
-            }
+            assert_eq!(unknown_fields(&text)?, Vec::<String>::new());
             let config = ResolvedConfig::from_toml_str(&text, Some(base), &Overrides::default())?;
             config.build_router()?;
             for (group, members) in [("auto", &["jp-vps", "jp-azure"][..]), ("us", &["us-vps"])] {

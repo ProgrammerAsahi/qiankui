@@ -120,6 +120,7 @@ dig @192.168.50.2 -p 5354 example.com   # or -p 53
 ## 6. Operation
 
 ```sh
+sudo deploy/macos/qiankui-macos.sh check --probe-relays  # validate config.toml, test the relays
 sudo deploy/macos/qiankui-macos.sh status     # launchd job, relays, and recent events
 sudo deploy/macos/qiankui-macos.sh reload     # load changed rule files, keep connections
 sudo deploy/macos/qiankui-macos.sh restart    # apply changes to config.toml
@@ -127,6 +128,7 @@ sudo deploy/macos/qiankui-macos.sh stop       # until the next start or reboot
 sudo deploy/macos/qiankui-macos.sh uninstall  # keeps the binary, configuration, and logs
 ```
 
+- After a change of `config.toml`, run `check` before `restart`. It also reports misspelled fields, which a start ignores; see the [Router guide](ROUTER.md#check-the-configuration-first).
 - After a change of the lists, run `update-rules.sh` as in section 3 and then `reload`. Files that are broken or shrank by more than half are refused, and the client keeps the rules in use; `status` shows the result.
 - launchd starts the client again 10 seconds after a crash or a failed start, for example when the LAN address is not available yet at boot.
 - If the client does not stay up, read `/usr/local/var/log/qiankui/stderr.log`.

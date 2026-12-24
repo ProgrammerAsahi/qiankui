@@ -5,6 +5,8 @@
 #   apply              Create or refresh the ipsets and firewall rules (idempotent)
 #   remove             Remove everything that `apply` created
 #   heartbeat          Renew the dead man's switch; run by the health monitor only
+#   check [options]    Check config.toml and its rule files with the installed binary;
+#                      --probe-relays also tests the relays
 #   status             Show rules, switch, process, and slots
 #   start|stop|restart Manage the qiankui process
 #   reload             Load changed address and domain lists without a restart
@@ -692,6 +694,11 @@ cmd_auto_rollback() {
 
 # ----- Status -----
 
+cmd_check() {
+    slot=$(current_slot) || die "nothing is installed; run: $0 upgrade <binary>"
+    "$QK_DIR/slot-$slot/qiankui" --config "$QK_CONFIG" check "$@"
+}
+
 cmd_status() {
     if is_alive; then
         echo "Interception: active"
@@ -748,6 +755,10 @@ case $command in
         "cmd_$command"
         ;;
     heartbeat) cmd_heartbeat ;;
+    check)
+        check_settings
+        cmd_check "$@"
+        ;;
     status)
         detect_iptables
         cmd_status

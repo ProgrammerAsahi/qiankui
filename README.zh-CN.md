@@ -118,6 +118,15 @@ qiankui config show
 qiankui config path
 ```
 
+校验配置及其引用的全部文件，并可选择实测各中继：
+
+```sh
+qiankui check
+qiankui check --probe-relays
+```
+
+该命令还会报告拼写错误的字段（正常启动时会被忽略）。发现任何问题时以非零状态退出，绝不输出 Token；脚本可使用 `--json` 输出。
+
 默认配置文件路径为 `~/.config/qiankui/config.toml`，程序会自动将目录权限设为 `0700`、文件权限设为 `0600`。可通过 `--config` 或 `QIANKUI_CONFIG` 指定其他路径；命令行参数和 `QIANKUI_TOKEN` 可临时覆盖配置项，不会改写文件。
 
 ## 客户端选项
@@ -126,10 +135,12 @@ qiankui config path
 config init            创建或覆盖本地配置文件
 config show            查看配置（自动脱敏 Token）
 config path            打印配置文件路径
+check                  校验配置及其规则文件
+check --probe-relays   同时连接每个中继并验证 Token
 run                    启动 SOCKS5 监听（默认子命令）
 update                 验证并安装更新的签名客户端版本
 update --check         仅检查更新，不下载安装
---config <toml>        指定其他配置文件路径
+-c, --config <toml>    指定其他配置文件路径
 --listen <host:port>   SOCKS5 监听地址，默认 127.0.0.1:1080
 --relay <https-url>    中继服务地址
 --token <secret>       Bearer Token（优先使用配置文件或 QIANKUI_TOKEN）

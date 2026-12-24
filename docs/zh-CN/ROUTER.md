@@ -152,6 +152,24 @@ heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 
 > **接收局域网流量时绝不能监听 `127.0.0.1`。** `REDIRECT` 会把目的地址改写成数据包进入的接口（`br0`）的地址，而不是回环地址，因此只监听回环的服务收不到任何局域网查询。只要存在 `redirect` 或 `tproxy` 入站，而 `[dns] listen` 是回环地址（包括默认值 `127.0.0.1:5354`），`qiankui` 就会拒绝启动。请改用 `0.0.0.0:5354`，或路由器的局域网地址，例如 `192.168.50.1:5354`。使用 `0.0.0.0` 时，请确认防火墙会丢弃来自 WAN 的主动连接（梅林固件默认如此）。
 
+### 先检查配置
+
+每次修改 `config.toml` 后，在应用防火墙规则或重启客户端之前，先运行 `qiankui check`：
+
+```sh
+/tmp/qiankui-router-aarch64-unknown-linux-musl check \
+  --config /jffs/addons/qiankui/config.toml --probe-relays
+# 使用已安装的二进制执行同样的检查：
+/jffs/addons/qiankui/qiankui-merlin.sh check --probe-relays
+```
+
+它会加载启动时需要的全部内容，包括 Token、CA 与规则文件，并报告路由表占用的内存。它不打开监听端口，不写任何文件，也不执行 `heartbeat_command`。只有没有错误且所有探测都成功时，退出状态才为 0。
+
+- **错误**包括 `qiankui` 不认识的字段。正常启动时会忽略这些字段，拼错的选项因此很难被发现。
+- **警告**不影响退出状态，例如 `direct_cidr_file` 没有包含知名的国内解析器或包含了境外解析器，或当前用户无权设置 `outbound_mark`。
+- **`--probe-relays`** 会连接每个中继，每个最多等待 5 秒（可用 `--timeout-secs` 设为 1 到 60），并报告往返时间。`h2-ping` 表示 `h2-stream` 中继应答了带认证的 `PING`；`h1-auth` 表示 `h1-connect` 中继完成了 TLS 握手且没有拒绝 Token，过程中不会建立隧道。
+- **`--json`** 为脚本输出同样的报告。任何输出都不会包含 Token。
+
 ### 开始重定向之前必须就绪的条件
 
 健康线程只有在一轮检查中以下各项全部通过后，才会发出心跳：
