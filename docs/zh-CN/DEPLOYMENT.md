@@ -45,7 +45,7 @@ sudo install -m 0755 target/release/qiankui-relay /usr/local/bin/qiankui-relay
 
 ## 4. 推荐方案：Caddy 前置入口 + `qiankui-relay --h2c`
 
-此方案中，Caddy 监听公网 `:443`，自动申请并续期证书，并提供一个普通的静态网站。只有一个精确匹配的秘密路径会被反向代理给中继，且以不缓冲的 HTTP/2 明文（h2c）经回环地址转发。其余所有请求（包括 `/<秘密路径>/anything`）都只会得到静态网站。Caddy 还会移除 `X-Forwarded-*` 与 `Via` 头，使中继看不到客户端身份和代理信息；并从所有响应中删去 `Server` 与 `Via` 头，访客看不出经过了代理。
+此方案中，Caddy 监听公网 `:443`，自动申请并续期证书，并提供一个普通的静态网站。只有发往某个精确秘密路径、带有 `Authorization` 头的 `POST` 请求会被反向代理给中继，且以不缓冲的 HTTP/2 明文（h2c）经回环地址转发。其余所有请求（包括对秘密路径的 `GET` 以及 `/<秘密路径>/anything`）都只会得到静态网站，因此不带凭据探测秘密路径，与探测任何不存在的路径看起来一样。如果中继拒绝了凭据，Caddy 也会把它的应答替换为同样的 404。Caddy 还会移除 `X-Forwarded-*` 与 `Via` 头，使中继看不到客户端身份和代理信息；并从所有响应中删去 `Server` 与 `Via` 头，访客看不出经过了代理。
 
 涉及的文件：
 
@@ -74,10 +74,13 @@ EOT
 ### 4.2 生成秘密路径
 
 ```sh
-printf '/%s\n' "$(openssl rand -hex 16)"
+RELAY_PATH="/$(openssl rand -hex 16)"
+echo "$RELAY_PATH"
+sudo install -m 0600 -o root -g root /dev/null /etc/qiankui/relay.env
+echo "QIANKUI_RELAY_PATH=$RELAY_PATH" | sudo tee /etc/qiankui/relay.env >/dev/null
 ```
 
-必须在**两处**使用同一个值：`/etc/caddy/Caddyfile` 中的 `handle` 行，以及单元文件里中继的 `--path` 参数。客户端把它填入中继条目的 `path` 字段（见[第 8 节](#8-运行本地客户端)）。请像 Token 一样把它当作秘密对待。
+服务单元从 `/etc/qiankui/relay.env` 读取 `QIANKUI_RELAY_PATH`。请在 `/etc/caddy/Caddyfile` 中 `@tunnel` 匹配器的 `path` 行使用同一个值。不要用 `--path` 传入秘密路径，因为本机任何用户都能读到进程的命令行；也可以用 `--path-file` 从文件读取。中继不会把路径写入日志，只记录它的来源。客户端把它填入中继条目的 `path` 字段（见[第 8 节](#8-运行本地客户端)）。请像 Token 一样把它当作秘密对待。
 
 ### 4.3 安装 Caddyfile、网站与服务单元
 
@@ -89,7 +92,7 @@ sudo install -m 0644 deploy/caddy/Caddyfile.example /etc/caddy/Caddyfile
 sudo install -m 0644 deploy/caddy/qiankui-relay-h2c.service /etc/systemd/system/qiankui-relay.service
 ```
 
-编辑 `/etc/caddy/Caddyfile`：将 `relay.example.com` 换成你的域名，将 `/replace-with-random-path` 换成生成的路径。编辑 `/etc/systemd/system/qiankui-relay.service`：把 `ExecStart` 中的 `/replace-with-random-path` 换成同一路径。Caddyfile 以 `flush_interval -1` 和 `transport http { versions h2c 2 }` 代理到 `127.0.0.1:8443`，因此隧道字节会被立即转发，并通过 h2c 传输。
+编辑 `/etc/caddy/Caddyfile`：将 `relay.example.com` 换成你的域名，将 `/replace-with-random-path` 换成生成的路径。如果中继使用了 `--auth-header`，请在 `@tunnel` 匹配器中用该请求头代替 `Authorization`。单元文件无需修改。Caddyfile 以 `flush_interval -1` 和 `transport http { versions h2c 2 }` 代理到 `127.0.0.1:8443`，因此隧道字节会被立即转发，并通过 h2c 传输。
 
 然后启动两个服务：
 
@@ -208,6 +211,15 @@ sudo journalctl -u qiankui-relay
 
 示例单元默认监听 TCP `443`，仅允许目标端口 `80` 和 `443`。若改用 `8443` 等非特权端口，可删去单元文件中两行 `CAP_NET_BIND_SERVICE` 配置。
 
+### 减少可被探测的特征
+
+独立 TLS 中继会为旧版 `h1-connect` 传输应答 HTTP/1.1 请求，返回 `400`、`401` 等状态码。对单元做以下两处修改，可以让主动探测得到更少的信息：
+
+- 所有客户端都使用 `transport = "h2-stream"` 时，在 `ExecStart` 中加上 `--h2-only`。中继在 TLS 握手中就只提供 `h2`，未协商 `h2` 的连接会被直接关闭，不作任何应答。使用 `h1-connect` 的客户端将无法连接，包括用 `--relay` 或 `config init` 配置的客户端。
+- 在 `/etc/qiankui/qiankui.env` 中加入 `QIANKUI_RELAY_PATH=/<随机路径>`，不使用公开的默认值 `/qiankui/v2`，并在客户端设置相同的 `path`。
+
+第 4 节的 Caddy 方案两者都不需要：探测由 Caddy 应答，而 `--h2c` 从不使用 HTTP/1.1。
+
 ### 不停机重新加载证书
 
 ACME 客户端续期证书后，原地重新加载：
@@ -216,7 +228,7 @@ ACME 客户端续期证书后，原地重新加载：
 sudo systemctl reload qiankui-relay
 ```
 
-单元的 `ExecReload` 会发送 `SIGHUP`。中继重新读取 `--cert` 与 `--key` 路径，构建新的 TLS 1.3 配置（ALPN 为 `h2` 与 `http/1.1`，禁用 0-RTT），并原子替换。新的握手使用新证书，现有连接和隧道不受影响，继续运行。
+单元的 `ExecReload` 会发送 `SIGHUP`。中继重新读取 `--cert` 与 `--key` 路径，构建新的 TLS 1.3 配置（ALPN 为 `h2` 与 `http/1.1`，使用 `--h2-only` 时只有 `h2`；禁用 0-RTT），并原子替换。新的握手使用新证书，现有连接和隧道不受影响，继续运行。
 
 如果文件缺失、写入不完整，或私钥与证书不匹配，中继会向 stderr 输出错误，并继续使用之前的证书。为避免读到写了一半的文件，请先把续期后的证书和私钥写到同目录的临时文件，再用 `mv` 移入位置，然后重新加载。例如在 certbot 或 acme.sh 的 deploy hook 中：
 
@@ -298,7 +310,11 @@ group = "asia"
 
 字段说明：
 
-- `transport = "h2-stream"` 选择 v2 多路复用传输；默认的 `h1-connect` 是旧版传输。`path` 即第 4.2 节的秘密路径，默认值为 `/qiankui/v2`。它与 `auth_header`、`max_connections`（默认 2）、`max_concurrent_streams`（默认 32）一样，只能用于 `h2-stream`。
+- `transport = "h2-stream"` 选择 v2 多路复用传输；默认的 `h1-connect` 是旧版传输。`path` 即第 4.2 节的秘密路径，默认值为 `/qiankui/v2`。它与 `auth_header`、`max_connections`（默认 2）、`max_concurrent_streams`（默认 32）、`initial_stream_window`、`initial_connection_window` 一样，只能用于 `h2-stream`。
+- 一个中继条目能承载的连接数是 `max_connections` × `max_concurrent_streams`。用满后，新连接会改走组内下一个成员，用满的中继不会被当作故障；只有所有成员都满时，连接才会被拒绝。
+- `initial_stream_window`（65535 字节到 16 MiB）是读取方较慢时，客户端为单条流缓冲的上限；它也把单个下载的速度限制在每个往返约一个窗口。`initial_connection_window` 是整条 HTTP/2 连接的上限，必须不小于 `max_concurrent_streams` × `initial_stream_window`；省略时会按需自动提高到该值。默认值为 256 KiB 与 8 MiB，路由器版为 64 KiB 与 2 MiB。
+- `[limits] max_inbound_connections`（默认 256，最大 16384）限制每个入站同时打开的连接数。超出的连接会被关闭，事件日志会报告关闭了多少，最多每分钟一条。
+- `schema_version` 为 `1`。版本高于客户端所支持的配置会报错。
 - 可以用 `token_file = "/path/to/token"` 取代内联的 `token`，避免把密钥写进配置。每个中继都需要 `name`、`endpoint`，以及 `token` 与 `token_file` 二选一（且仅选一个）。
 - `members` 按优先级顺序列出中继；失败的成员会被熔断器跳过。`on_failure = "reject"` 表示没有可用成员时直接让请求失败（默认值）。
 - 省略 `[[groups]]` 时，所有中继组成一个默认分组。省略 `[[inbounds]]` 且只有一个分组时，会按顶层 `listen`（默认 `127.0.0.1:1080`）创建默认的 SOCKS5 入站；存在多个分组时必须配置 `[[inbounds]]`。
@@ -335,8 +351,9 @@ qiankui status --status-file /tmp/qiankui-status.toml
 - 中继**未**启用 `--allow-private`。
 - Token 不少于 16 字节（建议 32 字节随机值），不进入 Git、Shell 历史或进程命令行参数。
 - 凭据文件权限为 `0600`、所有者为服务用户，轮换完成后已删除旧凭据。
-- 使用 Caddy 时，`--h2c` 只绑定回环地址，且 Caddyfile 与中继单元中的秘密路径完全一致。
-- 本地 SOCKS5 仅监听回环地址（`127.0.0.1`）。
+- 使用 Caddy 时，`--h2c` 只绑定回环地址，且 Caddyfile 与 `/etc/qiankui/relay.env` 中的秘密路径完全一致。
+- 独立 TLS 模式：如果没有客户端使用 `h1-connect`，已启用 `--h2-only`。
+- 本地 SOCKS5 仅监听回环地址（`127.0.0.1`），在网关上则只能从局域网访问；它没有认证。
 - 服务端证书与域名匹配，客户端未启用 `--insecure`。
 - 中继未开放匿名代理，`--ports` 保持最小白名单集合。
 - 云安全组与主机防火墙仅放行必要端口。

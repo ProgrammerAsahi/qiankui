@@ -22,6 +22,7 @@ use crate::{
     dns::{self, DnsOptions},
     error::TransportError,
     health,
+    limits::{ClientLimits, MAX_INBOUND_CONNECTIONS},
     routing::{
         CidrTable, DomainRuleSet, DomainRuleSetBuilder, IpCidr, RouteAction, Router, RoutingTable,
         SourceRule, read_rule_file,
@@ -29,8 +30,9 @@ use crate::{
     selector::{GroupFailurePolicy, RelayGroup, SelectorPolicy},
     sniff::DEFAULT_SNIFF_TIMEOUT,
     transport::{
-        self, CaMode, Carrier, DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2StreamOptions,
-        H2StreamTransport, HttpConnectOptions, HttpConnectTransport,
+        self, CaMode, Carrier, DEFAULT_AUTH_HEADER, DEFAULT_CONNECTION_WINDOW, DEFAULT_PATH,
+        DEFAULT_STREAM_WINDOW, H2StreamOptions, H2StreamTransport, HttpConnectOptions,
+        HttpConnectTransport, required_connection_window,
     },
 };
 
@@ -65,9 +67,22 @@ const RELOAD_SHRINK_FLOOR: usize = 100;
 pub const LOOPBACK_DNS_HINT: &str = "which redirected LAN queries never reach (REDIRECT sends them \
 to the address of the LAN interface); with redirect or tproxy inbounds, listen on 0.0.0.0:<port> \
 or on the LAN interface address";
-/// Schema version written by this build. Unknown fields are ignored on load so an older
-/// binary can still read a config written by a newer one.
+/// The newest config schema this build understands, and the one it writes. Unknown fields
+/// are ignored on load, so new optional fields do not need a new version; a config with a
+/// newer version relies on something this build would get wrong, and is rejected.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+fn check_schema_version(version: u32) -> anyhow::Result<()> {
+    if version == 0 {
+        bail!("schema_version must be at least 1");
+    }
+    if version > CURRENT_SCHEMA_VERSION {
+        bail!(
+            "schema_version {version} is newer than this build of qiankui supports (up to {CURRENT_SCHEMA_VERSION}); upgrade qiankui, or set schema_version = {CURRENT_SCHEMA_VERSION} if the config was written for this version"
+        );
+    }
+    Ok(())
+}
 
 /// Local client configuration. Tokens stay on the local machine and must not be committed.
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,9 +177,7 @@ impl ClientConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.schema_version == 0 {
-            bail!("schema_version must be at least 1");
-        }
+        check_schema_version(self.schema_version)?;
         if cfg!(feature = "router") && self.insecure {
             bail!("insecure = true is not supported in router builds");
         }
@@ -330,6 +343,11 @@ pub struct RelaySpec {
     pub max_connections: Option<usize>,
     /// `h2-stream` streams per session; defaults to [`DEFAULT_MAX_CONCURRENT_STREAMS`].
     pub max_concurrent_streams: Option<usize>,
+    /// `h2-stream` receive window per stream; defaults to [`DEFAULT_STREAM_WINDOW`].
+    pub initial_stream_window: Option<u32>,
+    /// `h2-stream` receive window per session; defaults to [`DEFAULT_CONNECTION_WINDOW`],
+    /// or more if the streams need it.
+    pub initial_connection_window: Option<u32>,
     /// Linux `SO_MARK` for connections to this relay and its bootstrap DNS servers.
     pub outbound_mark: Option<u32>,
 }
@@ -345,10 +363,66 @@ impl RelaySpec {
                 "max_concurrent_streams",
                 self.max_concurrent_streams.is_some(),
             ),
+            (
+                "initial_stream_window",
+                self.initial_stream_window.is_some(),
+            ),
+            (
+                "initial_connection_window",
+                self.initial_connection_window.is_some(),
+            ),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
         .collect()
+    }
+
+    /// The `h2-stream` receive windows in effect, per stream and per session.
+    fn h2_windows(&self) -> (u32, u32) {
+        let stream = self.initial_stream_window.unwrap_or(DEFAULT_STREAM_WINDOW);
+        let streams = self
+            .max_concurrent_streams
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS);
+        let connection = self
+            .initial_connection_window
+            .unwrap_or(DEFAULT_CONNECTION_WINDOW)
+            .max(required_connection_window(streams, stream));
+        (stream, connection)
+    }
+
+    fn validate_h2_windows(&self) -> anyhow::Result<()> {
+        for (name, value, max) in [
+            (
+                "initial_stream_window",
+                self.initial_stream_window,
+                transport::MAX_STREAM_WINDOW,
+            ),
+            (
+                "initial_connection_window",
+                self.initial_connection_window,
+                transport::MAX_WINDOW,
+            ),
+        ] {
+            if let Some(value) = value
+                && !(transport::MIN_WINDOW..=max).contains(&value)
+            {
+                bail!(
+                    "{name} must be between {} and {max} bytes",
+                    transport::MIN_WINDOW
+                );
+            }
+        }
+        // A smaller window would let a few stalled streams freeze all others.
+        let (_, connection) = self.h2_windows();
+        if self
+            .initial_connection_window
+            .is_some_and(|configured| configured < connection)
+        {
+            bail!(
+                "initial_connection_window must be at least {connection} bytes, which is max_concurrent_streams times initial_stream_window"
+            );
+        }
+        Ok(())
     }
 
     fn build_resolver(&self) -> Result<BootstrapResolver, TransportError> {
@@ -376,6 +450,7 @@ impl RelaySpec {
 
     pub fn build_carrier(&self) -> Result<Carrier, TransportError> {
         let resolver = self.build_resolver()?;
+        let (initial_stream_window, initial_connection_window) = self.h2_windows();
         match self.transport {
             TransportKind::H1Connect => HttpConnectTransport::from_options(HttpConnectOptions {
                 endpoint: self.endpoint.clone(),
@@ -406,6 +481,8 @@ impl RelaySpec {
                 max_concurrent_streams: self
                     .max_concurrent_streams
                     .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS),
+                initial_stream_window,
+                initial_connection_window,
                 ..H2StreamOptions::new(self.endpoint.clone(), self.token.clone())
             })
             .map(Carrier::H2Stream),
@@ -781,6 +858,8 @@ pub struct ResolvedConfig {
     pub relays: Vec<RelaySpec>,
     pub groups: Vec<GroupSpec>,
     pub inbounds: Vec<InboundSpec>,
+    /// Applied to each inbound separately.
+    pub limits: ClientLimits,
     /// `None` when there is no `[routing]` section; SOCKS5 inbounds then relay
     /// everything.
     pub routing: Option<RoutingSpec>,
@@ -808,6 +887,12 @@ struct RawConfig {
     routing: Option<RawRouting>,
     dns: Option<RawDns>,
     health: Option<RawHealth>,
+    limits: Option<RawLimits>,
+}
+
+#[derive(Deserialize)]
+struct RawLimits {
+    max_inbound_connections: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -882,6 +967,8 @@ struct RawRelay {
     auth_header: Option<String>,
     max_connections: Option<usize>,
     max_concurrent_streams: Option<usize>,
+    initial_stream_window: Option<u32>,
+    initial_connection_window: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -935,6 +1022,16 @@ impl ResolvedConfig {
         overrides: &Overrides,
     ) -> anyhow::Result<Self> {
         let mut raw = raw.unwrap_or_default();
+        // First, since nothing else in a newer config can be judged by this build.
+        check_schema_version(raw.schema_version.unwrap_or(CURRENT_SCHEMA_VERSION))?;
+        let mut limits = ClientLimits::default();
+        if let Some(count) = raw
+            .limits
+            .take()
+            .and_then(|limits| limits.max_inbound_connections)
+        {
+            limits.max_inbound_connections = count;
+        }
         let routing = raw
             .routing
             .take()
@@ -955,6 +1052,7 @@ impl ResolvedConfig {
             }
         }
         config.routing = routing;
+        config.limits = limits;
         // `--group` turns the client into a plain SOCKS5 proxy for one group.
         if overrides.group.is_none() {
             let default_group = config.default_group().to_owned();
@@ -1022,6 +1120,8 @@ impl ResolvedConfig {
             auth_header: None,
             max_connections: None,
             max_concurrent_streams: None,
+            initial_stream_window: None,
+            initial_connection_window: None,
             outbound_mark: None,
         };
         Ok(Self {
@@ -1038,6 +1138,7 @@ impl ResolvedConfig {
                 raw.listen.unwrap_or_else(default_listen),
                 DEFAULT_NAME,
             )],
+            limits: ClientLimits::default(),
             routing: None,
             dns: None,
             health: None,
@@ -1119,6 +1220,7 @@ impl ResolvedConfig {
             relays,
             groups,
             inbounds,
+            limits: ClientLimits::default(),
             routing: None,
             dns: None,
             health: None,
@@ -1168,9 +1270,7 @@ impl ResolvedConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.schema_version == 0 {
-            bail!("schema_version must be at least 1");
-        }
+        check_schema_version(self.schema_version)?;
         let mut relay_names = HashSet::new();
         for relay in &self.relays {
             validate_name("relay", &relay.name)?;
@@ -1248,6 +1348,7 @@ impl ResolvedConfig {
                             transport::MAX_CONCURRENT_STREAMS
                         );
                     }
+                    relay.validate_h2_windows().with_context(context)?;
                 }
             }
             if let Some(path) = &relay.ca
@@ -1289,6 +1390,11 @@ impl ResolvedConfig {
 
         if self.inbounds.is_empty() {
             bail!("at least one inbound is required");
+        }
+        if !(1..=MAX_INBOUND_CONNECTIONS).contains(&self.limits.max_inbound_connections) {
+            bail!(
+                "[limits]: max_inbound_connections must be between 1 and {MAX_INBOUND_CONNECTIONS}"
+            );
         }
         let mut inbound_names = HashSet::new();
         let mut listens = HashSet::new();
@@ -1545,6 +1651,13 @@ impl ResolvedConfig {
                         .max_concurrent_streams
                         .unwrap_or(DEFAULT_MAX_CONCURRENT_STREAMS)
                 );
+                let (stream, connection) = relay.h2_windows();
+                let _ = writeln!(
+                    out,
+                    "    Receive windows: {} KiB per stream, {} KiB per session",
+                    stream / 1024,
+                    connection / 1024
+                );
             }
             let token = match &relay.token_source {
                 TokenSource::Inline => "[redacted]".to_owned(),
@@ -1611,6 +1724,11 @@ impl ResolvedConfig {
                 let _ = writeln!(out, "    Sniffing: {sniffing}");
             }
         }
+        let _ = writeln!(
+            out,
+            "Limits: {} connections per inbound",
+            self.limits.max_inbound_connections
+        );
         if let Some(routing) = &self.routing {
             let _ = writeln!(out, "Routing:");
             for (label, file) in [
@@ -1738,6 +1856,7 @@ pub fn unknown_fields(contents: &str) -> anyhow::Result<Vec<String>> {
         ("routing", "in [routing]", field_names::<RawRouting>()),
         ("dns", "in [dns]", field_names::<RawDns>()),
         ("health", "in [health]", field_names::<RawHealth>()),
+        ("limits", "in [limits]", field_names::<RawLimits>()),
     ] {
         sections.extend(tables(root, key).map(|table| (table, section, known)));
     }
@@ -1832,6 +1951,8 @@ fn resolve_relay(
         auth_header: raw.auth_header,
         max_connections: raw.max_connections,
         max_concurrent_streams: raw.max_concurrent_streams,
+        initial_stream_window: raw.initial_stream_window,
+        initial_connection_window: raw.initial_connection_window,
         outbound_mark: None,
         name,
     })
@@ -2019,12 +2140,24 @@ mod tests {
         let path = temporary.path().join("config.toml");
         fs::write(
             &path,
-            "schema_version = 7\n\
+            "schema_version = 1\n\
              relay = \"https://relay.example:8443\"\n\
              token = \"a-valid-token-with-enough-bytes\"\n\
              future_option = \"ignored\"\n",
         )?;
-        assert_eq!(ClientConfig::load(&path)?.schema_version, 7);
+        assert_eq!(ClientConfig::load(&path)?.schema_version, 1);
+
+        for version in ["0", "2"] {
+            fs::write(
+                &path,
+                format!(
+                    "schema_version = {version}\n\
+                     relay = \"https://relay.example:8443\"\n\
+                     token = \"a-valid-token-with-enough-bytes\"\n"
+                ),
+            )?;
+            assert!(ClientConfig::load(&path).is_err(), "{version}");
+        }
 
         fs::write(
             &path,
@@ -2113,7 +2246,7 @@ mod tests {
     fn multi_config() -> String {
         format!(
             r#"
-schema_version = 2
+schema_version = 1
 
 [[relays]]
 name = "tokyo"
@@ -2186,10 +2319,100 @@ group = "us"
     }
 
     #[test]
+    fn newer_schema_versions_are_rejected_first() {
+        // The rest of a newer config may look broken to this build.
+        for rest in [
+            "",
+            "[[relays]]\nname = \"x\"\nendpoint = \"\"\ntoken = \"\"\n",
+        ] {
+            let text = format!("schema_version = 2\n{rest}");
+            let error = resolve(&text, &Overrides::default()).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("schema_version 2 is newer"), "{error}");
+            assert!(error.contains("set schema_version = 1"), "{error}");
+        }
+        let error = resolve(
+            &multi_config().replace("schema_version = 1", "schema_version = 0"),
+            &Overrides::default(),
+        );
+        assert!(format!("{:#}", error.unwrap_err()).contains("at least 1"));
+    }
+
+    #[test]
+    fn inbound_limits_are_configurable() -> anyhow::Result<()> {
+        let config = resolve(&multi_config(), &Overrides::default())?;
+        assert_eq!(config.limits, ClientLimits::default());
+        let limited = |count: &str| {
+            let text = format!(
+                "{}\n[limits]\nmax_inbound_connections = {count}\n",
+                multi_config()
+            );
+            resolve(&text, &Overrides::default())
+        };
+        let config = limited("64")?;
+        assert_eq!(config.limits.max_inbound_connections, 64);
+        assert!(config.summary().contains("64 connections per inbound"));
+        for invalid in ["0", "16385"] {
+            let error = format!("{:#}", limited(invalid).unwrap_err());
+            assert!(error.contains("max_inbound_connections"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn h2_windows_are_configurable_and_always_cover_the_streams() -> anyhow::Result<()> {
+        let relay = |extra: &str| {
+            let text = format!(
+                "[[relays]]\nname = \"r\"\ntransport = \"h2-stream\"\nendpoint = \"https://relay.example\"\ntoken = \"{TOKEN_A}\"\n{extra}\n"
+            );
+            resolve(&text, &Overrides::default())
+        };
+        let advertised = |extra: &str| -> anyhow::Result<u32> {
+            match relay(extra)?.relays[0].build_carrier()? {
+                Carrier::H2Stream(transport) => Ok(transport.connection_window()),
+                Carrier::H1Connect(_) => bail!("wrong carrier"),
+            }
+        };
+        assert_eq!(advertised("")?, DEFAULT_CONNECTION_WINDOW);
+        // The default grows with the streams; an explicit value has to be large enough.
+        let small = "initial_stream_window = 65536\nmax_concurrent_streams = 64";
+        assert_eq!(
+            advertised(small)?,
+            DEFAULT_CONNECTION_WINDOW.max(4 * 1024 * 1024)
+        );
+        let exact = format!("{small}\ninitial_connection_window = 4194304");
+        assert_eq!(advertised(&exact)?, 4 * 1024 * 1024);
+        assert!(
+            relay(&exact)?
+                .summary()
+                .contains("64 KiB per stream, 4096 KiB per session")
+        );
+        for (invalid, expected) in [
+            (
+                "initial_stream_window = 65536\nmax_concurrent_streams = 64\ninitial_connection_window = 4194303",
+                "at least 4194304 bytes",
+            ),
+            ("initial_stream_window = 65534", "initial_stream_window"),
+            ("initial_stream_window = 16777217", "initial_stream_window"),
+            ("initial_connection_window = 1", "initial_connection_window"),
+        ] {
+            let error = format!("{:#}", relay(invalid).unwrap_err());
+            assert!(error.contains(expected), "{invalid}: {error}");
+        }
+        // They mean nothing to the other carrier.
+        let text = format!(
+            "[[relays]]\nname = \"r\"\nendpoint = \"https://relay.example\"\ntoken = \"{TOKEN_A}\"\ninitial_stream_window = 65536\n"
+        );
+        let error = resolve(&text, &Overrides::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("only apply to transport"));
+        Ok(())
+    }
+
+    #[test]
     fn loads_structured_multi_relay_configs() -> anyhow::Result<()> {
         let config = resolve(&multi_config(), &Overrides::default())?;
         assert!(!config.legacy);
-        assert_eq!(config.schema_version, 2);
+        assert_eq!(config.schema_version, 1);
         assert_eq!(config.relays.len(), 3);
         let tokyo = config.relay("tokyo").unwrap();
         assert_eq!(tokyo.region.as_deref(), Some("jp"));
@@ -3165,7 +3388,7 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
         const SECRET: &str = "a-secret-value-0123456789";
         // Every section with one field that exists and one that does not.
         let text = format!(
-            r#"schema_version = 2
+            r#"schema_version = 1
 tokn = "{SECRET}"
 relays = [{{ name = "inline", endpont = "x" }}]
 "quoted\nkey" = 1
@@ -3196,6 +3419,9 @@ domestic_upstream = []
 [health]
 interval = 1
 
+[limits]
+max_inbound_connection = 1
+
 [extra]
 name = "not looked into"
 "#
@@ -3214,7 +3440,8 @@ name = "not looked into"
                 "line 23: unknown field `source` in [[routing.rules]]",
                 "line 27: unknown field `domestic_upstream` in [dns]",
                 "line 30: unknown field `interval` in [health]",
-                "line 32: unknown field `extra` at the top level",
+                "line 33: unknown field `max_inbound_connection` in [limits]",
+                "line 35: unknown field `extra` at the top level",
             ]
         );
 
@@ -3245,6 +3472,7 @@ name = "not looked into"
             let text = example.replace(&format!("\"{installed}/"), "\"");
             assert_eq!(unknown_fields(&text)?, Vec::<String>::new());
             let config = ResolvedConfig::from_toml_str(&text, Some(base), &Overrides::default())?;
+            assert_eq!(config.schema_version, CURRENT_SCHEMA_VERSION);
             config.build_router()?;
             for (group, members) in [("auto", &["jp-vps", "jp-azure"][..]), ("us", &["us-vps"])] {
                 let group = config.group(group).unwrap();
@@ -3266,8 +3494,13 @@ name = "not looked into"
         )?;
         assert_eq!(
             inbounds(&router),
-            ["redirect 0.0.0.0:7892 auto", "socks5 0.0.0.0:1081 us"]
+            ["redirect 0.0.0.0:7892 auto", "socks5 192.168.50.1:1081 us"]
         );
+        // One session pool can carry every connection that the inbound admits.
+        for relay in &router.relays {
+            let streams = relay.max_connections.unwrap() * relay.max_concurrent_streams.unwrap();
+            assert_eq!(streams, router.limits.max_inbound_connections);
+        }
         assert!(router.routing.as_ref().unwrap().has_rule_files());
         assert_eq!(router.dns.as_ref().unwrap().listen, "0.0.0.0:5354");
         let heartbeat = router.health.unwrap().heartbeat_command.unwrap();

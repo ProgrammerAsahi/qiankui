@@ -40,7 +40,6 @@ if [[ ! "$REGION" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
 fi
 
 REGIONAL_RESOURCE_GROUP="${BASE_NAME}-${REGION}"
-APP_NAME="${BASE_NAME}-relay-${REGION}"
 
 for command in az cargo git; do
   command -v "$command" >/dev/null || {
@@ -50,6 +49,13 @@ for command in az cargo git; do
 done
 
 ROOT="$(git rev-parse --show-toplevel)"
+# shellcheck source=deploy/azure/app-name.sh
+source "$ROOT/deploy/azure/app-name.sh"
+APP_NAME="$(relay_app_name "$BASE_NAME" "$REGIONAL_RESOURCE_GROUP" "$REGION")"
+if [[ -z "$APP_NAME" ]]; then
+  printf 'No relay Container App found in %s\n' "$REGIONAL_RESOURCE_GROUP" >&2
+  exit 1
+fi
 KEY_VAULT_NAME="$(az deployment group show \
   --resource-group "$SHARED_RESOURCE_GROUP" \
   --name "$BASE_NAME-shared" \

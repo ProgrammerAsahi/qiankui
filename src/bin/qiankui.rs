@@ -28,7 +28,7 @@ use qiankui::{
     inbound::{
         self, DEFAULT_DIRECT_TIMEOUT, DirectDialer, RoutedOpener, SelfListeners, TransparentHandler,
     },
-    limits::ClientLimits,
+    limits::DropReporter,
     routing::{Router, RoutingTable},
     runtime::{HangupSignal, shutdown_signal},
     selector::{RelayGroup, SelectorPolicy},
@@ -613,7 +613,8 @@ async fn run_proxy(
     for (spec, listener, group) in listeners {
         let name = spec.name.clone();
         let active = active.clone();
-        let limits = ClientLimits::default();
+        let limits = config.limits.clone();
+        let drops = DropReporter::new(&name, Some(log.clone()));
         let opener = router
             .clone()
             .map(|router| RoutedOpener::new(&name, router, groups.clone(), dialer.clone()));
@@ -640,13 +641,15 @@ async fn run_proxy(
             Some(opener) if config.routing.is_some() => {
                 servers.spawn(async move {
                     let opener = Arc::new(opener);
-                    let result = socks5::serve_counted(listener, opener, limits, active).await;
+                    let result =
+                        socks5::serve_counted(listener, opener, limits, active, drops).await;
                     (name, result)
                 });
             }
             _ => {
                 servers.spawn(async move {
-                    let result = socks5::serve_counted(listener, group, limits, active).await;
+                    let result =
+                        socks5::serve_counted(listener, group, limits, active, drops).await;
                     (name, result)
                 });
             }

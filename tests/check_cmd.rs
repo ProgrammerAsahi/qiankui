@@ -108,7 +108,7 @@ fn relay_entry(name: &str, transport: &str, port: u16, token: &str) -> String {
 /// A gateway with every section. The relay does not exist.
 fn gateway_config() -> String {
     format!(
-        r#"schema_version = 2
+        r#"schema_version = 1
 {}
 [[groups]]
 name = "auto"
@@ -198,7 +198,12 @@ fn problems_fail_the_check_and_are_named() -> anyhow::Result<()> {
         ("relay.token", "missing.token", "could not read token_file"),
         ("0.0.0.0:5354", "127.0.0.1:5354", "is a loopback address"),
         ("cert.pem", "empty.txt", "contains no certificates"),
-        ("schema_version = 2", "schema_version", "line 1, column"),
+        ("schema_version = 1", "schema_version", "line 1, column"),
+        (
+            "schema_version = 1",
+            "schema_version = 2",
+            "schema_version 2 is newer",
+        ),
     ] {
         let config = gateway_config();
         assert!(config.contains(old), "{old}");

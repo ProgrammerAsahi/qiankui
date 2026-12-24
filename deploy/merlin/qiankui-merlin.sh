@@ -9,6 +9,8 @@
 #                      --probe-relays also tests the relays
 #   status             Show rules, switch, process, and slots
 #   start|stop|restart Manage the qiankui process
+#   watchdog           Start the process again if it died; run by cron every minute, and
+#                      quiet after `stop`
 #   reload             Load changed address and domain lists without a restart
 #   upgrade <new-bin>  Install into the inactive slot, start it, and wait for `commit`
 #   commit             Keep the upgraded binary
@@ -16,7 +18,8 @@
 #
 # Interception only happens while the ipset `qiankui_alive` has entries. They expire on
 # their own, so a crashed, hung, or disconnected qiankui gives the LAN its ordinary
-# connection back without any process having to clean up.
+# connection back without any process having to clean up. Only the devices listed in
+# QK_STRICT_SRC are cut off from foreign addresses instead.
 #
 # This script never touches the OUTPUT chain or the configuration of dnsmasq. Its rules
 # cover IPv4 only, so `apply` refuses to run while the LAN has global IPv6 addresses.
@@ -46,9 +49,12 @@ fi
 : "${QK_MODE:=redirect}"                     # redirect or tproxy
 : "${QK_TCP_PORT:=7892}"                     # Port of the redirect or tproxy inbound
 : "${QK_DNS_PORT:=5354}"                     # Port of [dns] listen
-: "${QK_TCP_DPORTS:=}"                       # Such as 80,443; empty intercepts every port
+# TCP ports to intercept, separated by commas. The relays refuse every port that is not in
+# their --ports, so this must be a subset of it. Set to "", it intercepts every port.
+: "${QK_TCP_DPORTS=80,443}"
 : "${QK_RELAY_IPS:=}"                        # Relay IPv4 addresses, separated by spaces
 : "${QK_BYPASS_NETS:=}"                      # More IPv4 networks that stay direct
+: "${QK_STRICT_SRC:=}"                       # LAN IPv4 addresses that never fail open
 : "${QK_ALLOW_IPV6:=0}"                      # 1 accepts that LAN IPv6 bypasses every rule
 : "${QK_ALIVE_TIMEOUT:=15}"                  # Seconds without a heartbeat until fail-open
 : "${QK_COMMIT_SECS:=300}"                   # Seconds to confirm an upgrade
@@ -59,6 +65,7 @@ SET_ALIVE=qiankui_alive
 SET_CN=qiankui_cn
 SET_BYPASS=qiankui_bypass
 CHAINS='QIANKUI_TCP QIANKUI_DNS QIANKUI_UDP'
+STRICT_CHAIN=QIANKUI_STRICT
 TABLES='nat mangle filter'
 # Private, loopback, link-local, multicast, and other addresses that are never public.
 RESERVED_NETS='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12
@@ -70,6 +77,8 @@ PID_FILE=$QK_RUN/qiankui.pid
 TIMER_FILE=$QK_RUN/rollback-timer.pid
 CURRENT_FILE=$QK_DIR/current
 PENDING_FILE=$QK_DIR/pending
+# Written by `stop` for the watchdog. A reboot clears it together with $QK_RUN.
+STOP_FILE=$QK_RUN/stopped
 LOCK=$QK_RUN/lock
 
 say() {
@@ -118,6 +127,16 @@ check_settings() {
         die "QK_COMMIT_SECS must be a number of seconds"
 }
 
+# Every entry has to become a rule: one that was skipped would leave its device open.
+check_strict_sources() {
+    case $QK_STRICT_SRC in
+        *:*) die "QK_STRICT_SRC cannot contain IPv6 addresses; the rules cover IPv4 only" ;;
+    esac
+    # shellcheck disable=SC2086
+    printf '%s\n' $QK_STRICT_SRC | read_networks - >/dev/null ||
+        die "QK_STRICT_SRC contains something that is not an IPv4 address or network"
+}
+
 make_run_dir() {
     [ -d "$QK_RUN" ] || (umask 077 && mkdir -p "$QK_RUN") || die "cannot create $QK_RUN"
 }
@@ -129,13 +148,18 @@ unlock() {
 # Serializes every command that changes something. Background processes must close
 # descriptor 9, or they would keep holding the lock.
 lock() {
+    lock_within 60 || die "another command is still running"
+}
+
+# lock_within <tries, one second apart>
+lock_within() {
     make_run_dir
     lock_tries=0
     if command -v flock >/dev/null 2>&1; then
         exec 9>"$LOCK" || die "cannot open $LOCK"
         until flock -n 9; do
             lock_tries=$((lock_tries + 1))
-            [ "$lock_tries" -lt 60 ] || die "another command is still running"
+            [ "$lock_tries" -lt "$1" ] || return 1
             sleep 1
         done
         return 0
@@ -148,7 +172,7 @@ lock() {
             rm -rf "$LOCK.d"
             continue
         fi
-        [ "$lock_tries" -lt 60 ] || die "another command is still running"
+        [ "$lock_tries" -lt "$1" ] || return 1
         sleep 1
     done
     echo $$ >"$LOCK.d/pid"
@@ -283,17 +307,22 @@ load_bypass_set() {
     die "check QK_RELAY_IPS and QK_BYPASS_NETS: only IPv4 addresses and networks are allowed"
 }
 
-# Deletes the chains and whatever refers to them, including leftovers of other settings.
+# delete_chain <table> <chain>: also deletes the jumps to it.
+delete_chain() {
+    ipt -t "$1" -S 2>/dev/null | sed -n "s/^-A \(.* -j $2\) *$/\1/p" |
+        while read -r rule; do
+            # shellcheck disable=SC2086
+            ipt -t "$1" -D $rule
+        done
+    ipt -t "$1" -F "$2" 2>/dev/null
+    ipt -t "$1" -X "$2" 2>/dev/null
+}
+
+# Deletes the interception, including leftovers of other settings.
 remove_rules() {
     for table in $TABLES; do
         for chain in $CHAINS; do
-            ipt -t "$table" -S 2>/dev/null | sed -n "s/^-A \(.* -j $chain\) *$/\1/p" |
-                while read -r rule; do
-                    # shellcheck disable=SC2086
-                    ipt -t "$table" -D $rule
-                done
-            ipt -t "$table" -F "$chain" 2>/dev/null
-            ipt -t "$table" -X "$chain" 2>/dev/null
+            delete_chain "$table" "$chain"
         done
     done
     if command -v ip >/dev/null 2>&1; then
@@ -352,7 +381,19 @@ add_tcp_rules() {
             intercept_tcp nat QIANKUI_TCP REDIRECT --to-ports "$QK_TCP_PORT"
         return
     fi
-    new_chain mangle QIANKUI_TCP && bypass mangle QIANKUI_TCP &&
+    ipt -t mangle -N QIANKUI_TCP || return 1
+    # Packets of intercepted connections belong to a local socket. They keep reaching it
+    # while the switch is off for a moment, as they do in redirect mode.
+    ipt -t mangle -A QIANKUI_TCP -p tcp -m socket --transparent \
+        -j MARK --set-xmark "$QK_TPROXY_MARK/$QK_TPROXY_MARK" 2>/dev/null &&
+        ipt -t mangle -A QIANKUI_TCP -m mark --mark "$QK_TPROXY_MARK/$QK_TPROXY_MARK" -j RETURN ||
+        say "warning: no socket match; intercepted connections break when the switch goes off" >&2
+    ipt -t mangle -A QIANKUI_TCP -m set ! --match-set "$SET_ALIVE" dst -j RETURN || return 1
+    # A connection that left directly while the switch was off has a translated source.
+    # Its other end knows nothing of the client, so taking it over now would reset it.
+    ipt -t mangle -A QIANKUI_TCP -m conntrack --ctstate SNAT -j RETURN 2>/dev/null ||
+        say "warning: no conntrack match; direct connections break when the switch goes on" >&2
+    bypass mangle QIANKUI_TCP &&
         # The mangle table comes first, so leave DNS to QIANKUI_DNS.
         ipt -t mangle -A QIANKUI_TCP -p tcp --dport 53 -j RETURN &&
         intercept_tcp mangle QIANKUI_TCP TPROXY --on-port "$QK_TCP_PORT" \
@@ -366,6 +407,37 @@ add_udp_rules() {
     new_chain filter QIANKUI_UDP && bypass filter QIANKUI_UDP &&
         ipt -t filter -A QIANKUI_UDP -p udp --dport 443 \
             -j REJECT --reject-with icmp-port-unreachable
+}
+
+# Without a heartbeat, everyone else falls back to a direct connection, but devices that
+# must only ever appear in one region are refused. The new chain takes effect before the
+# old one goes away, so there is no moment in which they could slip through.
+apply_strict_rules() {
+    strict_new=${STRICT_CHAIN}_NEW
+    delete_chain filter "$strict_new"
+    if [ -z "$QK_STRICT_SRC" ]; then
+        delete_chain filter "$STRICT_CHAIN"
+        return 0
+    fi
+    if fill_strict_chain "$strict_new" &&
+        ipt -t filter -I FORWARD -i "$QK_LAN_IF" -j "$strict_new"; then
+        delete_chain filter "$STRICT_CHAIN"
+        ipt -t filter -E "$strict_new" "$STRICT_CHAIN"
+        return
+    fi
+    delete_chain filter "$strict_new"
+    return 1
+}
+
+fill_strict_chain() {
+    ipt -t filter -N "$1" &&
+        ipt -t filter -A "$1" -m set --match-set "$SET_ALIVE" dst -j RETURN &&
+        bypass filter "$1" || return 1
+    for source in $QK_STRICT_SRC; do
+        ipt -t filter -A "$1" -s "$source" -p tcp -j REJECT --reject-with tcp-reset &&
+            ipt -t filter -A "$1" -s "$source" -p udp \
+                -j REJECT --reject-with icmp-port-unreachable || return 1
+    done
 }
 
 # The jumps come last, so packets only ever see complete chains.
@@ -388,10 +460,24 @@ check_lan_ipv6() {
         "QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
 }
 
+# A set keeps the timeout it was created with, and one that rules refer to cannot be
+# destroyed. Swapping in an empty one works; the next heartbeat fills it.
+renew_alive_set() {
+    ipset destroy "${SET_ALIVE}_new" 2>/dev/null
+    ipset create "${SET_ALIVE}_new" hash:net family inet timeout "$QK_ALIVE_TIMEOUT" || return 1
+    if set_exists "$SET_ALIVE" && ipset swap "${SET_ALIVE}_new" "$SET_ALIVE"; then
+        ipset destroy "${SET_ALIVE}_new"
+        return 0
+    fi
+    ipset destroy "${SET_ALIVE}_new"
+    return 1
+}
+
 load_sets() {
     # The match has to exist before the first rule refers to it. Entries stay as they are:
     # only a heartbeat turns the interception on.
-    ipset -exist create "$SET_ALIVE" hash:net family inet timeout "$QK_ALIVE_TIMEOUT" ||
+    ipset -exist create "$SET_ALIVE" hash:net family inet timeout "$QK_ALIVE_TIMEOUT" 2>/dev/null ||
+        renew_alive_set ||
         die "ipset hash:net with timeouts is not supported here"
     load_bypass_set
     load_domestic_set
@@ -399,9 +485,11 @@ load_sets() {
 
 cmd_apply() {
     check_lan_ipv6
+    check_strict_sources
     [ -n "$QK_RELAY_IPS" ] ||
         say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
     load_sets
+    apply_strict_rules || die "could not install the rules for QK_STRICT_SRC; nothing else was changed"
     remove_rules
     if add_dns_rules && add_tcp_rules && add_udp_rules && add_jumps; then
         flush_flow_cache
@@ -410,11 +498,14 @@ cmd_apply() {
     fi
     remove_rules
     flush_flow_cache
-    die "could not install the rules; removed them again, traffic is direct"
+    die "could not install the rules; removed them again, traffic is direct" \
+        "${QK_STRICT_SRC:+except for QK_STRICT_SRC, whose foreign traffic is refused}"
 }
 
 cmd_remove() {
     remove_rules
+    delete_chain filter "$STRICT_CHAIN"
+    delete_chain filter "${STRICT_CHAIN}_NEW"
     for set in "$SET_ALIVE" "$SET_CN" "$SET_BYPASS"; do
         ipset destroy "${set}_new" 2>/dev/null
         ! set_exists "$set" || ipset destroy "$set" || say "warning: ipset $set is in use" >&2
@@ -497,6 +588,15 @@ fail_open_now() {
     fi
 }
 
+# Conntrack sends a client that keeps its source port to the old destination, so queries
+# would go on to a port that is closed now.
+forget_dns_flows() {
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -D -p udp --dport 53 >/dev/null 2>&1
+    fi
+    return 0
+}
+
 # ----- Process -----
 
 # Whether the PID in file $1 runs a command line that contains $2.
@@ -525,6 +625,7 @@ write_state() {
 }
 
 start_daemon() {
+    rm -f "$STOP_FILE"
     ! daemon_running || return 0
     slot=$(current_slot) || die "nothing is installed; run: $0 upgrade <binary>"
     # HUP is ignored only until the client installs its own handler for it.
@@ -559,7 +660,29 @@ stop_daemon() {
         fail_open_now
         say "stopped"
     fi
+    forget_dns_flows
     rm -f "$PID_FILE"
+}
+
+cmd_stop() {
+    : >"$STOP_FILE" || say "warning: cannot write $STOP_FILE; the watchdog will undo this" >&2
+    stop_daemon
+}
+
+# For cron: silent unless the process died. It does not see a hung process, but that
+# sends no heartbeat, so the LAN is direct.
+cmd_watchdog() {
+    watchdog_needed || return 0
+    # Another command is at work, perhaps starting the process. Look again next time.
+    lock_within 5 || return 0
+    watchdog_needed || return 0
+    say "the client died; starting it again (last output:" \
+        "$(tail -n 1 "$QK_RUN/qiankui.log" 2>/dev/null))"
+    cmd_start
+}
+
+watchdog_needed() {
+    [ ! -e "$STOP_FILE" ] && current_slot >/dev/null && ! daemon_running
 }
 
 cmd_start() {
@@ -689,6 +812,12 @@ cmd_auto_rollback() {
     read -r _ pending_token 2>/dev/null <"$PENDING_FILE" || return 0
     [ "$pending_token" = "$1" ] || return 0
     say "the upgrade was not committed in time"
+    if [ -e "$STOP_FILE" ]; then
+        stop_timer
+        restore_previous
+        say "slot $(current_slot) is active again, but stays stopped"
+        return
+    fi
     do_rollback
 }
 
@@ -717,6 +846,11 @@ cmd_status() {
         done
         echo "Chain $chain: $found"
     done
+    if [ -n "$QK_STRICT_SRC" ]; then
+        found=missing
+        ! ipt -t filter -S FORWARD 2>/dev/null | grep -q -- "-j $STRICT_CHAIN *$" || found="in filter"
+        echo "Chain $STRICT_CHAIN: $found"
+    fi
     for set in "$SET_CN" "$SET_BYPASS"; do
         if set_exists "$set"; then
             echo "Set $set: $(set_size "$set") networks"
@@ -728,7 +862,9 @@ cmd_status() {
     if daemon_running; then
         echo "Process: $running_pid, slot $slot"
     else
-        echo "Process: not running, slot $slot"
+        stopped=
+        [ ! -e "$STOP_FILE" ] || stopped=", stopped on purpose"
+        echo "Process: not running, slot $slot$stopped"
     fi
     if [ -f "$PENDING_FILE" ]; then
         echo "Upgrade: waiting for commit"
@@ -770,7 +906,11 @@ case $command in
         ;;
     stop)
         lock
-        stop_daemon
+        cmd_stop
+        ;;
+    watchdog)
+        check_settings
+        cmd_watchdog
         ;;
     restart)
         check_settings

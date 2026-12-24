@@ -9,9 +9,20 @@
 #
 # The guide is docs/ROUTER.md. Check the result with: qiankui check --config <file>
 
-schema_version = 2
+schema_version = 1
+
+# ----- Limits -----
+
+# LAN connections served at a time, for each inbound below; the rest is dropped and logged.
+[limits]
+max_inbound_connections = 256
 
 # ----- Relays -----
+#
+# max_connections x max_concurrent_streams is the number of connections that a relay can
+# carry. Here it equals max_inbound_connections, so that a full pool never limits the LAN.
+# In router builds, a download that the LAN device does not read holds up to 64 KiB; see
+# initial_stream_window in docs/DEPLOYMENT.md.
 
 # Primary: a VPS with Caddy in front of the relay.
 [[relays]]
@@ -21,6 +32,8 @@ transport = "h2-stream"
 endpoint = "https://relay.example.com:443"
 path = "/replace-with-random-path"
 token_file = "/jffs/addons/qiankui/jp-vps.token"
+max_connections = 4
+max_concurrent_streams = 64
 # Resolves the endpoint without the router's own DNS, which may depend on this client.
 bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 
@@ -29,11 +42,13 @@ bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 name = "jp-azure"
 region = "jp"
 transport = "h2-stream"
-endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+endpoint = "https://relay-japaneast.example.azurecontainerapps.io:8443"
 path = "/qiankui/v2"
 ca = "/jffs/addons/qiankui/azure-ca.pem"
 ca_mode = "custom_only"
 token_file = "/jffs/addons/qiankui/jp-azure.token"
+max_connections = 4
+max_concurrent_streams = 64
 bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 
 [[relays]]
@@ -43,6 +58,8 @@ transport = "h2-stream"
 endpoint = "https://us.example.com:443"
 path = "/replace-with-random-path"
 token_file = "/jffs/addons/qiankui/us-vps.token"
+max_connections = 4
+max_concurrent_streams = 64
 bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 
 # ----- Groups -----
@@ -70,12 +87,13 @@ group = "auto"
 sniff = true
 sniff_timeout_ms = 200
 
-# SOCKS5 has no authentication. The firewall must drop connections from the WAN to this
-# port, as Asuswrt-Merlin does by default.
+# Replace 192.168.50.1 with the LAN address of the router. SOCKS5 has no authentication
+# here, so never listen on 0.0.0.0: that includes the WAN address, and only the firewall
+# would keep strangers from using the relay.
 [[inbounds]]
 name = "us-socks"
 kind = "socks5"
-listen = "0.0.0.0:1081"
+listen = "192.168.50.1:1081"
 group = "us"
 
 # ----- Split routing, for every inbound above -----

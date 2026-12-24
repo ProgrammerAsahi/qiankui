@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -36,9 +37,20 @@ struct Args {
     #[arg(long)]
     h2c: bool,
 
-    /// HTTP/2 request path that carries v2 streams
-    #[arg(long, default_value = DEFAULT_PATH)]
-    path: String,
+    /// Refuse HTTP/1.1: TLS offers only "h2", which disables the h1-connect carrier
+    #[arg(long)]
+    h2_only: bool,
+
+    /// HTTP/2 request path that carries v2 streams [default: /qiankui/v2]
+    ///
+    /// Other local users can read command lines, so keep a secret path in --path-file or
+    /// QIANKUI_RELAY_PATH instead.
+    #[arg(long, conflicts_with = "path_file")]
+    path: Option<String>,
+
+    /// File that contains the request path (or set QIANKUI_RELAY_PATH)
+    #[arg(long, value_name = "PATH")]
+    path_file: Option<PathBuf>,
 
     /// Header that carries the bearer token on v2 streams
     #[arg(long, default_value = DEFAULT_AUTH_HEADER)]
@@ -85,6 +97,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         bail!("connect-timeout must be between 1 and 300000 milliseconds");
     }
     let tls = tls_files(&args)?;
+    let (path, path_source) = request_path(
+        args.path.clone(),
+        args.path_file.as_deref(),
+        std::env::var_os("QIANKUI_RELAY_PATH"),
+    )?;
     let credentials = load_credentials(args.token.clone(), args.credentials_file.as_deref())?;
     let allowed_ports = parse_allowed_ports(&args.ports)?;
     let policy = Policy::new(
@@ -93,13 +110,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Duration::from_millis(args.connect_timeout),
     )?;
     let config = match tls {
-        Some((cert, key)) => RelayConfig::new(cert, key, credentials, policy)?,
+        Some((cert, key)) => {
+            RelayConfig::new(cert, key, credentials, policy)?.with_h2_only(args.h2_only)?
+        }
         None => RelayConfig::h2c(credentials, policy),
     };
     let config = Arc::new(
         config
-            .with_path(args.path.clone())
-            .context("invalid --path")?
+            .with_path(path)
+            .with_context(|| format!("the path from {path_source} is invalid"))?
             .with_auth_header(&args.auth_header)
             .context("invalid --auth-header")?
             .with_dns_upstream(args.dns_upstream),
@@ -116,10 +135,13 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 "Warning: --h2c carries credentials in plaintext; bind it to a loopback address behind a TLS reverse proxy."
             );
         }
+    } else if args.h2_only {
+        println!("Qiankui relay listening on {local} (TLS: HTTP/2 only)");
     } else {
         println!("Qiankui relay listening on {local} (TLS: HTTP/2 and HTTP/1.1 CONNECT)");
     }
-    println!("v2 stream path: {}", config.path());
+    // The path keeps probes away from the relay, so it stays out of the logs.
+    println!("v2 stream path: from {path_source}");
     let mut ports: Vec<_> = allowed_ports.into_iter().collect();
     ports.sort_unstable();
     println!(
@@ -173,6 +195,30 @@ fn reload_tls(config: &RelayConfig) {
         Err(error) => {
             eprintln!("TLS reload failed; still serving the previous certificate: {error:#}")
         }
+    }
+}
+
+/// The request path and a description of where it came from. The path itself must not
+/// appear in any message.
+fn request_path(
+    argument: Option<String>,
+    file: Option<&Path>,
+    environment: Option<OsString>,
+) -> anyhow::Result<(String, &'static str)> {
+    if let Some(path) = argument {
+        return Ok((path, "--path"));
+    }
+    if let Some(file) = file {
+        let contents = std::fs::read_to_string(file)
+            .with_context(|| format!("could not read --path-file {}", file.display()))?;
+        return Ok((contents.trim().to_owned(), "--path-file"));
+    }
+    match environment.map(OsString::into_string) {
+        // An empty value is rejected later: falling back to the well-known default would
+        // hide a mistake in the environment file.
+        Some(Ok(path)) => Ok((path.trim().to_owned(), "QIANKUI_RELAY_PATH")),
+        Some(Err(_)) => bail!("QIANKUI_RELAY_PATH is not valid UTF-8"),
+        None => Ok((DEFAULT_PATH.to_owned(), "the built-in default")),
     }
 }
 
@@ -238,11 +284,44 @@ mod tests {
             tls_files(&args).unwrap(),
             Some((Path::new("c.pem"), Path::new("k.pem")))
         );
-        assert_eq!(args.path, "/qiankui/v2");
+        assert_eq!(args.path, None);
+        assert!(!args.h2_only);
         assert_eq!(args.auth_header, "authorization");
         assert_eq!(args.dns_upstream, "1.1.1.1:53".parse().unwrap());
         assert!(tls_files(&parse(&[])).is_err());
         assert!(tls_files(&parse(&["--cert", "c.pem"])).is_err());
+    }
+
+    #[test]
+    fn the_request_path_has_several_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("path");
+        std::fs::write(&file, "/from-file\n").unwrap();
+        let argument = || Some("/from-argument".to_owned());
+        let environment = || Some(OsString::from("/from-environment"));
+
+        let resolve = |argument, file, environment| {
+            request_path(argument, file, environment).map(|(path, _)| path)
+        };
+        assert_eq!(
+            resolve(argument(), None, environment()).unwrap(),
+            "/from-argument"
+        );
+        assert_eq!(
+            resolve(None, Some(&file), environment()).unwrap(),
+            "/from-file"
+        );
+        assert_eq!(
+            resolve(None, None, environment()).unwrap(),
+            "/from-environment"
+        );
+        assert_eq!(resolve(None, None, None).unwrap(), DEFAULT_PATH);
+        // An empty variable must not select the well-known default.
+        assert_eq!(resolve(None, None, Some(OsString::new())).unwrap(), "");
+        assert!(resolve(None, Some(&directory.path().join("missing")), None).is_err());
+
+        let both = ["qiankui-relay", "--path", "/a", "--path-file", "b"];
+        assert!(Args::try_parse_from(both).is_err());
     }
 
     #[test]
@@ -264,7 +343,7 @@ mod tests {
             "--dns-upstream",
             "[2606:4700:4700::1111]:53",
         ]);
-        assert_eq!(args.path, "/edge");
+        assert_eq!(args.path.as_deref(), Some("/edge"));
         assert_eq!(args.auth_header, "x-relay-auth");
         assert!(args.dns_upstream.is_ipv6());
         assert!(Args::try_parse_from(["qiankui-relay", "--dns-upstream", "resolver"]).is_err());

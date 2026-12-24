@@ -176,6 +176,15 @@ if [ -n "$binary" ]; then
     fi
 fi
 
+# update-rules.sh calculates with IPv4 addresses, which do not fit into 31 bits.
+if [ "$(awk 'BEGIN { print (3000000000 % 1 == 0) ? "ok" : "bad" }' 2>/dev/null)" = ok ] &&
+    [ "$(awk 'BEGIN { print (3000000001 % 256 == 1 && 4294967295 % (2 ^ 31) == 2147483647) ? "ok" : "bad" }' \
+        2>/dev/null)" = ok ]; then
+    row OK "awk arithmetic" "32-bit addresses are exact"
+else
+    row FAIL "awk arithmetic" "awk cannot calculate with 32-bit addresses"
+fi
+
 # ----- Netfilter -----
 if have iptables; then
     if iptables -w -t nat -S PREROUTING >/dev/null 2>&1; then
@@ -230,6 +239,19 @@ if have ipset; then
         fi
         ipset destroy "$first" 2>/dev/null
         ipset destroy "$second" 2>/dev/null
+        # Heartbeats renew entries that still exist, which must restart their timeout.
+        if {
+            ipset create "$first" hash:net timeout 15 &&
+                ipset add "$first" 128.0.0.0/1 timeout 2 &&
+                ipset -exist add "$first" 128.0.0.0/1 timeout 30 &&
+                sleep 3 &&
+                ipset test "$first" 192.0.2.1
+        } >/dev/null 2>&1; then
+            row OK "ipset renewal" "adding an entry again restarts its timeout"
+        else
+            row FAIL "ipset renewal" "entries expire although they are added again"
+        fi
+        ipset destroy "$first" 2>/dev/null
     else
         row INFO "ipset in the kernel" "not tested; add --active to test it"
     fi

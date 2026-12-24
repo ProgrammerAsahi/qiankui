@@ -12,8 +12,10 @@ Type=simple
 User=qiankui
 Group=qiankui
 # Loopback only: Caddy terminates public TLS and forwards the secret path as h2c.
-# The path must match the `handle` path in /etc/caddy/Caddyfile.
-ExecStart=/usr/local/bin/qiankui-relay --h2c --listen 127.0.0.1:8443 --credentials-file /etc/qiankui/credentials.toml --path /replace-with-random-path --ports 80,443
+# relay.env contains QIANKUI_RELAY_PATH=/<random path>, which must match the path in
+# /etc/caddy/Caddyfile. On the command line, every local user could read it.
+EnvironmentFile=/etc/qiankui/relay.env
+ExecStart=/usr/local/bin/qiankui-relay --h2c --listen 127.0.0.1:8443 --credentials-file /etc/qiankui/credentials.toml --ports 80,443
 Restart=on-failure
 RestartSec=2
 LimitNOFILE=65536

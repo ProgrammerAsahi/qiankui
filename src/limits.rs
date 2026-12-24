@@ -7,7 +7,12 @@
 use std::{io, sync::Arc, time::Duration};
 
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    time::Instant,
+};
+
+use crate::status::RingLog;
 
 /// Default idle timeout for an established bidirectional stream.
 pub const DEFAULT_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -15,6 +20,14 @@ pub const DEFAULT_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_H2_UNAUTHENTICATED_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default time an HTTP/2 connection may stay open with no stream in flight.
 pub const DEFAULT_H2_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default number of local connections one listener serves at a time.
+pub const DEFAULT_MAX_INBOUND_CONNECTIONS: usize = 256;
+/// Upper bound for a configured `max_inbound_connections`; each connection needs at least
+/// two file descriptors.
+pub const MAX_INBOUND_CONNECTIONS: usize = 16_384;
+/// Shortest time between two reports of dropped connections from one listener.
+const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Server-side limits for the relay.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,7 +101,7 @@ impl RelayLimits {
     }
 }
 
-/// Client-side limits for the local SOCKS5 listener.
+/// Client-side limits, applied to each local listener separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientLimits {
     /// Local connections accepted and not yet closed.
@@ -102,7 +115,7 @@ pub struct ClientLimits {
 impl Default for ClientLimits {
     fn default() -> Self {
         Self {
-            max_inbound_connections: 256,
+            max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
             bridge_idle_timeout: DEFAULT_BRIDGE_IDLE_TIMEOUT,
             stream_open_timeout: Duration::from_secs(30),
         }
@@ -331,9 +344,82 @@ pub async fn accept_resilient(
     }
 }
 
+/// Reports connections that one listener dropped because all of its slots were taken.
+///
+/// The first drop is reported at once, later ones at most once per minute with their
+/// number, so an overload cannot push everything else out of the log.
+#[derive(Debug, Default)]
+pub struct DropReporter {
+    log: Option<Arc<RingLog>>,
+    listener: String,
+    dropped: u64,
+    reported: Option<Instant>,
+}
+
+impl DropReporter {
+    /// `log` of `None` reports nothing.
+    pub fn new(listener: impl Into<String>, log: Option<Arc<RingLog>>) -> Self {
+        Self {
+            log,
+            listener: listener.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Counts one dropped connection; `limit` is the number of slots.
+    pub fn record(&mut self, limit: usize) {
+        self.record_at(limit, Instant::now());
+    }
+
+    fn record_at(&mut self, limit: usize, now: Instant) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        self.dropped += 1;
+        if self
+            .reported
+            .is_some_and(|last| now.duration_since(last) < DROP_REPORT_INTERVAL)
+        {
+            return;
+        }
+        log.warn(&format!(
+            "inbound {}: dropped {} connection(s); all {limit} slots (max_inbound_connections) are in use",
+            self.listener, self.dropped
+        ));
+        self.dropped = 0;
+        self.reported = Some(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_connections_are_reported_at_a_limited_rate() {
+        let log = Arc::new(RingLog::new(8));
+        let mut drops = DropReporter::new("lan", Some(log.clone()));
+        let start = Instant::now();
+        for _ in 0..100 {
+            drops.record_at(256, start);
+        }
+        assert_eq!(log.len(), 1);
+        let later = start + DROP_REPORT_INTERVAL;
+        drops.record_at(256, later);
+        drops.record_at(256, later);
+        let messages: Vec<_> = log
+            .entries()
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("inbound lan: dropped 1 connection"));
+        // The 99 drops that were not reported yet, and the one that triggered the report.
+        assert!(messages[1].contains("dropped 100 connection"));
+        assert!(messages[1].contains("all 256 slots"));
+        // Without a log there is nothing to do.
+        DropReporter::default().record(1);
+    }
 
     #[test]
     fn admission_rejects_immediately_when_full_and_recovers() {

@@ -59,6 +59,8 @@ done
 
 ROOT="$(git rev-parse --show-toplevel)"
 REGIONS_FILE="$ROOT/deploy/azure/regions.json"
+# shellcheck source=deploy/azure/app-name.sh
+source "$ROOT/deploy/azure/app-name.sh"
 TEMPORARY="$(mktemp -d)"
 trap 'rm -rf "$TEMPORARY"' EXIT
 
@@ -101,6 +103,25 @@ wait_for_revision() {
   return 1
 }
 
+# Find every relay first, so that nothing is rotated if one cannot be found.
+regions=()
+app_names=()
+while IFS= read -r region_slug; do
+  app_name="$(relay_app_name "$BASE_NAME" "$BASE_NAME-$region_slug" "$region_slug" </dev/null)"
+  if [[ -z "$app_name" ]]; then
+    printf 'No relay Container App found in %s\n' "$BASE_NAME-$region_slug" >&2
+    exit 1
+  fi
+  regions+=("$region_slug")
+  app_names+=("$app_name")
+done < <(jq -r --arg selected "$SELECTED_REGION" \
+  '.regions[] | select($selected == "" or .slug == $selected) | .slug' \
+  "$REGIONS_FILE")
+if (( ${#regions[@]} == 0 )); then
+  printf 'Region not found in %s: %s\n' "$REGIONS_FILE" "$SELECTED_REGION" >&2
+  exit 2
+fi
+
 KEY_VAULT_NAME="$(shared_output keyVaultName)"
 RUNTIME_IDENTITY_ID="$(shared_output runtimeIdentityId)"
 
@@ -113,11 +134,10 @@ TOKEN_SECRET_ID="$(az keyvault secret set \
   --query id \
   --output tsv)"
 
-matched=false
-while IFS= read -r region_slug; do
-  matched=true
+for index in "${!regions[@]}"; do
+  region_slug="${regions[$index]}"
+  app_name="${app_names[$index]}"
   resource_group="${BASE_NAME}-${region_slug}"
-  app_name="${BASE_NAME}-relay-${region_slug}"
   printf 'Updating token secret and restarting relay (%s)\n' "$region_slug"
   az containerapp secret set \
     --resource-group "$resource_group" \
@@ -135,13 +155,6 @@ while IFS= read -r region_slug; do
     --revision "$revision" \
     --output none
   wait_for_revision "$resource_group" "$app_name" "$revision"
-done < <(jq -r --arg selected "$SELECTED_REGION" \
-  '.regions[] | select($selected == "" or .slug == $selected) | .slug' \
-  "$REGIONS_FILE")
-
-if [[ "$matched" != true ]]; then
-  printf 'Region not found in %s: %s\n' "$REGIONS_FILE" "$SELECTED_REGION" >&2
-  exit 2
-fi
+done
 
 printf 'Relay token rotated and selected revisions are healthy. Run configure-client.sh to update local clients.\n'

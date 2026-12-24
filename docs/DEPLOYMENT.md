@@ -45,7 +45,7 @@ If you build in CI, upload only `qiankui-relay` and verify its SHA-256 digest be
 
 ## 4. Recommended: Caddy Front Door with `qiankui-relay --h2c`
 
-In this layout Caddy listens on public `:443`, obtains and renews certificates automatically, and serves an ordinary static website. Only one exact, secret path is reverse-proxied to the relay, as unbuffered HTTP/2 cleartext (h2c) on loopback. Every other request, including `/<secret-path>/anything`, receives the static site. Caddy also strips `X-Forwarded-*` and `Via` headers so the relay never sees client identity or proxy details, and removes `Server` and `Via` from every response so visitors see no sign of a proxy.
+In this layout Caddy listens on public `:443`, obtains and renews certificates automatically, and serves an ordinary static website. Only `POST` requests with an `Authorization` header for one exact, secret path are reverse-proxied to the relay, as unbuffered HTTP/2 cleartext (h2c) on loopback. Every other request, including a `GET` of the secret path and `/<secret-path>/anything`, receives the static site, so probing the secret path without a credential looks like probing any path that does not exist. If the relay rejects a credential, Caddy replaces its answer with that same 404. Caddy also strips `X-Forwarded-*` and `Via` headers so the relay never sees client identity or proxy details, and removes `Server` and `Via` from every response so visitors see no sign of a proxy.
 
 The files used here are:
 
@@ -74,10 +74,13 @@ EOT
 ### 4.2 Generate the secret path
 
 ```sh
-printf '/%s\n' "$(openssl rand -hex 16)"
+RELAY_PATH="/$(openssl rand -hex 16)"
+echo "$RELAY_PATH"
+sudo install -m 0600 -o root -g root /dev/null /etc/qiankui/relay.env
+echo "QIANKUI_RELAY_PATH=$RELAY_PATH" | sudo tee /etc/qiankui/relay.env >/dev/null
 ```
 
-Use the same value in **both** places: the `handle` line of `/etc/caddy/Caddyfile` and the relay's `--path` argument in the unit file. Clients put it in the `path` field of their relay entry (see [section 8](#8-run-the-local-client)). Treat it as a secret, like the token.
+The unit reads `QIANKUI_RELAY_PATH` from `/etc/qiankui/relay.env`. Use the same value in the `path` line of the `@tunnel` matcher in `/etc/caddy/Caddyfile`. Do not pass a secret path with `--path`: every local user can read the command line of a process. `--path-file` reads it from a file instead. The relay never logs the path, only where it came from. Clients put it in the `path` field of their relay entry (see [section 8](#8-run-the-local-client)). Treat it as a secret, like the token.
 
 ### 4.3 Install the Caddyfile, website, and unit
 
@@ -89,7 +92,7 @@ sudo install -m 0644 deploy/caddy/Caddyfile.example /etc/caddy/Caddyfile
 sudo install -m 0644 deploy/caddy/qiankui-relay-h2c.service /etc/systemd/system/qiankui-relay.service
 ```
 
-Edit `/etc/caddy/Caddyfile`: replace `relay.example.com` with your domain and `/replace-with-random-path` with your generated path. Edit `/etc/systemd/system/qiankui-relay.service`: replace `/replace-with-random-path` in `ExecStart` with the same path. The Caddyfile proxies to `127.0.0.1:8443` with `flush_interval -1` and `transport http { versions h2c 2 }`, so tunnel bytes are forwarded immediately and spoken over h2c.
+Edit `/etc/caddy/Caddyfile`: replace `relay.example.com` with your domain and `/replace-with-random-path` with your generated path. If the relay runs with `--auth-header`, use that header in the `@tunnel` matcher instead of `Authorization`. The unit file needs no changes. The Caddyfile proxies to `127.0.0.1:8443` with `flush_interval -1` and `transport http { versions h2c 2 }`, so tunnel bytes are forwarded immediately and spoken over h2c.
 
 Then start both services:
 
@@ -208,6 +211,15 @@ sudo journalctl -u qiankui-relay
 
 The sample unit listens on TCP `443` and permits destination ports `80` and `443`. If you listen on `8443` instead, you can remove both `CAP_NET_BIND_SERVICE` lines from the unit file.
 
+### Reducing what probes can see
+
+A standalone relay answers HTTP/1.1 requests for the legacy `h1-connect` transport, with status codes such as `400` and `401`. Two changes to the unit give an active probe less to work with:
+
+- Add `--h2-only` to `ExecStart` when every client uses `transport = "h2-stream"`. The relay then offers only `h2` in the TLS handshake and closes connections that did not negotiate it, without an answer. Clients that use `h1-connect` can no longer connect, and this includes the ones configured with `--relay` or `config init`.
+- Add `QIANKUI_RELAY_PATH=/<random path>` to `/etc/qiankui/qiankui.env` instead of using the public default `/qiankui/v2`, and set the same `path` in the clients.
+
+The Caddy setup of section 4 needs neither: Caddy answers the probes, and `--h2c` never speaks HTTP/1.1.
+
 ### Reloading certificates without downtime
 
 After your ACME client renews the certificate, reload it in place:
@@ -216,7 +228,7 @@ After your ACME client renews the certificate, reload it in place:
 sudo systemctl reload qiankui-relay
 ```
 
-The unit's `ExecReload` sends `SIGHUP`. The relay re-reads the `--cert` and `--key` paths, builds a new TLS 1.3 configuration (ALPN `h2` and `http/1.1`; 0-RTT disabled), and swaps it in atomically. New handshakes use the new certificate, while existing connections and tunnels continue uninterrupted.
+The unit's `ExecReload` sends `SIGHUP`. The relay re-reads the `--cert` and `--key` paths, builds a new TLS 1.3 configuration (ALPN `h2` and `http/1.1`, or only `h2` with `--h2-only`; 0-RTT disabled), and swaps it in atomically. New handshakes use the new certificate, while existing connections and tunnels continue uninterrupted.
 
 If the files are missing, half-written, or the key does not match the certificate, the relay logs an error to stderr and keeps serving the previous certificate. To avoid partially written files, write the renewed certificate and key to temporary files in the same directory and `mv` them into place before reloading. For example, in a certbot or acme.sh deploy hook:
 
@@ -298,7 +310,11 @@ group = "asia"
 
 Notes on the fields:
 
-- `transport = "h2-stream"` selects the v2 multiplexed transport; the default `h1-connect` is the legacy transport. `path` is the secret path from section 4.2 and defaults to `/qiankui/v2`. It is valid only with `h2-stream`, as are `auth_header`, `max_connections` (default 2) and `max_concurrent_streams` (default 32).
+- `transport = "h2-stream"` selects the v2 multiplexed transport; the default `h1-connect` is the legacy transport. `path` is the secret path from section 4.2 and defaults to `/qiankui/v2`. It is valid only with `h2-stream`, as are `auth_header`, `max_connections` (default 2), `max_concurrent_streams` (default 32), `initial_stream_window`, and `initial_connection_window`.
+- `max_connections` × `max_concurrent_streams` is the number of connections one relay entry can carry. When that is used up, new connections go to the next member of the group; the full relay is not treated as failed. A connection is refused only if every member is full.
+- `initial_stream_window` (65535 bytes to 16 MiB) is how much the client buffers for one stream whose reader is slow, and limits the speed of a single download to about one window per round trip. `initial_connection_window` is the same for a whole HTTP/2 connection and must be at least `max_concurrent_streams` × `initial_stream_window`; if you leave it out, it is raised to that value when needed. The defaults are 256 KiB and 8 MiB, or 64 KiB and 2 MiB in router builds.
+- `[limits] max_inbound_connections` (default 256, at most 16384) limits the open connections of each inbound. Connections above the limit are closed, and the event log reports how many, at most once a minute.
+- `schema_version` is `1`. A version newer than the client supports is an error.
 - Use `token_file = "/path/to/token"` instead of an inline `token` to keep secrets out of the config. Each relay needs a `name`, an `endpoint`, and exactly one of `token` or `token_file`.
 - `members` lists relays in priority order; failed members are skipped by a circuit breaker. `on_failure = "reject"` fails the request when no member is usable (the default).
 - If `[[groups]]` is omitted, all relays form one default group. If `[[inbounds]]` is omitted and there is a single group, a default SOCKS5 inbound is created from the top-level `listen` (default `127.0.0.1:1080`); `[[inbounds]]` are required when more than one group exists.
@@ -335,8 +351,9 @@ or set `QIANKUI_STATUS_FILE` and run `qiankui status`.
 - `--allow-private` is **not** enabled on the relay.
 - Bearer tokens are at least 16 bytes (ideally 32 random bytes) and never stored in Git, shell history, or CLI arguments.
 - The credentials file is mode `0600`, owned by the service user, and old credentials are removed after rotation.
-- With Caddy, `--h2c` is bound to loopback only, and the secret path is identical in the Caddyfile and the relay unit.
-- The local SOCKS5 listener binds only to loopback (`127.0.0.1`).
+- With Caddy, `--h2c` is bound to loopback only, and the secret path is identical in the Caddyfile and `/etc/qiankui/relay.env`.
+- Standalone TLS mode: `--h2-only` is set if no client uses `h1-connect`.
+- The local SOCKS5 listener binds only to loopback (`127.0.0.1`), or on a gateway can be reached only from the LAN. It has no authentication.
 - The relay certificate matches its domain and the client does not use `--insecure`.
 - The relay enforces authentication and keeps `--ports` minimal.
 - Cloud security groups and host firewalls expose only the required listening ports.

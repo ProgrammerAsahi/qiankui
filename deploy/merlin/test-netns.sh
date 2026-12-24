@@ -88,24 +88,37 @@ ip -n "$client" route add default via 192.168.50.1
 ip -n "$router" route add default via 100.64.0.1
 ip -n "$internet" route add 192.168.50.0/24 via 100.64.0.2
 in_router sh -c 'echo 1 >/proc/sys/net/ipv4/ip_forward' || exit 1
+# Container software loads br_netfilter, which routers do not have. It would run bridged
+# packets through iptables before they are routed, where TPROXY cannot work.
+in_router sh -c 'echo 0 >/proc/sys/net/bridge/bridge-nf-call-iptables' 2>/dev/null
+# A second LAN device that has no special rules.
+ip -n "$client" addr add 192.168.50.3/24 dev lan0
 
 # ----- Services -----
 
 cat >"$work/serve.py" <<'PYTHON'
-"""serve.py [tcp|udp|tproxy]:address:port=name ...: answers everything with a name."""
+"""serve.py [tcp|udp|tproxy]:address:port=name ...: answers everything with a name.
+
+TCP connections get it once at the start, and again for everything they send."""
 import socket
 import sys
 import threading
 
 
+def answer(connection, name):
+    try:
+        connection.sendall(name)
+        while connection.recv(64):
+            connection.sendall(name)
+    except OSError:
+        pass
+    connection.close()
+
+
 def tcp(listener, name):
     while True:
         connection, _ = listener.accept()
-        try:
-            connection.sendall(name)
-            connection.close()
-        except OSError:
-            pass
+        threading.Thread(target=answer, args=(connection, name), daemon=True).start()
 
 
 def udp(listener, name):
@@ -137,7 +150,7 @@ print("ready", flush=True)
 PYTHON
 
 cat >"$work/ask.py" <<'PYTHON'
-"""ask.py tcp|udp address port: prints the name that answers, or what went wrong."""
+"""ask.py tcp|udp address port [source]: prints the name that answers, or what went wrong."""
 import socket
 import sys
 
@@ -146,6 +159,8 @@ probe = socket.socket(
     socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM
 )
 probe.settimeout(3)
+if len(sys.argv) > 4:
+    probe.bind((sys.argv[4], 0))
 try:
     probe.connect((address, port))
     if kind == "udp":
@@ -155,6 +170,43 @@ except ConnectionRefusedError:
     print("refused")
 except OSError as error:
     print("timeout" if isinstance(error, socket.timeout) else error)
+PYTHON
+
+cat >"$work/hold.py" <<'PYTHON'
+"""hold.py address port file: asks twice over one connection, the second time once the
+file exists, and prints both answers."""
+import os
+import socket
+import sys
+import time
+
+connection = socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)
+print(connection.recv(64).decode(), end=" ", flush=True)
+while not os.path.exists(sys.argv[3]):
+    time.sleep(0.05)
+try:
+    connection.sendall(b"again")
+    print(connection.recv(64).decode() or "closed")
+except OSError as error:
+    print("timeout" if isinstance(error, socket.timeout) else "reset")
+PYTHON
+
+cat >"$work/hammer.py" <<'PYTHON'
+"""hammer.py address port file: connects until the file exists, and prints how many
+connections were made and how many got through."""
+import os
+import socket
+import sys
+
+tried = passed = 0
+while not os.path.exists(sys.argv[3]):
+    tried += 1
+    try:
+        socket.create_connection((sys.argv[1], int(sys.argv[2])), 1).close()
+        passed += 1
+    except OSError:
+        pass
+print("enough" if tried > 100 else tried, passed)
 PYTHON
 
 # serve <namespace> <log> <specs...>
@@ -174,12 +226,34 @@ serve() {
     done
 }
 
+# in_background <script> <arguments...>: `finish` lets it end and prints its output.
+in_background() {
+    rm -f "$work/finish" "$work/finished"
+    script=$1
+    shift
+    {
+        ip netns exec "$client" python3 "$work/$script" "$@" "$work/finish" \
+            >"$work/$script.log" 2>&1
+        : >"$work/finished"
+    } &
+    sleep 0.5
+}
+
+finish() {
+    : >"$work/finish"
+    until [ -e "$work/finished" ]; do
+        sleep 0.1
+    done
+    cat "$work/$script.log"
+}
+
 ask() {
     ip netns exec "$client" python3 "$work/ask.py" "$@"
 }
 
 # UDP sockets need the exact address, or they would answer from another one.
-serve "$internet" internet tcp:0.0.0.0:80=direct tcp:0.0.0.0:53=direct-dns \
+serve "$internet" internet tcp:0.0.0.0:80=direct tcp:0.0.0.0:22=direct \
+    tcp:0.0.0.0:53=direct-dns \
     "udp:$DOMESTIC:443=direct-udp" "udp:$OVERSEAS:443=direct-udp" \
     "udp:$OVERSEAS:3478=direct-udp" "udp:$OVERSEAS:53=direct-dns"
 serve "$router" router tcp:0.0.0.0:7892=proxy tproxy:0.0.0.0:7893=proxy \
@@ -206,7 +280,9 @@ rules() {
 
 run() {
     in_router env QK_CONF=/dev/null QK_DIR="$work/jffs" QK_RUN="$work/run" \
-        QK_CN_FILE="$work/domestic.txt" QK_RELAY_IPS="$RELAY" QK_ALIVE_TIMEOUT=4 \
+        QK_CN_FILE="$work/domestic.txt" QK_RELAY_IPS="$RELAY" \
+        QK_ALIVE_TIMEOUT="${alive_timeout:-4}" QK_STRICT_SRC="${strict_src:-}" \
+        ${tcp_dports+"QK_TCP_DPORTS=$tcp_dports"} \
         QK_COMMIT_SECS="${commit_secs:-300}" QK_MODE="$mode" QK_TCP_PORT="$port" \
         QK_DNS_PORT="${dns_port:-5354}" QK_ALLOW_IPV6="${allow_ipv6:-0}" \
         "$gateway" "$@" >"$work/output" 2>&1
@@ -244,6 +320,8 @@ check_intercepted() {
     check "$1: domestic TCP is direct" direct "$(ask tcp "$DOMESTIC" 80)"
     check "$1: domestic QUIC is direct" direct-udp "$(ask udp "$DOMESTIC" 443)"
     check "$1: relay TCP is direct" direct "$(ask tcp "$RELAY" 80)"
+    # The relays refuse other ports by default, so taking them over would break them.
+    check "$1: overseas SSH is direct" direct "$(ask tcp "$OVERSEAS" 22)"
     for protocol in udp tcp; do
         check "$1: $protocol DNS to the router is split" split-dns \
             "$(ask "$protocol" 192.168.50.1 53)"
@@ -253,6 +331,52 @@ check_intercepted() {
         "$(in_router python3 "$work/ask.py" tcp "$OVERSEAS" 80)"
     check "$1: the router itself still uses dnsmasq" dnsmasq \
         "$(in_router python3 "$work/ask.py" udp 192.168.50.1 53)"
+}
+
+# Devices in QK_STRICT_SRC have no direct connection to foreign addresses at any time.
+test_strict() {
+    for strict_src in fd00::1 192.168.50 '192.168.50.2 nonsense' 0.0.0.0/0; do
+        expect_failure apply
+        check "invalid strict source \"$strict_src\" changes nothing" "$first" "$(rules)"
+    done
+    strict_src='192.168.50.2 192.168.50.128/25'
+    in_router ipset flush qiankui_alive
+    expect_success apply
+    strict=$(rules)
+    expect_success apply
+    check "a second strict apply changes nothing" "$strict" "$(rules)"
+    check "strict off: overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 80)"
+    check "strict off: other overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 22)"
+    for port_number in 53 443 3478; do
+        check "strict off: overseas UDP $port_number is refused" refused \
+            "$(ask udp "$OVERSEAS" "$port_number")"
+    done
+    check "strict off: domestic TCP is direct" direct "$(ask tcp "$DOMESTIC" 80)"
+    check "strict off: domestic UDP is direct" direct-udp "$(ask udp "$DOMESTIC" 443)"
+    check "strict off: relay TCP is direct" direct "$(ask tcp "$RELAY" 80)"
+    check "strict off: other devices are direct" direct \
+        "$(ask tcp "$OVERSEAS" 80 192.168.50.3)"
+    check "strict off: the router is direct" direct \
+        "$(in_router python3 "$work/ask.py" tcp "$OVERSEAS" 80)"
+
+    in_background hammer.py "$OVERSEAS" 80
+    for _ in 1 2 3; do
+        expect_success apply
+    done
+    check "strict devices do not slip through during apply" "enough 0" "$(finish)"
+
+    expect_success heartbeat
+    check "strict on: overseas TCP is intercepted" proxy "$(ask tcp "$OVERSEAS" 80)"
+    check "strict on: overseas QUIC is rejected" refused "$(ask udp "$OVERSEAS" 443)"
+    sleep 5
+    check "strict expired: overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 80)"
+
+    strict_src=
+    expect_success apply
+    check "without strict sources the chain is gone" "$first" "$(rules)"
+    strict_src=192.168.50.2
+    expect_success apply
+    strict_src=
 }
 
 test_firewall() {
@@ -308,6 +432,30 @@ test_firewall() {
     expect_success heartbeat
     check "the next heartbeat intercepts again" proxy "$(ask tcp "$OVERSEAS" 80)"
 
+    # Open connections survive when the switch goes off and on.
+    in_background hold.py "$OVERSEAS" 80
+    in_router ipset flush qiankui_alive
+    check "an intercepted connection survives a gap" "proxy proxy" "$(finish)"
+    in_background hold.py "$OVERSEAS" 80
+    expect_success heartbeat
+    check "a direct connection survives the next heartbeat" "direct direct" "$(finish)"
+
+    # An explicit empty list means every port.
+    tcp_dports=
+    expect_success apply
+    check "every port can be intercepted" proxy "$(ask tcp "$OVERSEAS" 22)"
+    unset tcp_dports
+
+    # A set that rules refer to cannot simply be created again.
+    alive_timeout=9
+    expect_success apply
+    check "a new timeout is applied" 9 \
+        "$(in_router ipset list qiankui_alive -t | sed -n 's/.*timeout \([0-9]*\).*/\1/p')"
+    check "only one set is left of it" 0 "$(in_router ipset list -n | grep -c _new)"
+    alive_timeout=
+    expect_success apply
+    check "the rules did not change" "$first" "$(rules)"
+
     # LAN IPv6 would bypass the rules, so it has to be accepted explicitly.
     if in_router ip -6 addr add 2001:db8:50::1/64 dev br0 nodad 2>/dev/null; then
         expect_failure apply
@@ -328,6 +476,8 @@ test_firewall() {
     done
     expect_success heartbeat
     check "domestic TCP is still direct" direct "$(ask tcp "$DOMESTIC" 80)"
+
+    test_strict
 
     # (c) Only our own objects disappear.
     expect_success remove

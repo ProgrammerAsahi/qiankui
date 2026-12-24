@@ -57,9 +57,24 @@ pub const MAX_CONCURRENT_STREAMS: usize = 1024;
 /// Largest chunk handed to HTTP/2 by a single `poll_write`.
 const MAX_WRITE_CHUNK: usize = 64 * 1024;
 /// Smallest flow-control window HTTP/2 permits as an initial setting.
-const MIN_WINDOW: u32 = 65_535;
+pub const MIN_WINDOW: u32 = 65_535;
 /// Largest flow-control window HTTP/2 permits.
-const MAX_WINDOW: u32 = (1 << 31) - 1;
+pub const MAX_WINDOW: u32 = (1 << 31) - 1;
+/// Largest `initial_stream_window` accepted; one stalled stream can buffer this much.
+pub const MAX_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
+/// Router builds trade single-stream throughput for memory: every stalled stream can
+/// hold one full stream window.
+pub const DEFAULT_STREAM_WINDOW: u32 = if cfg!(feature = "router") {
+    64 * 1024
+} else {
+    256 * 1024
+};
+/// Covers the default number of concurrent streams.
+pub const DEFAULT_CONNECTION_WINDOW: u32 = if cfg!(feature = "router") {
+    2 * 1024 * 1024
+} else {
+    8 * 1024 * 1024
+};
 /// Bound on the size of response headers accepted from the relay.
 const MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
 const STATUS_STAGE: &str = "relay_status";
@@ -132,6 +147,7 @@ pub struct H2StreamOptions {
     pub max_connections: usize,
     /// Streams opened concurrently on one session (further capped by the relay).
     pub max_concurrent_streams: usize,
+    /// Received bytes one stream may buffer until they are read.
     pub initial_stream_window: u32,
     /// Raised to `max_concurrent_streams * initial_stream_window` (capped at the HTTP/2
     /// maximum) when smaller, so unread streams can never exhaust the connection
@@ -159,8 +175,8 @@ impl H2StreamOptions {
             outbound_mark: None,
             max_connections: 2,
             max_concurrent_streams: 32,
-            initial_stream_window: 256 * 1024,
-            initial_connection_window: 8 * 1024 * 1024,
+            initial_stream_window: DEFAULT_STREAM_WINDOW,
+            initial_connection_window: DEFAULT_CONNECTION_WINDOW,
             ping_interval: Duration::from_secs(30),
             ping_timeout: Duration::from_secs(10),
         }
@@ -241,7 +257,7 @@ enum OpenFailure {
 
 /// The connection window that keeps `max_streams` full stream windows from starving
 /// the rest of the session, capped at the HTTP/2 maximum.
-fn required_connection_window(max_streams: usize, stream_window: u32) -> u32 {
+pub fn required_connection_window(max_streams: usize, stream_window: u32) -> u32 {
     u32::try_from(max_streams)
         .unwrap_or(u32::MAX)
         .saturating_mul(stream_window)
@@ -270,16 +286,21 @@ impl H2StreamTransport {
                 "max_concurrent_streams must be between 1 and {MAX_CONCURRENT_STREAMS}"
             )));
         }
-        for (name, value) in [
-            ("initial_stream_window", options.initial_stream_window),
+        for (name, value, max) in [
+            (
+                "initial_stream_window",
+                options.initial_stream_window,
+                MAX_STREAM_WINDOW,
+            ),
             (
                 "initial_connection_window",
                 options.initial_connection_window,
+                MAX_WINDOW,
             ),
         ] {
-            if !(MIN_WINDOW..=MAX_WINDOW).contains(&value) {
+            if !(MIN_WINDOW..=max).contains(&value) {
                 return Err(invalid(format!(
-                    "{name} must be between {MIN_WINDOW} and {MAX_WINDOW}"
+                    "{name} must be between {MIN_WINDOW} and {max}"
                 )));
             }
         }
@@ -456,7 +477,9 @@ impl H2StreamTransport {
         let mut timeout_retried = false;
         // One attempt per slot, plus the single retry after a timed-out session.
         for _ in 0..inner.slots.len() + 2 {
-            let (permit, fresh) = inner.checkout(relay_deadline, prefer_fresh).await?;
+            let (permit, fresh) = inner
+                .checkout(relay_deadline, ctx.pool_wait, prefer_fresh)
+                .await?;
             let epoch = Some(permit.session.epoch);
             let (send, recv) = match inner
                 .start_stream(
@@ -553,13 +576,16 @@ impl Inner {
     /// establishing a session in an empty slot (one establishment per slot at a time),
     /// otherwise waiting for a slot to be released.
     ///
+    /// `pool_wait` bounds that wait further, but not the time to establish a session.
     /// With `prefer_fresh`, an empty slot is filled with a new session before any live
     /// session is reused. Returns whether the permit is on a session established here.
     async fn checkout(
         &self,
         deadline: Instant,
+        pool_wait: Option<Duration>,
         mut prefer_fresh: bool,
     ) -> Result<(StreamPermit, bool), TransportError> {
+        let mut full_until = None;
         loop {
             let released = self.released.notified();
             tokio::pin!(released);
@@ -597,7 +623,10 @@ impl Inner {
                 prefer_fresh = false;
                 continue;
             }
-            if timeout_at(deadline, released).await.is_err() {
+            let full_until = *full_until.get_or_insert_with(|| {
+                pool_wait.map_or(deadline, |wait| deadline.min(Instant::now() + wait))
+            });
+            if timeout_at(full_until, released).await.is_err() {
                 return Err(TransportError::LocalOverloaded("h2 stream"));
             }
         }
@@ -972,8 +1001,13 @@ mod tests {
         assert_eq!(options.auth_header, "authorization");
         assert_eq!(options.max_connections, 2);
         assert_eq!(options.max_concurrent_streams, 32);
-        assert_eq!(options.initial_stream_window, 256 * 1024);
-        assert_eq!(options.initial_connection_window, 8 * 1024 * 1024);
+        let (stream_window, connection_window) = if cfg!(feature = "router") {
+            (64 * 1024, 2 * 1024 * 1024)
+        } else {
+            (256 * 1024, 8 * 1024 * 1024)
+        };
+        assert_eq!(options.initial_stream_window, stream_window);
+        assert_eq!(options.initial_connection_window, connection_window);
         assert!(
             u64::from(options.initial_connection_window)
                 >= options.max_concurrent_streams as u64 * u64::from(options.initial_stream_window)
@@ -981,7 +1015,7 @@ mod tests {
         assert_eq!(options.ping_interval, Duration::from_secs(30));
         assert_eq!(options.ping_timeout, Duration::from_secs(10));
         let transport = H2StreamTransport::from_options(options).unwrap();
-        assert_eq!(transport.connection_window(), 8 * 1024 * 1024);
+        assert_eq!(transport.connection_window(), connection_window);
         assert!(transport.capabilities().multiplex);
         assert_eq!(transport.capabilities().datagram, DatagramMode::Unsupported);
         assert_eq!(transport.relay_authority(), "relay.example:443");
@@ -1155,7 +1189,7 @@ mod tests {
         // The product is capped at the HTTP/2 maximum.
         let capped = H2StreamTransport::from_options(H2StreamOptions {
             max_concurrent_streams: MAX_CONCURRENT_STREAMS,
-            initial_stream_window: MAX_WINDOW,
+            initial_stream_window: MAX_STREAM_WINDOW,
             ..options("https://relay.example")
         })
         .unwrap();

@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use super::{InboundKind, TransparentHandler};
 use crate::{
-    limits::{AcceptBackoff, Admission, accept_resilient},
+    limits::{AcceptBackoff, Admission, DropReporter, accept_resilient},
     socks5::ActiveGuard,
     transport::StreamOpener,
 };
@@ -181,10 +181,12 @@ where
         "inbound connections",
         handler.limits.max_inbound_connections,
     );
+    let mut drops = DropReporter::new(handler.opener.inbound.to_string(), handler.log.clone());
     let mut backoff = AcceptBackoff::new();
     loop {
         let (stream, peer) = accept_resilient(&listener, &mut backoff).await?;
         let Ok(permit) = admission.try_acquire() else {
+            drops.record(admission.capacity());
             continue;
         };
         let original = match kind {

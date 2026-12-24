@@ -9,7 +9,7 @@ This guide explains how to run `qiankui` as a single-binary transparent TCP + sp
 Unattended home gateways must never break LAN management or domestic connectivity when a relay or local daemon fails. Qiankui enforces this in the kernel rather than relying solely on a user-space watchdog:
 
 1. **Kernel-first direct paths**: LAN, private/reserved CIDRs, relay server IPs, and domestic CIDR ranges (`ipset` `qiankui_cn`) always `RETURN` directly in `iptables` and never enter the `qiankui` user-space process.
-2. **15-second `ipset` dead-man's switch**: Both transparent TCP redirection (`QIANKUI_TCP`) and LAN port-53 DNS redirection (`QIANKUI_DNS`) check `qiankui_alive` (`hash:net timeout 15`, populated with `0.0.0.0/1` and `128.0.0.0/1`). An independent OS health thread inside `qiankui` refreshes the set every 5 seconds only when end-to-end probes succeed. If `qiankui` crashes, deadlocks, is killed (`SIGKILL`), or is paused (`SIGSTOP`), the kernel stops redirecting within 15 seconds automatically.
+2. **15-second `ipset` dead-man's switch**: Both transparent TCP redirection (`QIANKUI_TCP`) and LAN port-53 DNS redirection (`QIANKUI_DNS`) check `qiankui_alive` (`hash:net timeout 15`, populated with `0.0.0.0/1` and `128.0.0.0/1`). An independent OS health thread inside `qiankui` refreshes the set every 5 seconds only when end-to-end probes succeed. If `qiankui` crashes, deadlocks, is killed (`SIGKILL`), or is paused (`SIGSTOP`), the kernel stops redirecting within 15 seconds automatically. See [how long fail-open takes](#how-long-fail-open-takes).
 3. **Untouched `dnsmasq` upstream**: Router `dnsmasq` keeps its native ISP upstream. Port-53 traffic is redirected to `qiankui` only while `qiankui_alive` is active; on expiry, DNS falls back natively to `dnsmasq`.
 4. **No `OUTPUT` interception**: Only `PREROUTING -i br0` is intercepted, keeping router NTP, DDNS, and remote SSH maintenance unaffected.
 5. **UDP/443 handling**: Domestic UDP remains untouched. Non-domestic UDP/443 is rejected with `ICMP port-unreachable` (`REJECT`, never `DROP`) so browsers fall back to TCP/TLS over HTTP/2 immediately without QUIC-over-TCP jitter.
@@ -25,6 +25,8 @@ sh deploy/merlin/probe-m0.sh /tmp/qiankui-router-aarch64-unknown-linux-musl
 Verify:
 - Static binary execution (`aarch64-unknown-linux-musl` vs `armv7` compatibility).
 - `iptables` `REDIRECT` / `TPROXY` / `ipset` `timeout` and `swap` support.
+- With `--active`, which creates and deletes a temporary set: `ipset -exist add ... timeout` renews the timeout of an existing entry. The heartbeat depends on it.
+- `awk` handles 32-bit integers correctly; `update-rules.sh` depends on it.
 - Broadcom Flow Cache / Runner (`fc` / `fcctl`) impact on native WAN throughput.
 - Existing `iptables` mark masks (Adaptive QoS, AiProtection, VPN Director).
 - Free space on `/jffs` and `/tmp`.
@@ -54,19 +56,24 @@ Everything persistent lives in `/jffs/addons/qiankui/`; status snapshots and log
 | `domestic-domains.txt` | Domestic domain names |
 | `slot-a/`, `slot-b/`, `current` | Binaries and the name of the active slot, managed by the script |
 
-`qiankui.conf` must at least name the relay addresses. The ports shown here are the defaults, and they have to match the `listen` addresses in `config.toml`:
+`qiankui.conf` must at least name the relay addresses. The other values shown here are the defaults. `QK_TCP_PORT` and `QK_DNS_PORT` have to match the `listen` addresses in `config.toml`:
 
 ```sh
 QK_RELAY_IPS="203.0.113.10 203.0.113.20"  # IPv4 addresses of every relay
 QK_MODE=redirect                          # kind of the transparent inbound
 QK_TCP_PORT=7892                          # port of the transparent inbound
 QK_DNS_PORT=5354                          # port of [dns] listen
+QK_TCP_DPORTS=80,443                      # destination ports sent to the relays
+QK_STRICT_SRC=""                          # devices that must never fall open
 ```
 
 `config.toml` (a commented variant is in [`deploy/examples/router-merlin.toml`](../deploy/examples/router-merlin.toml)):
 
 ```toml
-schema_version = 2
+schema_version = 1
+
+[limits]
+max_inbound_connections = 256
 
 [[relays]]
 name = "jp-vps"
@@ -77,17 +84,21 @@ path = "/replace-with-random-path"
 token_file = "/jffs/addons/qiankui/jp-vps.token"
 bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 connect_timeout_ms = 10000
+max_connections = 4
+max_concurrent_streams = 64
 
 [[relays]]
 name = "jp-azure"
 region = "jp"
 transport = "h2-stream"
-endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+endpoint = "https://relay-japaneast.example.azurecontainerapps.io:8443"
 path = "/qiankui/v2"
 ca = "/jffs/addons/qiankui/azure-ca.pem"
 ca_mode = "custom_only"
 token_file = "/jffs/addons/qiankui/jp-azure.token"
 bootstrap_dns = ["223.5.5.5:53"]
+max_connections = 4
+max_concurrent_streams = 64
 
 [[relays]]
 name = "us-vps"
@@ -97,6 +108,8 @@ endpoint = "https://us.example.com:443"
 path = "/replace-with-random-path"
 token_file = "/jffs/addons/qiankui/us-vps.token"
 bootstrap_dns = ["223.5.5.5:53"]
+max_connections = 4
+max_concurrent_streams = 64
 
 [[groups]]
 name = "auto"
@@ -119,7 +132,7 @@ sniff_timeout_ms = 200
 [[inbounds]]
 name = "us-socks"
 kind = "socks5"
-listen = "127.0.0.1:1081"
+listen = "192.168.50.1:1081"
 group = "us-exit"
 
 [routing]
@@ -152,6 +165,20 @@ heartbeat_command = ["/jffs/addons/qiankui/qiankui-merlin.sh", "heartbeat"]
 
 > **Never listen on `127.0.0.1` for LAN traffic.** `REDIRECT` rewrites the destination to the address of the interface a packet came in on (`br0`), not to loopback, so a loopback listener would never receive a single LAN query. `qiankui` therefore refuses to start when `[dns] listen` is a loopback address (which includes the default, `127.0.0.1:5354`) and any inbound is `redirect` or `tproxy`. Use `0.0.0.0:5354` or the LAN address of the router, such as `192.168.50.1:5354`. With `0.0.0.0`, make sure that the firewall drops unsolicited WAN connections, as Asuswrt-Merlin does by default.
 
+> **Bind the SOCKS5 inbound to the LAN address, never to `0.0.0.0`.** It has no authentication, so anybody who can reach the port can use the relays. The address `192.168.50.1` stands for the LAN address of the router; use `127.0.0.1` if no LAN device needs the port.
+
+### Intercepted ports have to be allowed on the relays
+
+`QK_TCP_DPORTS` lists the TCP destination ports that are sent to the relays, `80,443` by default. It **must be a subset of the `--ports` of every relay**, whose default is also `80,443`. A relay refuses any other port, and the connection then fails instead of going direct.
+
+Connections to all other ports, such as SSH, IMAPS, or push notifications, go direct. To send more ports through the relays, first extend `--ports` on **every** relay, then set `QK_TCP_DPORTS` (comma-separated, ranges as `8000:8100`) and run `apply`. An explicitly empty `QK_TCP_DPORTS=""` intercepts every port and needs relays that allow all of them.
+
+### Connection limits and memory
+
+- `[limits] max_inbound_connections` limits the open connections of each inbound (default 256). Connections above the limit are closed, and the log says how many, at most once a minute.
+- `max_connections` × `max_concurrent_streams` of a relay is the number of connections it can carry. Keep it at or above `max_inbound_connections`, as 4 × 64 = 256 above. If the pool of one relay is full, new connections use the next member of the group; the full relay is not treated as failed.
+- Router builds buffer at most 64 KiB per stream by default. In the worst case, when 256 connections stop reading at the same time, this is 16 MiB, plus up to 8 MiB of copy buffers. Lower `max_inbound_connections` on routers with little memory. `initial_stream_window` and `initial_connection_window` change the buffers per relay; see the [deployment guide](DEPLOYMENT.md#8-run-the-local-client).
+
 ### Check the configuration first
 
 Run `qiankui check` after every change of `config.toml`, before you apply firewall rules or restart the client:
@@ -180,6 +207,32 @@ The health thread only sends a heartbeat after a round in which all of these suc
 
 In addition, `qiankui-merlin.sh heartbeat` turns the interception on only if the kernel shows listeners beyond loopback on both `QK_TCP_PORT` and `QK_DNS_PORT`. If the ports in `qiankui.conf` and `config.toml` differ, traffic therefore stays direct, and `qiankui-merlin.sh status` names the missing listener.
 
+### How long fail-open takes
+
+| Event | LAN traffic is direct again after |
+| --- | --- |
+| `qiankui` crashes, is killed, or hangs | up to about 15 seconds: the timeout of `qiankui_alive` |
+| `qiankui-merlin.sh stop` or `remove` | immediately |
+| Every relay of the `[health]` group is unreachable | about 45 seconds: 6 failed probes, 5 seconds apart (`fail_threshold` × `interval_ms`), and then the 15-second timeout |
+
+Until then, new connections to intercepted destinations fail. The delay after an outage is deliberate: it keeps a short disturbance from switching the exit of the whole LAN back and forth. Going back to the relays takes `recover_threshold` successful rounds, about one minute with the values above.
+
+### Devices that must never fall open
+
+Fail-open means that a device with a fixed region, such as `192.168.50.200` with its rule for `us-exit`, reaches foreign sites **directly from your ISP address** whenever interception is off. If that must not happen, list the device in `qiankui.conf` and run `apply`:
+
+```sh
+QK_STRICT_SRC="192.168.50.200"   # IPv4 addresses or CIDRs, separated by spaces
+```
+
+While `qiankui_alive` is not armed (the client is stopped, restarting, being upgraded, or the relays are down), forwarded TCP and UDP from these sources to foreign addresses is rejected. Domestic, private, and relay addresses stay reachable, and all other devices still fail open. Note the limits:
+
+- The guard works only **while interception is off**. While it is on, the usual rules apply to these devices too: TCP ports outside `QK_TCP_DPORTS` and UDP other than port 443 go direct.
+- The switch follows the relay group in `[health]`, not the group of the device. An outage of that group therefore also cuts off strict devices whose own relay still works. While only their own group is down, `on_failure = "reject"` makes their connections fail.
+- DNS queries of these devices still fall back to `dnsmasq` and its ISP upstream.
+- The guard does not exist before the first `apply` after boot, between a firewall restart by the firmware and the `apply` in `firewall-start`, or after `remove`. IPv6 is not covered.
+- Give the device a fixed DHCP lease; the rules match its address.
+
 ### IPv6 on the LAN
 
 All rules are IPv4-only. If LAN devices have global IPv6 addresses, their IPv6 connections and DNS queries **bypass the gateway silently**. `qiankui-merlin.sh apply` therefore refuses to run while the LAN interface has a global-scope IPv6 address (unique local `fd00::/8` addresses count as well), and `probe-m0.sh` reports a warning. Either:
@@ -192,11 +245,17 @@ A refused `apply` changes nothing, so rules from an earlier `apply` stay in plac
 ## 5. Lifecycle, Hot Reload & Safe A/B Upgrades
 
 1. **Firewall hooks**: Call `/jffs/addons/qiankui/qiankui-merlin.sh apply` from `/jffs/scripts/nat-start`, `/jffs/scripts/firewall-start`, and `/jffs/scripts/wan-event`. Repeated invocations are safe: under a lock, the script flushes and rebuilds only its own dedicated chains (`QIANKUI_*`) and the jumps that lead to them. The firmware's chains and rules are never flushed or modified, and traffic is direct for the moment the rebuild takes.
-2. **Install and start**: The first `upgrade` installs the binary and starts it. Call `start` from `/jffs/scripts/services-start` to start it at boot.
+2. **Install and start**: The first `upgrade` installs the binary and starts it. Call `start` from `/jffs/scripts/services-start` to start it at boot, and add the watchdog there as well:
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-router-aarch64-unknown-linux-musl
    /jffs/addons/qiankui/qiankui-merlin.sh start
    ```
+   ```sh
+   # /jffs/scripts/services-start
+   /jffs/addons/qiankui/qiankui-merlin.sh start
+   cru a qiankui_wd "* * * * * /jffs/addons/qiankui/qiankui-merlin.sh watchdog"
+   ```
+   The watchdog runs every minute. If the process is gone, for example after a crash or because memory ran out, it writes a line to the system log and starts it again. It stays silent while the client runs and after an intentional `stop`: `stop` leaves the marker `/tmp/qiankui/stopped`, which `start`, `upgrade`, `rollback`, and a reboot clear. It does not restart a process that hangs; the 15-second switch makes the traffic direct in that case.
 3. **Inspect health**:
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh status
@@ -229,4 +288,10 @@ Before physical rollout, test firewall idempotency and dead-man's-switch expirat
 
 ```sh
 sudo sh deploy/merlin/test-netns.sh
+```
+
+`test-gateway.sh` checks the port list, the strict guard, the watchdog, and the stop marker with stand-ins for the system commands. It needs neither root nor `iptables`:
+
+```sh
+sh deploy/merlin/test-gateway.sh
 ```

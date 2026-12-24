@@ -99,14 +99,28 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # The app name is configurable at bootstrap, so look it up. Keep the query
+      # in step with deploy/azure/app-name.sh.
+      - name: Find the relay app in ${{ matrix.slug }}
+        shell: bash
+        run: |
+          app_name="$(az containerapp list \
+            --resource-group "$BASE_NAME-${{ matrix.slug }}" \
+            --query "[?name=='$BASE_NAME-relay-${{ matrix.slug }}' || (tags.project=='$BASE_NAME' && tags.region=='${{ matrix.slug }}')].name" \
+            --output tsv)"
+          if [[ ! "$app_name" =~ ^[a-z][a-z0-9-]+$ ]]; then
+            printf 'Expected exactly one relay Container App in %s\n' "$BASE_NAME-${{ matrix.slug }}" >&2
+            exit 1
+          fi
+          echo "APP_NAME=$app_name" >>"$GITHUB_ENV"
+
       - name: Deploy immutable image to ${{ matrix.slug }}
         shell: bash
         run: |
           resource_group="$BASE_NAME-${{ matrix.slug }}"
-          app_name="$BASE_NAME-relay-${{ matrix.slug }}"
           az containerapp update \
             --resource-group "$resource_group" \
-            --name "$app_name" \
+            --name "$APP_NAME" \
             --image "${{ needs.publish.outputs.image }}" \
             --revision-suffix "${DEPLOY_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --output none
@@ -115,22 +129,21 @@ jobs:
         shell: bash
         run: |
           resource_group="$BASE_NAME-${{ matrix.slug }}"
-          app_name="$BASE_NAME-relay-${{ matrix.slug }}"
           revision="$(az containerapp show \
             --resource-group "$resource_group" \
-            --name "$app_name" \
+            --name "$APP_NAME" \
             --query properties.latestRevisionName \
             --output tsv)"
           for attempt in $(seq 1 30); do
             health="$(az containerapp revision show \
               --resource-group "$resource_group" \
-              --name "$app_name" \
+              --name "$APP_NAME" \
               --revision "$revision" \
               --query properties.healthState \
               --output tsv)"
             state="$(az containerapp revision show \
               --resource-group "$resource_group" \
-              --name "$app_name" \
+              --name "$APP_NAME" \
               --revision "$revision" \
               --query properties.runningState \
               --output tsv)"
@@ -138,7 +151,7 @@ jobs:
               && ( "$state" == "Running" || "$state" == "RunningAtMaxScale" ) ]]; then
               az containerapp show \
                 --resource-group "$resource_group" \
-                --name "$app_name" \
+                --name "$APP_NAME" \
                 --query "{fqdn:properties.configuration.ingress.fqdn,revision:properties.latestReadyRevisionName}" \
                 --output table
               exit 0

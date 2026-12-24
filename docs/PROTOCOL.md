@@ -18,7 +18,7 @@ This document defines the transport-level contract for Qiankui `v2` multiplexed 
 - TLS 1.3 (ALPN `http/1.1`), single TCP stream per TLS connection.
 - `CONNECT <authority> HTTP/1.1` with `Authorization: Bearer <token>`.
 - A relay MUST verify the credential before it examines `<authority>`. A client can therefore test its credential with a destination that is never valid (`qiankui.invalid:0`): `401` means rejected, `400` means accepted, and the relay connects to nothing.
-- Retained for backward compatibility and fault isolation.
+- Retained for backward compatibility and fault isolation. A relay MAY disable this carrier (`qiankui-relay --h2-only`): it then offers only ALPN `h2` and closes connections that did not negotiate `h2` without sending a response.
 
 ### 2.2 `h2-stream` (Primary v2)
 

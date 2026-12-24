@@ -98,7 +98,8 @@ impl TransportError {
     /// byte has been exchanged yet.
     ///
     /// Destination and policy failures would fail the same way on any relay, and
-    /// identity or credential failures must surface instead of being masked.
+    /// identity or credential failures must surface instead of being masked. A local
+    /// limit only concerns the pool of one relay, so another relay may have room.
     pub fn is_retryable_before_data(&self) -> bool {
         match self {
             Self::BootstrapDnsFailed(_)
@@ -106,6 +107,7 @@ impl TransportError {
             | Self::UnexpectedResponse { .. }
             | Self::ProtocolViolation(_)
             | Self::RelayOverloaded
+            | Self::LocalOverloaded(_)
             | Self::SessionClosed => true,
             Self::DeadlineExceeded { stage } => !is_target_stage(stage),
             Self::InvalidConfig(_)
@@ -115,7 +117,6 @@ impl TransportError {
             | Self::PolicyDenied
             | Self::TargetDnsFailed
             | Self::TargetConnectFailed
-            | Self::LocalOverloaded(_)
             | Self::Cancelled => false,
         }
     }
@@ -195,7 +196,6 @@ mod tests {
                     | TransportError::Cancelled
                     | TransportError::TargetDnsFailed
                     | TransportError::TargetConnectFailed
-                    | TransportError::LocalOverloaded(_)
                     | TransportError::DeadlineExceeded {
                         stage: TARGET_DIAL_STAGE
                     }

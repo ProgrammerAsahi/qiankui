@@ -9,7 +9,7 @@
 #   curl --proxy socks5h://127.0.0.1:1080 https://example.com
 #   curl --proxy socks5h://127.0.0.1:1081 https://example.com
 
-schema_version = 2
+schema_version = 1
 
 # ----- Relays -----
 
@@ -27,7 +27,7 @@ token_file = "jp-vps.token"
 name = "jp-azure"
 region = "jp"
 transport = "h2-stream"
-endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+endpoint = "https://relay-japaneast.example.azurecontainerapps.io:8443"
 path = "/qiankui/v2"
 ca = "azure-ca.pem"
 ca_mode = "custom_only"

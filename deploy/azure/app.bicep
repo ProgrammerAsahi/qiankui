@@ -18,11 +18,15 @@ param keyVaultName string
 
 param runtimeIdentityName string = '${baseName}-runtime'
 
+@description('Container App name. It is the first label of the public FQDN, so prefer something neutral.')
+@minLength(2)
+@maxLength(32)
+param appName string = '${baseName}-relay-${regionSlug}'
+
 @description('Immutable ACR image reference, preferably tagged with a Git commit SHA.')
 param image string
 
 var environmentName = '${baseName}-${regionSlug}'
-var appName = '${baseName}-relay-${regionSlug}'
 var tlsCertificateSecretName = 'tls-cert-${regionSlug}'
 var tlsPrivateKeySecretName = 'tls-key-${regionSlug}'
 

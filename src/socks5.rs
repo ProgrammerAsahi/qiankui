@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     Target, TargetError,
     bridge::bridge_with_idle_timeout,
-    limits::{AcceptBackoff, Admission, ClientLimits, accept_resilient},
+    limits::{AcceptBackoff, Admission, ClientLimits, DropReporter, accept_resilient},
     transport::{OpenContext, StreamOpener},
 };
 
@@ -56,16 +56,25 @@ pub async fn serve_with_limits<T>(
 where
     T: StreamOpener,
 {
-    serve_counted(listener, transport, limits, Arc::default()).await
+    serve_counted(
+        listener,
+        transport,
+        limits,
+        Arc::default(),
+        DropReporter::default(),
+    )
+    .await
 }
 
 /// Like [`serve_with_limits`], but keeps `active` equal to the number of SOCKS5
-/// clients currently being served (shared counters add up across listeners).
+/// clients currently being served (shared counters add up across listeners) and reports
+/// connections beyond the limit to `drops`.
 pub async fn serve_counted<T>(
     listener: TcpListener,
     transport: Arc<T>,
     limits: ClientLimits,
     active: Arc<AtomicUsize>,
+    mut drops: DropReporter,
 ) -> std::io::Result<()>
 where
     T: StreamOpener,
@@ -81,6 +90,7 @@ where
         let (stream, _) = accept_resilient(&listener, &mut backoff).await?;
         let Ok(permit) = inbound.try_acquire() else {
             drop(stream);
+            drops.record(limits.max_inbound_connections);
             continue;
         };
         let transport = transport.clone();
@@ -227,6 +237,7 @@ mod tests {
     use crate::{error::TransportError, transport::BoxedStream};
 
     use super::*;
+    use crate::status::RingLog;
 
     struct RefusingTransport;
 
@@ -282,13 +293,16 @@ mod tests {
     async fn closes_connections_beyond_the_inbound_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_with_limits(
+        let log = Arc::new(RingLog::new(8));
+        let server = tokio::spawn(serve_counted(
             listener,
             Arc::new(RefusingTransport),
             ClientLimits {
                 max_inbound_connections: 1,
                 ..ClientLimits::default()
             },
+            Arc::default(),
+            DropReporter::new("local", Some(log.clone())),
         ));
 
         // The first client holds the only slot while negotiation is pending.
@@ -303,6 +317,9 @@ mod tests {
             .expect("overloaded connection must be closed promptly");
         assert!(matches!(read, Ok(0) | Err(_)));
         assert!(!server.is_finished());
+        let entries = log.entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].message.starts_with("inbound local: dropped 1 "));
 
         // Releasing the slot lets new clients in again.
         drop(first);

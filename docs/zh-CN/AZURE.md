@@ -21,13 +21,38 @@
 | 区域 | Virtual Network | `qiankui-vnet-japaneast` |
 | 区域 | Infrastructure Subnet | `qiankui-snet-aca-japaneast` |
 | 区域 | Container Apps Environment | `qiankui-japaneast` |
-| 区域 | Container App | `qiankui-relay-japaneast` |
+| 区域 | Container App | `app-japaneast` |
 | 平台 | Managed Resource Group | `qiankui-infra-japaneast` |
 | 平台 | Load Balancer / Public IP | Azure 自动创建的 `capp-svc-lb*` |
 
 资源组之间不嵌套。`qiankui-infra-<region>` 由对应的 Container Apps Environment 独占管理，请勿手工修改其中资源。`NetworkWatcherRG` 属于 Azure 订阅级诊断资源，不在本项目 IaC 管理范围内。
 
 ACR、Key Vault 与两个用户分配托管身份只创建一次；每个区域各自拥有独立的 VNet、子网、Container Apps Environment、Container App、负载均衡器与公网 IP，不可跨区复用。
+
+### 外部可见的名称
+
+任何解析中继地址或连接中继的人，都能看到 Container App 名称（即 FQDN 的第一段）以及 TLS 证书中的名称。因此默认值都是中性的，并可用 `bootstrap.sh` 的环境变量覆盖：
+
+| 变量 | 默认值 | 用途 |
+|---|---|---|
+| `QIANKUI_AZURE_APP_PREFIX` | `app` | Container App `<前缀>-<region>` |
+| `QIANKUI_AZURE_CA_CN` | `Private Root CA` | 私有 CA 的 CN |
+| `QIANKUI_AZURE_LEAF_CN` | `<前缀>-<region>` | 服务端证书的 CN |
+
+```sh
+QIANKUI_AZURE_APP_PREFIX=web deploy/azure/bootstrap.sh \
+  --github-repository OWNER/REPOSITORY
+```
+
+已有部署不受影响：
+
+- 已经存在的应用（例如旧版本创建的 `qiankui-relay-<region>`），再次运行 `bootstrap.sh` 时会保留名称与 FQDN。若要改名，请先删除该 Container App，设置 `QIANKUI_AZURE_APP_PREFIX` 后运行 `bootstrap.sh`，再运行 `configure-client.sh`，因为 FQDN 会改变。如果设置了该变量，而区域内已有其他名称的应用，脚本会在改动该区域之前停止。
+- Key Vault 中已有的 CA 始终会被复用。`QIANKUI_AZURE_CA_CN` 只在新建 CA 时生效，而新 CA 需要安装到每个客户端。
+- 服务端证书每次运行都会重新签发，并使用当前的 CN。
+
+其他脚本与部署工作流会在区域资源组中查找应用名称。资源组与其他资源的名称由 `--name` 决定，客户端看不到。
+
+这些中继也会应答 HTTP/1.1，因为 `configure-client.sh` 配置的是旧版 `h1-connect` 传输。当所有客户端都改用 `h2-stream` 后，可在 `app.bicep` 的 `args` 中加入 `'--h2-only'` 并重新运行 `bootstrap.sh`，见[减少可被探测的特征](DEPLOYMENT.md#减少可被探测的特征)。
 
 ## 区域清单
 
@@ -162,12 +187,12 @@ deploy/azure/rotate-token.sh --region japaneast
 ```sh
 az containerapp show \
   --resource-group qiankui-japaneast \
-  --name qiankui-relay-japaneast \
+  --name app-japaneast \
   --output table
 
 az containerapp revision list \
   --resource-group qiankui-japaneast \
-  --name qiankui-relay-japaneast \
+  --name app-japaneast \
   --output table
 ```
 

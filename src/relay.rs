@@ -120,6 +120,22 @@ impl RelayConfig {
         Ok(Self::build(Some(acceptor), credentials.into(), policy))
     }
 
+    /// Serves HTTP/2 only, which ends the HTTP/1.1 `CONNECT` carrier of older clients.
+    ///
+    /// Connections that do not negotiate `h2` are closed without an answer, so a probe
+    /// cannot tell from `400` or `401` that a proxy is listening. A plaintext (`h2c`)
+    /// relay never serves anything else.
+    pub fn with_h2_only(mut self, h2_only: bool) -> anyhow::Result<Self> {
+        if let Some(acceptor) = &mut self.acceptor {
+            *acceptor = ReloadableAcceptor::load_with(
+                &acceptor.certificate_path,
+                &acceptor.key_path,
+                h2_only,
+            )?;
+        }
+        Ok(self)
+    }
+
     /// Builds a plaintext HTTP/2 (prior knowledge) relay for a local reverse proxy.
     ///
     /// Only the v2 protocol is served; bind it to a loopback or private address.
@@ -217,16 +233,22 @@ pub struct ReloadableAcceptor {
     current: Arc<RwLock<TlsAcceptor>>,
     certificate_path: PathBuf,
     key_path: PathBuf,
+    h2_only: bool,
 }
 
 impl ReloadableAcceptor {
     /// Loads and validates the certificate chain and private key at the given paths.
     pub fn load(certificate_path: &Path, key_path: &Path) -> anyhow::Result<Self> {
-        let config = server_tls_config(certificate_path, key_path)?;
+        Self::load_with(certificate_path, key_path, false)
+    }
+
+    fn load_with(certificate_path: &Path, key_path: &Path, h2_only: bool) -> anyhow::Result<Self> {
+        let config = server_tls_config(certificate_path, key_path, h2_only)?;
         Ok(Self {
             current: Arc::new(RwLock::new(TlsAcceptor::from(Arc::new(config)))),
             certificate_path: certificate_path.to_path_buf(),
             key_path: key_path.to_path_buf(),
+            h2_only,
         })
     }
 
@@ -235,7 +257,7 @@ impl ReloadableAcceptor {
     /// The new configuration is fully built and validated first. On any error the
     /// previous certificate stays active and the error is returned.
     pub fn reload(&self) -> anyhow::Result<()> {
-        let config = server_tls_config(&self.certificate_path, &self.key_path)?;
+        let config = server_tls_config(&self.certificate_path, &self.key_path, self.h2_only)?;
         *self
             .current
             .write()
@@ -260,7 +282,11 @@ impl ReloadableAcceptor {
     }
 }
 
-fn server_tls_config(certificate_path: &Path, key_path: &Path) -> anyhow::Result<ServerConfig> {
+fn server_tls_config(
+    certificate_path: &Path,
+    key_path: &Path,
+    h2_only: bool,
+) -> anyhow::Result<ServerConfig> {
     let certificates = CertificateDer::pem_file_iter(certificate_path)
         .context("could not open TLS certificate")?
         .collect::<Result<Vec<_>, _>>()
@@ -279,7 +305,10 @@ fn server_tls_config(certificate_path: &Path, key_path: &Path) -> anyhow::Result
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .context("TLS certificate and private key do not match")?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    if !h2_only {
+        config.alpn_protocols.push(b"http/1.1".to_vec());
+    }
     // 0-RTT data is replayable; tunnel requests must never be accepted from it.
     config.max_early_data_size = 0;
     config.send_half_rtt_data = false;
@@ -355,12 +384,20 @@ async fn handle_connection(
         serve_h2(stream, handshake, &config, shutdown).await;
         return;
     };
-    let tls = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+    let mut tls = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         _ => return,
     };
     if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
         serve_h2(tls, handshake, &config, shutdown).await;
+    } else if !acceptor
+        .config()
+        .alpn_protocols
+        .contains(&b"http/1.1".to_vec())
+    {
+        // The handshake already failed for clients that offered other protocols; this one
+        // offered none.
+        let _ = timeout(HANDSHAKE_TIMEOUT, tls.shutdown()).await;
     } else {
         drop(handshake);
         serve_h1(tls, &config).await;
@@ -978,7 +1015,7 @@ mod tests {
     fn server_disables_early_data() {
         let temporary = tempfile::tempdir().unwrap();
         let (certificate, key) = write_certificate(temporary.path());
-        let config = server_tls_config(&certificate, &key).unwrap();
+        let config = server_tls_config(&certificate, &key, false).unwrap();
         assert_eq!(config.max_early_data_size, 0);
         assert!(!config.send_half_rtt_data);
         assert_eq!(
@@ -1007,6 +1044,20 @@ mod tests {
             after.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+    }
+
+    #[test]
+    fn h2_only_survives_a_reload() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_certificate(temporary.path());
+        let config = relay_config(temporary.path()).with_h2_only(true).unwrap();
+        let tls = config.tls().unwrap();
+        for _ in 0..2 {
+            let current = tls.current().config().clone();
+            assert_eq!(current.alpn_protocols, vec![b"h2".to_vec()]);
+            assert_eq!(current.max_early_data_size, 0);
+            tls.reload().unwrap();
+        }
     }
 
     #[test]

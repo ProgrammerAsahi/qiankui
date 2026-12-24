@@ -13,9 +13,10 @@ use tokio::{
 use crate::{Target, error::TransportError};
 
 pub use h2_stream::{
-    DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2StreamOptions, H2StreamTransport, H2TunnelStream,
-    MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS, MAX_PATH_BYTES, SessionInfo, parse_auth_header,
-    validate_path,
+    DEFAULT_AUTH_HEADER, DEFAULT_CONNECTION_WINDOW, DEFAULT_PATH, DEFAULT_STREAM_WINDOW,
+    H2StreamOptions, H2StreamTransport, H2TunnelStream, MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS,
+    MAX_PATH_BYTES, MAX_STREAM_WINDOW, MAX_WINDOW, MIN_WINDOW, SessionInfo, parse_auth_header,
+    required_connection_window, validate_path,
 };
 pub use http_connect::{HttpConnectOptions, HttpConnectTransport};
 
@@ -34,6 +35,10 @@ pub struct OpenContext {
     pub route_id: Option<String>,
     /// The local client the stream is opened for, when known.
     pub source_ip: Option<IpAddr>,
+    /// How long to wait for a stream slot while the session pool of a relay is full;
+    /// `None` waits as long as the relay may take to connect. Relay groups shorten it
+    /// while another member may have room.
+    pub pool_wait: Option<Duration>,
 }
 
 impl OpenContext {
@@ -42,6 +47,7 @@ impl OpenContext {
             deadline: Instant::now() + timeout,
             route_id: None,
             source_ip: None,
+            pool_wait: None,
         }
     }
 

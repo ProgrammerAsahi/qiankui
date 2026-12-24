@@ -8,7 +8,7 @@
 # reach this Mac, and SOCKS5 has no authentication: never forward these ports from the
 # internet.
 
-schema_version = 2
+schema_version = 1
 
 # ----- Relays -----
 
@@ -27,7 +27,7 @@ bootstrap_dns = ["223.5.5.5:53", "119.29.29.29:53"]
 name = "jp-azure"
 region = "jp"
 transport = "h2-stream"
-endpoint = "https://qiankui-relay-japaneast.example.azurecontainerapps.io:8443"
+endpoint = "https://relay-japaneast.example.azurecontainerapps.io:8443"
 path = "/qiankui/v2"
 ca = "/usr/local/etc/qiankui/azure-ca.pem"
 ca_mode = "custom_only"

@@ -8,6 +8,12 @@ GITHUB_ENVIRONMENT="production"
 GITHUB_REPOSITORY=""
 SELECTED_REGION=""
 
+# These names are visible to anyone who connects to a relay or resolves its
+# address, so the defaults say nothing about what is running there.
+APP_PREFIX="${QIANKUI_AZURE_APP_PREFIX:-app}"
+CA_CN="${QIANKUI_AZURE_CA_CN:-Private Root CA}"
+LEAF_CN="${QIANKUI_AZURE_LEAF_CN:-}"
+
 usage() {
   printf '%s\n' \
     "Usage: deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY [options]" \
@@ -16,7 +22,14 @@ usage() {
     "  --github-repository     Repository allowed to deploy through OIDC" \
     "  --region SLUG           Deploy one entry from deploy/azure/regions.json" \
     "  --shared-resource-group Shared resource group (default: <name>-shared)" \
-    "  --name                  Common project name (default: qiankui)"
+    "  --name                  Common project name (default: qiankui)" \
+    "" \
+    "Environment (names visible from the outside):" \
+    "  QIANKUI_AZURE_APP_PREFIX  Container App prefix; the app is <prefix>-<region>" \
+    "                            (default: app; an existing app keeps its name)" \
+    "  QIANKUI_AZURE_CA_CN       CN of a newly created CA (default: Private Root CA)" \
+    "  QIANKUI_AZURE_LEAF_CN     CN of the server certificates" \
+    "                            (default: <prefix>-<region>)"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -57,6 +70,16 @@ if [[ ! "$BASE_NAME" =~ ^[a-z][a-z0-9-]{1,11}$ ]]; then
   printf '%s\n' '--name must be 2-12 lowercase letters, digits, or hyphens' >&2
   exit 2
 fi
+if [[ ! "$APP_PREFIX" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]]; then
+  printf '%s\n' 'QIANKUI_AZURE_APP_PREFIX must be lowercase letters, digits, and single hyphens' >&2
+  exit 2
+fi
+for common_name in "$CA_CN" ${LEAF_CN:+"$LEAF_CN"}; do
+  if [[ ! "$common_name" =~ ^[A-Za-z0-9]([A-Za-z0-9\ ._-]{0,62}[A-Za-z0-9])?$ ]]; then
+    printf '%s\n' 'Certificate CNs must be 1-64 letters, digits, spaces, dots, underscores, or hyphens' >&2
+    exit 2
+  fi
+done
 if [[ -n "$SELECTED_REGION" && ! "$SELECTED_REGION" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
   printf '%s\n' '--region must be a lowercase region slug' >&2
   exit 2
@@ -78,6 +101,8 @@ REGION_TEMPLATE="$ROOT/deploy/azure/region.bicep"
 ACCESS_TEMPLATE="$ROOT/deploy/azure/secret-access.bicep"
 APP_TEMPLATE="$ROOT/deploy/azure/app.bicep"
 REGIONS_FILE="$ROOT/deploy/azure/regions.json"
+# shellcheck source=deploy/azure/app-name.sh
+source "$ROOT/deploy/azure/app-name.sh"
 TEMPORARY="$(mktemp -d)"
 trap 'rm -rf "$TEMPORARY"' EXIT
 
@@ -157,6 +182,34 @@ wait_for_revision() {
   return 1
 }
 
+# Prints the app name to deploy to. An app that already exists keeps its name:
+# its FQDN is in client configurations, and TCP port 8443 can be exposed only
+# once per environment, so a second app could not start next to it.
+choose_app_name() {
+  local resource_group="$1"
+  local region_slug="$2"
+  local wanted="$APP_PREFIX-$region_slug"
+  local existing=""
+
+  if [[ "$(az group exists --name "$resource_group")" == true ]]; then
+    existing="$(relay_app_name "$BASE_NAME" "$resource_group" "$region_slug")" || return 1
+  fi
+  if [[ -n "$existing" && "$existing" != "$wanted" ]]; then
+    if [[ -n "${QIANKUI_AZURE_APP_PREFIX:-}" ]]; then
+      printf 'Region %s already runs %s; delete that app before deploying %s\n' \
+        "$region_slug" "$existing" "$wanted" >&2
+      return 1
+    fi
+    printf 'Keeping the existing app name %s\n' "$existing" >&2
+    wanted="$existing"
+  fi
+  if (( ${#wanted} > 32 )); then
+    printf 'Container App name is longer than 32 characters: %s\n' "$wanted" >&2
+    return 1
+  fi
+  printf '%s' "$wanted"
+}
+
 issue_region_certificate() {
   local region_slug="$1"
   local relay_fqdn="$2"
@@ -170,7 +223,7 @@ issue_region_certificate() {
   openssl req \
     -new \
     -key "$certificate_dir/server-key.pem" \
-    -subj "/CN=$BASE_NAME-$region_slug" \
+    -subj "/CN=${LEAF_CN:-$APP_PREFIX-$region_slug}" \
     -out "$certificate_dir/server.csr"
   printf '%s\n' \
     "subjectAltName=DNS:$relay_fqdn" \
@@ -216,7 +269,7 @@ deploy_region() {
   subnet_prefix="$(jq -r '.infrastructureSubnetAddressPrefix' <<<"$region_json")"
   regional_resource_group="${BASE_NAME}-${region_slug}"
   infrastructure_resource_group="${BASE_NAME}-infra-${region_slug}"
-  app_name="${BASE_NAME}-relay-${region_slug}"
+  app_name="$(choose_app_name "$regional_resource_group" "$region_slug")"
 
   printf '\n[3/5] Provisioning regional resources (%s)\n' "$region_slug"
   az group create \
@@ -265,6 +318,7 @@ deploy_region() {
         baseName="$BASE_NAME" \
         location="$location" \
         regionSlug="$region_slug" \
+        appName="$app_name" \
         sharedResourceGroupName="$SHARED_RESOURCE_GROUP" \
         registryName="$REGISTRY_NAME" \
         keyVaultName="$KEY_VAULT_NAME" \
@@ -375,7 +429,7 @@ if [[ "$CA_CERT_EXISTS" == false ]]; then
     -key "$TEMPORARY/ca-key.pem" \
     -sha256 \
     -days 3650 \
-    -subj '/CN=Qiankui Root CA' \
+    -subj "/CN=$CA_CN" \
     -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
     -addext 'keyUsage=critical,keyCertSign,cRLSign' \
     -out "$TEMPORARY/ca-cert.pem"

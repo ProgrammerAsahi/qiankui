@@ -5,7 +5,9 @@
 //! per group so that one group's view of a shared relay never affects another group.
 //!
 //! Opening a stream tries members in priority order and fails over only for errors that
-//! are [retryable before data](TransportError::is_retryable_before_data). A group never
+//! are [retryable before data](TransportError::is_retryable_before_data). A member whose
+//! local stream pool is full counts as busy, not as unhealthy: the stream spills over to
+//! the next member, and only if none can take it waits for a slot. A group never
 //! borrows members from another group: when all of its members fail, it rejects the
 //! request (or, only if configured, dials the target directly).
 
@@ -27,6 +29,9 @@ use crate::{
     socket,
     transport::{BoxedStream, Carrier, OpenContext, OpenError, StreamOpener},
 };
+
+/// How long a stream waits for a slot in a full pool before it tries the next member.
+const SPILL_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HealthState {
@@ -518,45 +523,92 @@ impl<C> Drop for Attempt<'_, C> {
     }
 }
 
+impl<C> RelayGroup<C> {
+    /// Runs one attempt on a member and records its outcome; `None` if the member's
+    /// breaker does not admit it.
+    async fn attempt(
+        &self,
+        index: usize,
+        open: impl Future<Output = Result<BoxedStream, OpenError>> + Send,
+    ) -> Option<Result<BoxedStream, TransportError>> {
+        let member = &self.members[index];
+        let admission = member.tracker().try_admit(&self.policy, Instant::now())?;
+        let attempt = Attempt {
+            member,
+            policy: &self.policy,
+            admission: Some(admission),
+        };
+        Some(match open.await {
+            Ok(stream) => {
+                attempt.succeeded();
+                Ok(stream)
+            }
+            Err(OpenError {
+                error,
+                session_epoch,
+            }) => {
+                attempt.failed(&error, session_epoch);
+                Err(error)
+            }
+        })
+    }
+}
+
+/// The context for one of several `candidates`: while another member may have room, a
+/// full pool is given up quickly. A lone candidate is worth waiting for.
+fn spill_context(ctx: &OpenContext, candidates: usize) -> OpenContext {
+    OpenContext {
+        pool_wait: if candidates > 1 {
+            Some(
+                ctx.pool_wait
+                    .map_or(SPILL_WAIT, |wait| wait.min(SPILL_WAIT)),
+            )
+        } else {
+            ctx.pool_wait
+        },
+        ..ctx.clone()
+    }
+}
+
 impl<C: StreamOpener> StreamOpener for RelayGroup<C> {
     async fn open_tcp(
         &self,
         target: Target,
         ctx: &OpenContext,
     ) -> Result<BoxedStream, TransportError> {
+        let open = async |index: usize, ctx: &OpenContext| {
+            let opener = &self.members[index].opener;
+            self.attempt(index, opener.open_tcp_detailed(target.clone(), ctx))
+                .await
+        };
+        let candidates = self.plan(Instant::now());
+        let member_ctx = spill_context(ctx, candidates.len());
         let mut last_error = None;
-        for index in self.plan(Instant::now()) {
+        let mut saturated = None;
+        for &index in &candidates {
             if Instant::now() >= ctx.deadline {
                 last_error = Some(TransportError::DeadlineExceeded {
                     stage: "relay_selection",
                 });
                 break;
             }
-            let member = &self.members[index];
-            let Some(admission) = member.tracker().try_admit(&self.policy, Instant::now()) else {
-                continue;
-            };
-            let attempt = Attempt {
-                member,
-                policy: &self.policy,
-                admission: Some(admission),
-            };
-            match member.opener.open_tcp_detailed(target.clone(), ctx).await {
-                Ok(stream) => {
-                    attempt.succeeded();
-                    return Ok(stream);
+            match open(index, &member_ctx).await {
+                None => {}
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(error)) if !error.is_retryable_before_data() => return Err(error),
+                Some(Err(error @ TransportError::LocalOverloaded(_))) => {
+                    saturated.get_or_insert((index, error));
                 }
-                Err(OpenError {
-                    error,
-                    session_epoch,
-                }) => {
-                    attempt.failed(&error, session_epoch);
-                    if !error.is_retryable_before_data() {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
-                }
+                Some(Err(error)) => last_error = Some(error),
             }
+        }
+        // No other member took the stream, so wait for the preferred one that is full. It
+        // is reachable: a full pool is never a reason to dial directly.
+        if let Some((index, error)) = saturated {
+            if candidates.len() == 1 || Instant::now() >= ctx.deadline {
+                return Err(error);
+            }
+            return open(index, ctx).await.unwrap_or(Err(error));
         }
 
         let any_identity_failed = self
@@ -603,44 +655,45 @@ impl RelayGroup {
             .plan(Instant::now())
             .into_iter()
             .filter_map(|index| match &self.members[index].opener {
-                Carrier::H2Stream(transport) => Some((&self.members[index], transport)),
+                Carrier::H2Stream(transport) => Some((index, transport)),
                 Carrier::H1Connect(_) => None,
             })
             .collect();
         let mut last_error = None;
-        for (tried, (member, transport)) in candidates.iter().enumerate() {
-            let Some(admission) = member.tracker().try_admit(&self.policy, Instant::now()) else {
-                continue;
-            };
-            let attempt = Attempt {
-                member,
-                policy: &self.policy,
-                admission: Some(admission),
-            };
+        let mut saturated = None;
+        for (tried, &(index, transport)) in candidates.iter().enumerate() {
             let share = ctx.remaining() / (candidates.len() - tried) as u32;
             let member_ctx = OpenContext {
                 deadline: Instant::now() + share,
-                ..ctx.clone()
+                ..spill_context(ctx, candidates.len())
             };
-            match transport.open_dns_detailed(&member_ctx).await {
-                Ok(stream) => {
-                    attempt.succeeded();
-                    return Ok(stream);
+            match self
+                .attempt(index, transport.open_dns_detailed(&member_ctx))
+                .await
+            {
+                None => {}
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(error @ TransportError::LocalOverloaded(_))) => {
+                    saturated.get_or_insert((index, transport, error));
                 }
-                Err(OpenError {
-                    error,
-                    session_epoch,
-                }) => {
-                    attempt.failed(&error, session_epoch);
-                    // An older relay without DNS support does not rule out the next one.
+                // An older relay without DNS support does not rule out the next one.
+                Some(Err(error))
                     if !error.is_retryable_before_data()
-                        && !matches!(error, TransportError::UnsupportedCapability(_))
-                    {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
+                        && !matches!(error, TransportError::UnsupportedCapability(_)) =>
+                {
+                    return Err(error);
                 }
+                Some(Err(error)) => last_error = Some(error),
             }
+        }
+        if let Some((index, transport, error)) = saturated {
+            if candidates.len() == 1 || ctx.remaining().is_zero() {
+                return Err(error);
+            }
+            return self
+                .attempt(index, transport.open_dns_detailed(ctx))
+                .await
+                .unwrap_or(Err(error));
         }
         Err(last_error.unwrap_or_else(|| self.unavailable()))
     }
@@ -1092,6 +1145,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_pools_spill_over_without_tripping_the_breaker() {
+        let full = || TransportError::LocalOverloaded("h2 stream");
+        let (primary, primary_calls) = Fake::new(Some(full()));
+        let (backup, backup_calls) = Fake::new(None);
+        let group = RelayGroup::new(
+            "default",
+            vec![("primary".into(), primary), ("backup".into(), backup)],
+            policy(),
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap();
+        for _ in 0..10 {
+            assert!(group.open_tcp(target(), &ctx()).await.is_ok());
+        }
+        // The primary stays healthy and keeps being preferred.
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 10);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 10);
+        assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+
+        // With every pool full, the error says so, even next to a broken member, and
+        // nothing is dialed directly.
+        for (backup_error, on_failure) in [
+            (full(), GroupFailurePolicy::Reject),
+            (full(), GroupFailurePolicy::Direct),
+            (relay_error(), GroupFailurePolicy::Direct),
+        ] {
+            let (primary, primary_calls) = Fake::new(Some(full()));
+            let (backup, backup_calls) = Fake::new(Some(backup_error));
+            let group = RelayGroup::new(
+                "default",
+                vec![("primary".into(), primary), ("backup".into(), backup)],
+                policy(),
+                on_failure,
+            )
+            .unwrap();
+            let error = group.open_tcp(target(), &ctx()).await.err();
+            assert_eq!(error, Some(full()));
+            // One quick attempt each, and then one that may wait.
+            assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+        }
+    }
+
+    #[tokio::test]
     async fn stops_failing_over_once_the_deadline_passes() {
         let (primary, _) = Fake::new(Some(relay_error()));
         let (backup, backup_calls) = Fake::new(None);
@@ -1104,8 +1202,7 @@ mod tests {
         .unwrap();
         let expired = OpenContext {
             deadline: Instant::now(),
-            route_id: None,
-            source_ip: None,
+            ..ctx()
         };
         let error = group.open_tcp(target(), &expired).await.err().unwrap();
         assert!(

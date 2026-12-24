@@ -9,7 +9,9 @@ StartLimitBurst=5
 Type=simple
 User=qiankui
 Group=qiankui
+# Contains QIANKUI_TOKEN and optionally QIANKUI_RELAY_PATH=/<random path>.
 EnvironmentFile=/etc/qiankui/qiankui.env
+# Add --h2-only if no client uses the legacy h1-connect transport.
 ExecStart=/usr/local/bin/qiankui-relay --listen 0.0.0.0:443 --cert /etc/qiankui/cert.pem --key /etc/qiankui/key.pem --ports 80,443
 # SIGHUP reloads the TLS certificate and key from disk without dropping connections.
 ExecReload=/bin/kill -HUP $MAINPID

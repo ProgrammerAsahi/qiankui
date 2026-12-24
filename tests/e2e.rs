@@ -320,7 +320,7 @@ async fn fixed_country_groups_never_cross_over() -> anyhow::Result<()> {
     let config = ResolvedConfig::from_toml_str(
         &format!(
             r#"
-schema_version = 2
+schema_version = 1
 
 [[relays]]
 name = "tokyo"
@@ -880,6 +880,124 @@ async fn h2_spills_to_a_second_session_when_the_first_is_full() -> anyhow::Resul
         echo_round_trip(stream, b"spilled").await?;
     }
     assert_eq!(transport.sessions().await.len(), 2);
+
+    echo_task.abort();
+    stop(relay_task).await;
+    Ok(())
+}
+
+/// A full pool is a local condition: streams overflow to the backup while the primary
+/// stays healthy and preferred.
+#[tokio::test]
+async fn full_h2_pools_overflow_to_the_backup_relay() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (dns_upstream, _, dns_task) = start_mock_dns().await?;
+    let small_pool = |port| -> anyhow::Result<H2StreamTransport> {
+        Ok(H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 1,
+            max_concurrent_streams: 2,
+            ..h2_options(port, &pki.certificate)?
+        })?)
+    };
+    let relay_config =
+        || anyhow::Ok(tls_relay_config(&pki, &[echo_port])?.with_dns_upstream(dns_upstream));
+    let (primary_port, primary_task) = serve_config(relay_config()?).await?;
+    let (backup_port, backup_task) = serve_config(relay_config()?).await?;
+    let (primary, backup) = (small_pool(primary_port)?, small_pool(backup_port)?);
+    let relays = group(vec![
+        ("primary", Carrier::H2Stream(primary.clone())),
+        ("backup", Carrier::H2Stream(backup.clone())),
+    ])?;
+    let active = async || {
+        let mut counts = Vec::new();
+        for transport in [&primary, &backup] {
+            let sessions = transport.sessions().await;
+            counts.push(sessions.iter().map(|s| s.active_streams).sum::<usize>());
+        }
+        counts
+    };
+
+    let target = Target::new("127.0.0.1", echo_port)?;
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        streams.push(relays.open_tcp(target.clone(), &ctx()).await?);
+    }
+    assert_eq!(active().await, [2, 0]);
+
+    // The next streams move on long before the open deadline.
+    let started = Instant::now();
+    streams.push(relays.open_tcp(target.clone(), &ctx()).await?);
+    let dns = relays.open_dns(&ctx()).await?;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(active().await, [2, 2]);
+    drop(dns);
+    timeout(STEP, async {
+        while active().await != [2, 1] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    streams.push(relays.open_tcp(target.clone(), &ctx()).await?);
+
+    // With both pools full, the caller learns that the limit is local.
+    let hurried = OpenContext::with_timeout(Duration::from_millis(500));
+    let error = relays.open_tcp(target.clone(), &hurried).await.err();
+    assert_eq!(error, Some(TransportError::LocalOverloaded("h2 stream")));
+    let hurried = OpenContext::with_timeout(Duration::from_millis(500));
+    let error = relays.open_dns(&hurried).await.err();
+    assert_eq!(error, Some(TransportError::LocalOverloaded("h2 stream")));
+    for member in ["primary", "backup"] {
+        assert_eq!(relays.health(member), Some(HealthState::Healthy));
+    }
+
+    // An open that waits gets the next free slot of the primary.
+    let waiter = {
+        let (relays, target) = (relays.clone(), target.clone());
+        tokio::spawn(async move { relays.open_tcp(target, &ctx()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    drop(streams.remove(0));
+    streams.push(timeout(STEP, waiter).await???);
+    assert_eq!(active().await, [2, 2]);
+    for stream in streams {
+        echo_round_trip(stream, b"overflow").await?;
+    }
+
+    echo_task.abort();
+    dns_task.abort();
+    stop(primary_task).await;
+    stop(backup_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_only_relays_answer_nothing_but_h2() -> anyhow::Result<()> {
+    let pki = self_signed_pki()?;
+    let (echo_port, echo_task) = start_echo().await?;
+    let (relay_port, relay_task) =
+        serve_config(tls_relay_config(&pki, &[echo_port])?.with_h2_only(true)?).await?;
+    let target = Target::new("127.0.0.1", echo_port)?;
+
+    let stream = h2_transport(relay_port, &pki.certificate, 1)?
+        .open_tcp(target.clone(), &ctx())
+        .await?;
+    echo_round_trip(stream, b"over h2").await?;
+    let legacy = carrier(relay_port, &pki.certificate)?;
+    assert!(legacy.open_tcp(target, &ctx()).await.is_err());
+
+    // Offering only HTTP/1.1 fails the handshake, and offering nothing gets no answer.
+    for alpn in [&[&b"http/1.1"[..]][..], &[]] {
+        let tcp = TcpStream::connect(("127.0.0.1", relay_port)).await?;
+        let name = "localhost".try_into()?;
+        let mut answer = Vec::new();
+        if let Ok(mut tls) = client_tls(&pki.certificate, alpn)?.connect(name, tcp).await {
+            let request = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+            let _ = tls.write_all(request).await;
+            let _ = timeout(STEP, tls.read_to_end(&mut answer)).await?;
+        }
+        assert!(answer.is_empty(), "{:?}", String::from_utf8_lossy(&answer));
+    }
 
     echo_task.abort();
     stop(relay_task).await;
@@ -2839,7 +2957,7 @@ async fn auto_group_fails_over_for_tcp_and_encrypted_dns() -> anyhow::Result<()>
     let config = ResolvedConfig::from_toml_str(
         &format!(
             r#"
-schema_version = 2
+schema_version = 1
 {}{}
 [[groups]]
 name = "auto"
@@ -2959,7 +3077,7 @@ async fn fixed_region_traffic_never_reaches_another_region() -> anyhow::Result<(
     let config = ResolvedConfig::from_toml_str(
         &format!(
             r#"
-schema_version = 2
+schema_version = 1
 {}{}
 [[groups]]
 name = "auto"
@@ -3123,7 +3241,7 @@ async fn status_shows_failing_relays_without_secrets() -> anyhow::Result<()> {
         &config_path,
         format!(
             r#"
-schema_version = 2
+schema_version = 1
 {}{}
 [[groups]]
 name = "down"

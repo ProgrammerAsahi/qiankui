@@ -21,13 +21,38 @@ Using `japaneast` as an example:
 | Regional | Virtual Network | `qiankui-vnet-japaneast` |
 | Regional | Infrastructure Subnet | `qiankui-snet-aca-japaneast` |
 | Regional | Container Apps Environment | `qiankui-japaneast` |
-| Regional | Container App | `qiankui-relay-japaneast` |
+| Regional | Container App | `app-japaneast` |
 | Platform | Managed Resource Group | `qiankui-infra-japaneast` |
 | Platform | Load Balancer / Public IP | Azure-managed `capp-svc-lb*` |
 
 Resource groups are not nested. `qiankui-infra-<region>` is owned exclusively by its Container Apps Environment—do not edit resources inside it manually. `NetworkWatcherRG` is a subscription-level Azure diagnostic resource group outside Qiankui's IaC scope.
 
 ACR, Key Vault, and both user-assigned identities are provisioned once. Every region gets its own VNet, subnet, Container Apps Environment, Container App, load balancer, and public IP.
+
+### Names visible from the outside
+
+Anybody who resolves a relay's address or connects to it can see the Container App name, which is the first label of the FQDN, and the names in the TLS certificates. The defaults are therefore neutral, and environment variables of `bootstrap.sh` override them:
+
+| Variable | Default | Used for |
+|---|---|---|
+| `QIANKUI_AZURE_APP_PREFIX` | `app` | Container App `<prefix>-<region>` |
+| `QIANKUI_AZURE_CA_CN` | `Private Root CA` | CN of the private CA |
+| `QIANKUI_AZURE_LEAF_CN` | `<prefix>-<region>` | CN of the server certificates |
+
+```sh
+QIANKUI_AZURE_APP_PREFIX=web deploy/azure/bootstrap.sh \
+  --github-repository OWNER/REPOSITORY
+```
+
+Existing deployments keep working:
+
+- An app that already exists, such as `qiankui-relay-<region>` from earlier versions, keeps its name and FQDN when you run `bootstrap.sh` again. To rename it, delete the Container App, run `bootstrap.sh` with `QIANKUI_AZURE_APP_PREFIX` set, and then run `configure-client.sh`, because the FQDN changes. With the variable set and an app of another name in place, the script stops before it changes that region.
+- The CA in Key Vault is always reused. `QIANKUI_AZURE_CA_CN` applies only when a new CA is created, and a new CA has to be installed on every client.
+- Server certificates are issued anew on every run and then use the current CN.
+
+The other scripts and the deployment workflow look the app name up in the regional resource group. The names of resource groups and of the other resources come from `--name` and are not visible to clients.
+
+The relays also answer HTTP/1.1, because `configure-client.sh` sets up the legacy `h1-connect` transport. When all your clients use `h2-stream`, add `'--h2-only'` to `args` in `app.bicep` and run `bootstrap.sh` again; see [reducing what probes can see](DEPLOYMENT.md#reducing-what-probes-can-see).
 
 ## Region Manifest
 
@@ -162,12 +187,12 @@ deploy/azure/rotate-token.sh --region japaneast
 ```sh
 az containerapp show \
   --resource-group qiankui-japaneast \
-  --name qiankui-relay-japaneast \
+  --name app-japaneast \
   --output table
 
 az containerapp revision list \
   --resource-group qiankui-japaneast \
-  --name qiankui-relay-japaneast \
+  --name app-japaneast \
   --output table
 ```
 
