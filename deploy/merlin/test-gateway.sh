@@ -211,6 +211,132 @@ check "remove deletes all strict chains with a malformed port list" \
     "$(rules '-X QIANKUI_STRICT')"
 rm -f "$work/bad-ports"
 
+echo
+echo "== reload =="
+expect_success reload
+check "reload updates the kernel without a client" "ipset swap qiankui_cn_new qiankui_cn" \
+    "$(grep '^ipset swap' "$work/calls")"
+
+mkdir -p "$work/jffs/slot-a"
+echo a >"$work/jffs/current"
+cat >"$work/jffs/slot-a/qiankui" <<SCRIPT
+#!/bin/sh
+status=$work/run/status.toml
+generation=1
+attempts=0
+write_status() {
+    {
+        echo "pid = \$\$"
+        echo "running = true"
+        echo "rules_generation = \$generation"
+        echo "rules_reload_attempts = \$attempts"
+        echo "rules_reload_ok = \$1"
+    } >"\$status.tmp"
+    mv "\$status.tmp" "\$status"
+}
+reload() {
+    echo hup >>"$work/calls"
+    [ ! -e "$work/ignore-reload" ] || return 0
+    attempts=\$((attempts + 1))
+    if [ -e "$work/reject-reload" ]; then
+        write_status false
+    else
+        generation=\$((generation + 1))
+        write_status true
+    fi
+}
+case "\$*" in
+    --help)
+        if [ ! -e "$work/no-check" ]; then echo "  check  Validate rules"; fi
+        ;;
+    *check)
+        echo "check \$*" >>"$work/calls"
+        [ ! -e "$work/fail-check" ]
+        ;;
+    run)
+        if command -v python3 >/dev/null 2>&1; then
+            exec python3 -c '
+import os, signal, sys, time
+work, status = sys.argv[1], sys.argv[2]
+gen, attempts = [1], [0]
+def write_status(ok):
+    tmp = status + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(
+            f"pid = {os.getpid()}\n"
+            f"running = true\n"
+            f"rules_generation = {gen[0]}\n"
+            f"rules_reload_attempts = {attempts[0]}\n"
+            f"rules_reload_ok = {str(ok).lower()}\n"
+        )
+    os.replace(tmp, status)
+def on_hup(_signum, _frame):
+    with open(os.path.join(work, "calls"), "a") as fh:
+        fh.write("hup\n")
+    if os.path.exists(os.path.join(work, "ignore-reload")):
+        return
+    attempts[0] += 1
+    if os.path.exists(os.path.join(work, "reject-reload")):
+        write_status(False)
+    else:
+        gen[0] += 1
+        write_status(True)
+signal.signal(signal.SIGHUP, on_hup)
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+write_status(True)
+deadline = time.monotonic() + 60.0
+while time.monotonic() < deadline:
+    time.sleep(0.1)
+' "$work" "\$status" "\$0"
+        fi
+        trap reload HUP
+        trap 'exit 0' TERM
+        write_status true
+        while :; do sleep 0.1; done
+        ;;
+esac
+SCRIPT
+chmod +x "$work/jffs/slot-a/qiankui"
+"$work/jffs/slot-a/qiankui" run >/dev/null 2>&1 &
+echo $! >"$work/run/qiankui.pid"
+for delay in 0 1 1; do
+    [ "$delay" -eq 0 ] || sleep "$delay"
+    [ ! -r "$work/run/status.toml" ] || break
+done
+
+: >"$work/fail-check"
+expect_failure reload
+check "reload reports a failed pre-check" 1 "$(grep -c 'pre-check failed' "$work/output")"
+check "a failed pre-check never updates ipset or signals the client" "" \
+    "$(grep -e '^ipset ' -e '^hup$' "$work/calls")"
+rm -f "$work/fail-check"
+expect_success reload
+check "reload checks the config, swaps ipset, then signals the client" \
+    "check --config $work/jffs/config.toml check
+ipset swap qiankui_cn_new qiankui_cn
+hup" "$(grep -e '^check ' -e '^ipset swap ' -e '^hup$' "$work/calls")"
+check "reload reports the confirmed generation" 1 "$(grep -c 'lists reloaded (rules generation 2)' "$work/output")"
+
+: >"$work/reject-reload"
+expect_failure reload
+check "reload reports rejection after updating ipset" 1 \
+    "$(grep -c 'client rejected the rule reload.*kernel set was updated' "$work/output")"
+check "rejection keeps the generation" "rules_generation = 2" "$(grep '^rules_generation' "$work/run/status.toml")"
+check "rejection never reports success" 0 "$(grep -c 'lists reloaded' "$work/output")"
+
+: >"$work/ignore-reload"
+expect_failure reload
+check "an old rejection does not count as a new reply" 1 \
+    "$(grep -c 'did not confirm a new rules generation' "$work/output")"
+rm -f "$work/reject-reload" "$work/ignore-reload"
+: >"$work/no-check"
+expect_success reload
+check "reload can confirm recovery without the check subcommand" 1 \
+    "$(grep -c 'lists reloaded (rules generation 3)' "$work/output")"
+check "reload skips an unsupported check subcommand" "" "$(grep '^check ' "$work/calls")"
+expect_success stop
+rm -f "$work/jffs/current" "$work/run/stopped" "$work/run/status.toml"
+
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>
     cat >"$1" <<SCRIPT

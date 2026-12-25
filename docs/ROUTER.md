@@ -277,7 +277,7 @@ A refused `apply` changes nothing, so rules from an earlier `apply` stay in plac
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
-   Invalid or sentinel-failing rule files are rejected while keeping the previous active routing table intact.
+   When the client is running, Merlin uses `qiankui check` if available before changing the kernel set. It requires a rule generation in the status file and waits up to five seconds for that generation to advance after sending `SIGHUP`. A rejection keeps the previous client routing table. A rejection or timeout after the kernel swap returns an error because the two layers are unconfirmed. Use `status` to see the generation and any reload error. With the client stopped, `reload` updates only the kernel set.
 5. **Update the rule lists**: `update-rules.sh` builds `direct-domains.txt` and `direct-cidrs.txt` in `/jffs/addons/qiankui/rules` from dnsmasq or plain domain lists and from APNIC or plain IPv4 lists. A failed download, an invalid line, or a list that is too short leaves the current files in place.
    ```sh
    /jffs/addons/qiankui/update-rules.sh \

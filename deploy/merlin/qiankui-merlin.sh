@@ -76,6 +76,7 @@ RESERVED_NETS='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172
 
 SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
 PID_FILE=$QK_RUN/qiankui.pid
+STATUS_FILE=$QK_RUN/status.toml
 TIMER_FILE=$QK_RUN/rollback-timer.pid
 CURRENT_FILE=$QK_DIR/current
 PENDING_FILE=$QK_DIR/pending
@@ -316,6 +317,7 @@ load_domestic_set() {
     fi
     rm -f "$cn_list"
     [ -n "$cn_problem" ] || return 0
+    [ "${1:-}" != required ] || die "$cn_problem; client rules were not reloaded"
     set_exists "$SET_CN" || die "$cn_problem"
     say "warning: $cn_problem; keeping the $(set_size "$SET_CN") networks in use" >&2
 }
@@ -685,7 +687,7 @@ start_daemon() {
         trap '' HUP
         cd /
         exec "$QK_DIR/slot-$slot/qiankui" --config "$QK_CONFIG" \
-            --status-file "$QK_RUN/status.toml" run
+            --status-file "$STATUS_FILE" run
     ) </dev/null >"$QK_RUN/qiankui.log" 2>&1 9>&- &
     echo $! >"$PID_FILE"
     sleep 2
@@ -746,13 +748,65 @@ cmd_start() {
     start_daemon
 }
 
+# Read the reload fields from one atomic snapshot for the running process.
+reload_status() {
+    [ -r "$STATUS_FILE" ] || return 1
+    awk -v pid="$1" '
+        /^\[/ { exit }
+        $1 == "pid" && $2 == "=" { snapshot_pid = $3 }
+        $1 == "running" && $2 == "=" { running = $3 }
+        $1 == "rules_generation" && $2 == "=" { generation = $3 }
+        $1 == "rules_reload_attempts" && $2 == "=" { attempts = $3 }
+        $1 == "rules_reload_ok" && $2 == "=" { ok = $3 }
+        END {
+            if (snapshot_pid != pid || running != "true" ||
+                generation !~ /^[1-9][0-9]*$/ || attempts !~ /^[0-9]+$/ ||
+                (ok != "true" && ok != "false")) exit 1
+            print generation, attempts, ok
+        }' "$STATUS_FILE"
+}
+
 cmd_reload() {
-    load_domestic_set
-    flush_flow_cache
-    if daemon_running; then
-        kill -HUP "$running_pid"
-        say "lists reloaded; see \"status\" for the result"
+    if ! daemon_running; then
+        load_domestic_set
+        flush_flow_cache
+        return 0
     fi
+    reload_pid=$running_pid
+    slot=$(current_slot) || die "could not find the installed client for reload"
+    client=$QK_DIR/slot-$slot/qiankui
+    # Older binaries may not offer an offline check.
+    if "$client" --help 2>/dev/null | grep -q '^[[:space:]]*check[[:space:]]'; then
+        "$client" --config "$QK_CONFIG" check >/dev/null 2>&1 ||
+            die "client pre-check failed; run \"$0 check\" for details. The kernel set was left unchanged"
+    fi
+    before=$(reload_status "$reload_pid") ||
+        die "the running client has no usable rule reload status at $STATUS_FILE; the kernel set was left unchanged"
+    read -r previous_generation previous_attempts _ <<EOF
+$before
+EOF
+
+    load_domestic_set required
+    flush_flow_cache
+    if ! daemon_running || [ "$running_pid" != "$reload_pid" ] ||
+        ! kill -HUP "$reload_pid" 2>/dev/null; then
+        die "could not signal the client after updating the kernel set; rule synchronization is unconfirmed"
+    fi
+    for delay in 0 1 1 1 1 1; do
+        [ "$delay" -eq 0 ] || sleep "$delay"
+        after=$(reload_status "$reload_pid") || continue
+        read -r generation attempts ok <<EOF
+$after
+EOF
+        [ "$attempts" -gt "$previous_attempts" ] || continue
+        [ "$ok" = true ] ||
+            die "client rejected the rule reload and kept its previous routing table; the kernel set was updated. See \"$0 status\""
+        if [ "$generation" -gt "$previous_generation" ]; then
+            say "lists reloaded (rules generation $generation)"
+            return 0
+        fi
+    done
+    die "client did not confirm a new rules generation within 5 seconds; the kernel set was updated. See \"$0 status\""
 }
 
 # ----- Upgrades -----
@@ -921,9 +975,9 @@ cmd_status() {
     if [ -f "$PENDING_FILE" ]; then
         echo "Upgrade: waiting for commit"
     fi
-    if [ "$slot" != none ] && [ -f "$QK_RUN/status.toml" ]; then
+    if [ "$slot" != none ] && [ -f "$STATUS_FILE" ]; then
         echo
-        "$QK_DIR/slot-$slot/qiankui" --status-file "$QK_RUN/status.toml" status
+        "$QK_DIR/slot-$slot/qiankui" --status-file "$STATUS_FILE" status
     fi
     return 0
 }

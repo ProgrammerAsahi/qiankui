@@ -341,6 +341,9 @@ struct StatusReporter {
     groups: Vec<Arc<RelayGroup>>,
     inbounds: Vec<InboundStatus>,
     health: Option<SharedPhase>,
+    rules_generation: u64,
+    rules_reload_attempts: u64,
+    rules_reload_error: Option<&'static str>,
     last_groups: Vec<GroupStatus>,
     last_error: Option<String>,
 }
@@ -364,6 +367,10 @@ impl StatusReporter {
             updated_at_unix: status::unix_now(),
             uptime_secs: self.started.elapsed().as_secs(),
             active_connections: self.active.load(Ordering::Relaxed) as u64,
+            rules_generation: self.rules_generation,
+            rules_reload_attempts: self.rules_reload_attempts,
+            rules_reload_ok: self.rules_reload_error.is_none(),
+            rules_reload_error: self.rules_reload_error.map(str::to_owned),
             health_phase: self.health.as_ref().map(SharedPhase::get),
             groups,
             inbounds: self.inbounds.clone(),
@@ -400,21 +407,31 @@ fn describe_table(table: &RoutingTable) -> String {
 }
 
 /// Handles `SIGHUP`: loads the rule files again. A broken file changes nothing.
-fn reload_rules(config: &ResolvedConfig, router: Option<&Router>, log: &RingLog) {
+fn reload_rules(
+    config: &ResolvedConfig,
+    router: Option<&Router>,
+    log: &RingLog,
+) -> Option<Result<(), &'static str>> {
     let rule_files = config
         .routing
         .as_ref()
         .is_some_and(|routing| routing.has_rule_files());
     let Some(router) = router.filter(|_| rule_files) else {
         log.info("SIGHUP: no rule files to reload");
-        return;
+        return None;
     };
     match config.reload_router(router) {
-        Ok(()) => log.info(&format!("reloaded {}", describe_table(&router.snapshot()))),
-        Err(error) => {
-            let message = format!("reload failed, keeping the current rules: {error:#}");
+        Ok(()) => {
+            log.info(&format!("reloaded {}", describe_table(&router.snapshot())));
+            Some(Ok(()))
+        }
+        Err(_) => {
+            // Parser errors can contain file contents and paths.
+            let summary = "Rule files could not be loaded or failed validation";
+            let message = format!("reload failed, keeping the current rules: {summary}");
             eprintln!("{message}");
             log.error(&message);
+            Some(Err(summary))
         }
     }
 }
@@ -576,6 +593,9 @@ async fn run_proxy(
                 .collect(),
             inbounds,
             health: health.as_ref().map(HealthMonitor::shared_phase),
+            rules_generation: 1,
+            rules_reload_attempts: 0,
+            rules_reload_error: None,
             last_groups: Vec::new(),
             last_error: None,
         }
@@ -688,8 +708,15 @@ async fn run_proxy(
             }
             // Runs between two polls of `relay_addresses`, so neither loses an update.
             () = hangup.recv() => {
-                reload_rules(&config, router.as_ref(), &log);
+                let result = reload_rules(&config, router.as_ref(), &log);
                 if let Some(reporter) = &mut reporter {
+                    if let Some(result) = result {
+                        reporter.rules_reload_attempts += 1;
+                        if result.is_ok() {
+                            reporter.rules_generation += 1;
+                        }
+                        reporter.rules_reload_error = result.err();
+                    }
                     reporter.write(true);
                 }
             }

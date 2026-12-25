@@ -207,12 +207,26 @@ pub struct StatusSnapshot {
     pub updated_at_unix: u64,
     pub uptime_secs: u64,
     pub active_connections: u64,
+    /// Zero means an older client did not report a generation.
+    #[serde(default)]
+    pub rules_generation: u64,
+    /// Counts completed reload attempts, including consecutive failures.
+    #[serde(default)]
+    pub rules_reload_attempts: u64,
+    #[serde(default = "default_rules_reload_ok")]
+    pub rules_reload_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_reload_error: Option<String>,
     /// `None` when health monitoring is not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_phase: Option<HealthPhase>,
     pub groups: Vec<GroupStatus>,
     pub inbounds: Vec<InboundStatus>,
     pub recent_events: Vec<LogEntry>,
+}
+
+fn default_rules_reload_ok() -> bool {
+    true
 }
 
 impl StatusSnapshot {
@@ -238,6 +252,12 @@ impl StatusSnapshot {
             duration(age)
         );
         let _ = writeln!(out, "Active connections: {}", self.active_connections);
+        if self.rules_generation > 0 {
+            let _ = writeln!(out, "Rules generation: {}", self.rules_generation);
+        }
+        if let Some(error) = &self.rules_reload_error {
+            let _ = writeln!(out, "Rules reload failed: {error}");
+        }
         if let Some(phase) = self.health_phase {
             let _ = writeln!(out, "Health: {phase}");
         }
@@ -395,6 +415,10 @@ mod tests {
             updated_at_unix: 1_100,
             uptime_secs: 100,
             active_connections: 3,
+            rules_generation: 1,
+            rules_reload_attempts: 0,
+            rules_reload_ok: true,
+            rules_reload_error: None,
             health_phase: Some(HealthPhase::Healthy),
             groups: vec![GroupStatus {
                 name: "default".to_owned(),
@@ -530,6 +554,8 @@ mod tests {
         assert!(rendered.contains("(pid 4242): running"), "{rendered}");
         assert!(rendered.contains("Uptime: 1m 40s"), "{rendered}");
         assert!(rendered.contains("Active connections: 3"), "{rendered}");
+        assert!(rendered.contains("Rules generation: 1"), "{rendered}");
+        assert!(!rendered.contains("Rules reload failed:"));
         assert!(rendered.contains("Health: healthy"), "{rendered}");
         assert!(rendered.contains("singapore"), "{rendered}");
         assert!(rendered.contains("[12s ago] warn"), "{rendered}");
@@ -549,6 +575,46 @@ mod tests {
             toml::from_str::<StatusSnapshot>(&text).unwrap(),
             unmonitored
         );
+    }
+
+    #[test]
+    fn reports_rules_reload_outcome() {
+        let mut status = snapshot(Vec::new());
+        status.rules_generation = 2;
+        status.rules_reload_attempts = 3;
+        status.rules_reload_ok = false;
+        status.rules_reload_error = Some("Rule files failed validation".to_owned());
+        let text = toml::to_string(&status).unwrap();
+        assert!(text.contains("rules_generation = 2"));
+        assert!(text.contains("rules_reload_attempts = 3"));
+        assert!(text.contains("rules_reload_ok = false"));
+        assert!(text.contains("rules_reload_error = \"Rule files failed validation\""));
+        assert_eq!(toml::from_str::<StatusSnapshot>(&text).unwrap(), status);
+
+        let rendered = status.render(1_100);
+        assert!(rendered.contains("Rules generation: 2"), "{rendered}");
+        assert!(
+            rendered.contains("Rules reload failed: Rule files failed validation"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn reads_legacy_status_without_rules_reload_fields() {
+        let text = toml::to_string(&snapshot(Vec::new())).unwrap();
+        assert!(text.contains("rules_reload_ok = true"));
+        assert!(!text.contains("rules_reload_error"));
+        let legacy = text
+            .lines()
+            .filter(|line| !line.starts_with("rules_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let status: StatusSnapshot = toml::from_str(&legacy).unwrap();
+        assert_eq!(status.rules_generation, 0);
+        assert_eq!(status.rules_reload_attempts, 0);
+        assert!(status.rules_reload_ok);
+        assert_eq!(status.rules_reload_error, None);
+        assert!(!status.render(1_100).contains("Rules generation:"));
     }
 
     #[test]

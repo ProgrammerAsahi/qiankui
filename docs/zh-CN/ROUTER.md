@@ -277,7 +277,7 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
-   新规则若格式损坏或未通过哨兵校验会被自动拒绝，继续沿用旧规则表。
+   客户端运行时，Merlin 会在更新内核集合前执行可用的 `qiankui check`，并要求状态文件中有规则版本号。发送 `SIGHUP` 后，脚本最多等待五秒，确认版本号递增。客户端拒绝重载时会保留上一份分流规则表。若内核集合已更新，但客户端拒绝重载或确认超时，脚本会返回错误，提示尚未确认两层同步。可用 `status` 查看规则版本号和重载错误。客户端停止时，`reload` 仅更新内核集合。
 5. **更新规则列表**：`update-rules.sh` 可从 dnsmasq 格式或纯文本的域名列表，以及 APNIC 格式或纯文本的 IPv4 列表，在 `/jffs/addons/qiankui/rules` 中生成 `direct-domains.txt` 与 `direct-cidrs.txt`。下载失败、存在无效行或条目过少时，现有文件保持不变。
    ```sh
    /jffs/addons/qiankui/update-rules.sh \

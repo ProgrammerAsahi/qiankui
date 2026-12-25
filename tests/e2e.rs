@@ -2705,7 +2705,7 @@ async fn client_binary_reloads_rules_and_stops_cleanly() -> anyhow::Result<()> {
         serve_config(tls_relay_config(&pki, &[443])?.with_dns_upstream(remote)).await?;
     let directory = tempfile::tempdir()?;
     let path = |name: &str| directory.path().join(name);
-    std::fs::write(path("domains.txt"), "cn.example\n")?;
+    std::fs::write(path("domains.txt"), "cn.example\nretained.example\n")?;
     std::fs::write(
         path("config.toml"),
         format!(
@@ -2756,7 +2756,7 @@ heartbeat_command = ["touch", "{}"]
     let (dns_address, _output) = timeout(STEP, announced).await??;
     let dns_address = dns_address.context("the client did not start its DNS server")?;
     let status_matches = async |expected: &dyn Fn(&StatusSnapshot) -> bool| {
-        timeout(3 * STEP, async {
+        timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(snapshot) = read_snapshot(&path("status.toml"))
                     && expected(&snapshot)
@@ -2768,14 +2768,14 @@ heartbeat_command = ["touch", "{}"]
         })
         .await
     };
-    let logged = |text: &'static str| {
-        move |snapshot: &StatusSnapshot| {
-            snapshot
-                .recent_events
-                .iter()
-                .any(|event| event.message.contains(text))
-        }
-    };
+    status_matches(&|snapshot| snapshot.rules_generation == 1)
+        .await
+        .context("the initial status snapshot was not written")?;
+    let initial = read_snapshot(&path("status.toml"))?;
+    assert_eq!(initial.rules_generation, 1);
+    assert_eq!(initial.rules_reload_attempts, 0);
+    assert!(initial.rules_reload_ok);
+    assert_eq!(initial.rules_reload_error, None);
 
     timeout(STEP, async {
         while !path("heartbeat").exists() {
@@ -2794,16 +2794,34 @@ heartbeat_command = ["touch", "{}"]
     );
 
     // A broken file keeps the current rules; a good one replaces them.
-    std::fs::write(path("domains.txt"), "not a domain!\n")?;
+    const INVALID_RULE: &str = "private rule content!";
+    std::fs::write(path("domains.txt"), INVALID_RULE)?;
     client.signal("-HUP")?;
-    status_matches(&logged("reload failed, keeping the current rules"))
+    status_matches(&|snapshot| snapshot.rules_reload_attempts == 1)
         .await
         .context("the failed reload is not reported")?;
-    std::fs::write(path("domains.txt"), "cn.example\nnew.example\n")?;
+    let status_text = std::fs::read_to_string(path("status.toml"))?;
+    let rejected: StatusSnapshot = toml::from_str(&status_text)?;
+    assert_eq!(rejected.rules_generation, 1);
+    assert!(!rejected.rules_reload_ok);
+    assert!(rejected.rules_reload_error.is_some());
+    assert!(!status_text.contains(INVALID_RULE));
+    assert_eq!(
+        resolve_name(dns_address, "retained.example", TYPE_A).await?,
+        (0, Some(DOMESTIC))
+    );
+    std::fs::write(
+        path("domains.txt"),
+        "cn.example\nretained.example\nnew.example\n",
+    )?;
     client.signal("-HUP")?;
-    status_matches(&logged("reloaded routing table"))
+    status_matches(&|snapshot| snapshot.rules_reload_attempts == 2)
         .await
         .context("the reload is not reported")?;
+    let reloaded = read_snapshot(&path("status.toml"))?;
+    assert_eq!(reloaded.rules_generation, 2);
+    assert!(reloaded.rules_reload_ok);
+    assert_eq!(reloaded.rules_reload_error, None);
     assert_eq!(
         resolve_name(dns_address, "new.example", TYPE_A).await?,
         (0, Some(DOMESTIC))
