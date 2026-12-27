@@ -565,6 +565,65 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn u29_overload_is_healthy_and_a_timed_out_probe_is_dropped() {
+        struct DropFlag {
+            dropped: Arc<AtomicBool>,
+            finished: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                self.finished.notify_one();
+            }
+        }
+
+        let mut monitor = Monitor {
+            options: HealthOptions::default(),
+            probe: Box::new(|_| {
+                Box::pin(async { Err(TransportError::LocalOverloaded("test pool")) })
+            }),
+            main: Handle::current(),
+            machine: PhaseMachine::new(1, 1),
+            heartbeat: Heartbeat::Disabled,
+            heartbeat_failing: false,
+            log: None,
+            phase: SharedPhase::new(),
+        };
+        let observed = monitor.check().await;
+        assert!(observed.relay);
+        assert_eq!(monitor.machine.observe(observed), HealthPhase::Healthy);
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(tokio::sync::Notify::new());
+        monitor.probe = Box::new({
+            let started = started.clone();
+            let dropped = dropped.clone();
+            let finished = finished.clone();
+            move |_| {
+                let started = started.clone();
+                let guard = DropFlag {
+                    dropped: dropped.clone(),
+                    finished: finished.clone(),
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    started.store(true, Ordering::SeqCst);
+                    std::future::pending().await
+                })
+            }
+        });
+        let before = Instant::now();
+        assert!(!monitor.check_relay().await);
+        assert!(started.load(Ordering::SeqCst));
+        assert!(before.elapsed() >= monitor.options.probe_timeout);
+        timeout(Duration::from_secs(1), finished.notified())
+            .await
+            .expect("the aborted probe must drop its guard");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn phases_change_with_hysteresis() {
         let mut machine = PhaseMachine::new(6, 12);

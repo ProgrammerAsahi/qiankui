@@ -701,6 +701,111 @@ mod tests {
         Instant::now() + Duration::from_secs(2)
     }
 
+    #[test]
+    fn u30_stale_grace_is_capped_and_cannot_revive_an_expired_entry() {
+        let resolver = BootstrapResolver::new(BootstrapOptions {
+            min_ttl: Duration::ZERO,
+            max_stale: Duration::from_secs(30),
+            ..BootstrapOptions::default()
+        })
+        .unwrap();
+        let addrs = vec![IpAddr::from([192, 0, 2, 1])];
+        resolver.store(HOST, addrs.clone(), 1);
+        let stale_until = resolver.cache.lock().unwrap()[HOST].stale_until;
+        let now = stale_until - Duration::from_secs(2);
+        assert_eq!(resolver.extend_stale_grace(HOST, now), Some(addrs.clone()));
+        assert_eq!(
+            resolver.cache.lock().unwrap()[HOST].fresh_until,
+            stale_until
+        );
+        assert_eq!(resolver.cached(HOST, now, false), Some(addrs));
+        assert_eq!(resolver.extend_stale_grace(HOST, stale_until), None);
+        assert_eq!(resolver.cached(HOST, stale_until, false), None);
+    }
+
+    #[tokio::test]
+    async fn u31_cancelling_a_query_leader_hands_the_flight_to_its_follower() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut resolver = resolver(upstream.local_addr().unwrap(), Duration::from_secs(30));
+        resolver.options.query_timeout = Duration::from_secs(2);
+        let resolver = Arc::new(resolver);
+        let leader = tokio::spawn({
+            let resolver = resolver.clone();
+            async move { resolver.resolve(HOST, 443, deadline()).await }
+        });
+        let mut query = [0; 512];
+        let (_, leader_peer) =
+            tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut query))
+                .await
+                .unwrap()
+                .unwrap();
+        let (_, second_peer) =
+            tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut query))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(second_peer, leader_peer);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut follower = std::pin::pin!(resolver.resolve(HOST, 443, deadline));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(follower.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            Arc::strong_count(&resolver.flights.lock().unwrap()[HOST]),
+            3
+        );
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+
+        let answer = async {
+            for _ in 0..2 {
+                let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+                let id = u16::from_be_bytes([query[0], query[1]]);
+                let reply = response(&query[..length], id, 300);
+                upstream.send_to(&reply, peer).await.unwrap();
+            }
+        };
+        let (resolved, ()) =
+            tokio::time::timeout_at(deadline, async { tokio::join!(follower, answer) })
+                .await
+                .unwrap();
+        assert_eq!(
+            resolved.unwrap(),
+            [
+                "192.0.2.1:443".parse().unwrap(),
+                "[2001:db8::1]:443".parse().unwrap()
+            ]
+        );
+        assert!(resolver.flights.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn u32_parser_rejects_every_strict_prefix_and_invalid_a_lengths() {
+        let query = encode_query(0x1234, HOST, TYPE_A).unwrap();
+        let valid = response(&query, 0x1234, 600);
+        assert!(parse_response(&valid, 0x1234, HOST, TYPE_A).is_ok());
+        for len in 0..valid.len() {
+            assert!(
+                parse_response(&valid[..len], 0x1234, HOST, TYPE_A).is_err(),
+                "prefix length {len}"
+            );
+        }
+
+        let length_offset = valid.len() - 6;
+        let mut invalid = valid;
+        invalid[length_offset..length_offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(
+            parse_response(&invalid, 0x1234, HOST, TYPE_A),
+            Err(DnsError::Malformed)
+        );
+        invalid[length_offset..length_offset + 2].copy_from_slice(&5_u16.to_be_bytes());
+        invalid.push(0);
+        assert_eq!(
+            parse_response(&invalid, 0x1234, HOST, TYPE_A),
+            Err(DnsError::Malformed)
+        );
+    }
+
     #[tokio::test]
     async fn resolves_a_and_aaaa_records() {
         let server = mock_dns(Behavior::Answer { ttl: 300 }).await;
@@ -863,10 +968,6 @@ mod tests {
         assert_eq!(
             parse_response(&nxdomain, 0x1234, HOST, TYPE_A),
             Err(DnsError::Rcode(3))
-        );
-        assert_eq!(
-            parse_response(&good[..good.len() - 2], 0x1234, HOST, TYPE_A),
-            Err(DnsError::Malformed)
         );
         let oversized = [good.clone(), vec![0; MAX_DNS_RESPONSE_BYTES]].concat();
         assert_eq!(

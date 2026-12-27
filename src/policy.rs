@@ -112,7 +112,12 @@ impl Policy {
         if resolved.is_empty() {
             return Err(PolicyError::ResolveFailed);
         }
+        self.permit(resolved)
+    }
 
+    /// Keeps the addresses the policy permits, without duplicates and capped at
+    /// [`MAX_CANDIDATES`].
+    fn permit(&self, resolved: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, PolicyError> {
         let mut permitted = Vec::new();
         for address in resolved {
             if self.authorize_address(address.ip()) && !permitted.contains(&address) {
@@ -279,8 +284,16 @@ pub fn is_public_address(address: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
     use super::*;
-    use crate::limits::{Admission, RelayLimits};
+    use crate::{
+        TargetError,
+        limits::{Admission, RelayLimits},
+    };
 
     #[test]
     fn parses_allowed_ports_strictly() {
@@ -462,5 +475,82 @@ mod tests {
             Err(PolicyError::TimedOut | PolicyError::ConnectFailed)
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    // U5
+    #[test]
+    fn permit_keeps_distinct_public_addresses_up_to_the_cap() {
+        let policy =
+            Policy::new([443].into_iter().collect(), false, Duration::from_secs(1)).unwrap();
+        let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 443);
+        let public = |last: u8| SocketAddr::from(([1, 1, 1, last], 443));
+
+        let mut resolved = vec![
+            at("10.0.0.1"),
+            public(1),
+            at("127.0.0.1"),
+            public(1),
+            at("::ffff:192.168.0.1"),
+            at("2606:4700:4700::1111"),
+            at("fd00::1"),
+        ];
+        resolved.extend((1..=40).map(public));
+        let mut expected = vec![public(1), at("2606:4700:4700::1111")];
+        expected.extend((2..=15).map(public));
+        assert_eq!(expected.len(), MAX_CANDIDATES);
+        assert_eq!(policy.permit(resolved).unwrap(), expected);
+
+        assert_eq!(
+            policy.permit(vec![at("10.0.0.1"), at("::1"), at("169.254.169.254")]),
+            Err(PolicyError::AddressDenied)
+        );
+    }
+
+    // U6
+    #[tokio::test]
+    async fn a_pending_dial_holds_one_permit_until_it_is_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let admission = DialAdmission::new(&RelayLimits {
+            max_pending_dials: 3,
+            ..RelayLimits::default()
+        });
+        let policy = Policy::new([port].into_iter().collect(), true, Duration::from_secs(5))
+            .unwrap()
+            .with_admission(admission.clone());
+        let target = Target::new("127.0.0.1", port).unwrap();
+
+        {
+            let mut dial = std::pin::pin!(policy.dial(&target));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(dial.as_mut().poll(&mut context).is_pending());
+            assert_eq!(admission.pending_dials.available(), 2);
+        }
+        assert_eq!(admission.pending_dials.available(), 3);
+    }
+
+    // U7
+    #[tokio::test]
+    async fn disguised_loopback_targets_never_get_dialed() {
+        for host in ["127.1", "0x7f.1", "2130706433"] {
+            assert_eq!(
+                Target::new(host, 443),
+                Err(TargetError::InvalidHost),
+                "{host}"
+            );
+            assert!(Target::parse_authority(&format!("{host}:443")).is_err());
+        }
+
+        let mapped = Target::parse_authority("[::ffff:127.0.0.1]:443").unwrap();
+        assert!(matches!(
+            mapped.destination(),
+            Destination::Ip(IpAddr::V6(_))
+        ));
+        let policy =
+            Policy::new([443].into_iter().collect(), false, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            policy.dial(&mapped).await.unwrap_err(),
+            PolicyError::AddressDenied
+        );
     }
 }

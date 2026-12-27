@@ -50,6 +50,7 @@ use crate::{
         Command, MAX_DNS_MESSAGE_BYTES, ProtocolError, StreamStatus, read_dns_frame, read_preamble,
         write_dns_frame,
     },
+    socket::abort_on_close,
     transport::{
         DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2TunnelStream, parse_auth_header, validate_path,
     },
@@ -599,12 +600,15 @@ async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayCo
     if write_status(&mut tunnel, StreamStatus::Ok).await.is_err() {
         return;
     }
-    let _ = bridge_with_idle_timeout(
+    let bridged = bridge_with_idle_timeout(
         &mut tunnel,
         &mut outbound,
         config.limits.bridge_idle_timeout,
     )
     .await;
+    if bridged.is_err() {
+        abort_on_close(&outbound);
+    }
 }
 
 /// Serves length-prefixed DNS queries until the client half-closes the stream.
@@ -815,12 +819,15 @@ where
     {
         return;
     }
-    let _ = bridge_with_idle_timeout(
+    let bridged = bridge_with_idle_timeout(
         &mut stream,
         &mut outbound,
         config.limits.bridge_idle_timeout,
     )
     .await;
+    if bridged.is_err() {
+        abort_on_close(&outbound);
+    }
 }
 
 struct ConnectRequest {
@@ -1179,6 +1186,157 @@ mod tests {
             b"CONNECT example.com:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
         ] {
             assert!(parse_request(invalid).is_err());
+        }
+    }
+
+    fn dns_message(id: u16, flags: u8, marker: u8) -> Vec<u8> {
+        let [high, low] = id.to_be_bytes();
+        vec![high, low, flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, marker]
+    }
+
+    /// A UDP and TCP upstream sharing one port.
+    async fn dns_sockets() -> (UdpSocket, TcpListener, SocketAddr) {
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            if let Ok(udp) = UdpSocket::bind(address).await {
+                return (udp, tcp, address);
+            }
+        }
+    }
+
+    /// Answers one UDP query with `datagrams`, and one TCP query with `tcp_answer`.
+    async fn forward_through(
+        datagrams: Vec<Vec<u8>>,
+        tcp_answer: Option<Vec<u8>>,
+        lookups: &Admission,
+    ) -> Vec<u8> {
+        let query = dns_message(0x1234, 0x01, 0);
+        let (udp, tcp, address) = dns_sockets().await;
+        let held = lookups.clone();
+        let expected = query.clone();
+        let upstream = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            let (length, peer) = udp.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..length], expected);
+            assert_eq!(held.available(), held.capacity() - 1);
+            for datagram in datagrams {
+                udp.send_to(&datagram, peer).await.unwrap();
+            }
+            if let Some(answer) = tcp_answer {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let length = usize::from(stream.read_u16().await.unwrap());
+                let mut received = vec![0_u8; length];
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected);
+                stream.write_u16(answer.len() as u16).await.unwrap();
+                // The relay may hang up as soon as it has seen the length.
+                let _ = stream.write_all(&answer).await;
+            }
+        });
+        let response = forward_dns(&query, address, lookups).await;
+        upstream.await.unwrap();
+        response
+    }
+
+    // U18
+    #[tokio::test]
+    async fn dns_forwarding_accepts_only_matching_answers_and_bounded_tcp_retries() {
+        let lookups = Admission::new("DNS lookups", 2);
+        let valid = dns_message(0x1234, 0x81, 1);
+        let response = forward_through(
+            vec![
+                dns_message(0x4321, 0x81, 2),
+                dns_message(0x1234, 0x01, 3),
+                valid.clone(),
+            ],
+            None,
+            &lookups,
+        )
+        .await;
+        assert_eq!(response, valid);
+        assert_eq!(lookups.available(), 2);
+
+        let truncated = dns_message(0x1234, 0x83, 4);
+        let complete = dns_message(0x1234, 0x81, 5);
+        let response =
+            forward_through(vec![truncated.clone()], Some(complete.clone()), &lookups).await;
+        assert_eq!(response, complete);
+        assert_eq!(lookups.available(), 2);
+
+        let mut oversized = dns_message(0x1234, 0x81, 6);
+        oversized.resize(MAX_DNS_MESSAGE_BYTES + 1, 0);
+        assert_eq!(oversized.len(), 4097);
+        let response = forward_through(vec![truncated], Some(oversized), &lookups).await;
+        assert_eq!(response, servfail(&dns_message(0x1234, 0x01, 0)));
+        assert_eq!(lookups.available(), 2);
+    }
+
+    /// Runs the HTTP/1.1 handler on one request and returns its whole answer.
+    async fn h1_answer(config: &RelayConfig, request: &[u8]) -> String {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let exchange = async {
+            client.write_all(request).await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            answer
+        };
+        tokio::join!(serve_h1(server, config), exchange).1
+    }
+
+    // U19
+    #[tokio::test]
+    async fn ambiguous_connect_requests_are_rejected_as_bad_requests() {
+        let config = RelayConfig::h2c(Token::parse(TOKEN).unwrap(), policy());
+        let auth = format!("Authorization: Bearer {TOKEN}\r\n");
+        let request = |line: &str, headers: &str| format!("{line}\r\n{headers}\r\n").into_bytes();
+        let line = "CONNECT example.com:443 HTTP/1.1";
+
+        // The harness reaches authentication and policy: a denied port is a 403.
+        let control = request("CONNECT example.com:22 HTTP/1.1", &auth);
+        assert!(
+            h1_answer(&config, &control)
+                .await
+                .starts_with("HTTP/1.1 403 ")
+        );
+
+        for (what, bytes) in [
+            (
+                "duplicate Authorization",
+                request(line, &format!("{auth}{auth}")),
+            ),
+            (
+                "duplicate Authorization in another case",
+                request(line, &format!("{auth}authorization: Bearer other\r\n")),
+            ),
+            (
+                "non-ASCII header",
+                request(line, &format!("{auth}X-Name: caf\u{e9}\r\n")),
+            ),
+            (
+                "absolute URI",
+                request("CONNECT http://example.com:443/ HTTP/1.1", &auth),
+            ),
+            (
+                "absolute URI without a path",
+                request("CONNECT https://example.com:443 HTTP/1.1", &auth),
+            ),
+            (
+                "double space before the authority",
+                request("CONNECT  example.com:443 HTTP/1.1", &auth),
+            ),
+            (
+                "double space before the version",
+                request("CONNECT example.com:443  HTTP/1.1", &auth),
+            ),
+            ("trailing space", request(&format!("{line} "), &auth)),
+            ("leading space", request(&format!(" {line}"), &auth)),
+        ] {
+            let answer = h1_answer(&config, &bytes).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{what}: {answer:?}"
+            );
         }
     }
 }

@@ -549,4 +549,27 @@ mod tests {
             }
         }
     }
+
+    // U4
+    #[test]
+    fn every_position_resolves_to_its_own_id_within_the_length_limit() {
+        let longest = "z".repeat(MAX_TOKEN_BYTES);
+        let store = store(&[
+            ("first", "token-number-one-0123"),
+            ("second", "token-number-two-0123"),
+            ("middle", "token-number-mid-0123"),
+            ("longest", &longest),
+            ("last", "token-number-end-0123"),
+        ]);
+        let verify = |token: &str| store.verify_bearer(Some(&format!("Bearer {token}")));
+        assert_eq!(verify("token-number-one-0123"), Some("first"));
+        assert_eq!(verify("token-number-mid-0123"), Some("middle"));
+        assert_eq!(verify("token-number-end-0123"), Some("last"));
+
+        assert_eq!(longest.len(), 256);
+        assert_eq!(verify(&longest), Some("longest"));
+        assert_eq!(verify(&"z".repeat(MAX_TOKEN_BYTES + 1)), None);
+        assert_eq!(verify("token-number-one-0123 "), None);
+        assert_eq!(verify(&format!("{longest} ")), None);
+    }
 }

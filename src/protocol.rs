@@ -556,4 +556,75 @@ mod tests {
             None
         );
     }
+
+    /// A stream that delivers `bytes` one at a time, then ends.
+    fn trickled(bytes: Vec<u8>) -> tokio::io::DuplexStream {
+        let (mut writer, reader) = tokio::io::duplex(1);
+        tokio::spawn(async move {
+            let _ = writer.write_all(&bytes).await;
+        });
+        reader
+    }
+
+    // U1
+    #[tokio::test]
+    async fn one_byte_reads_decode_like_bulk_reads() {
+        for command in [
+            Command::Tcp(Target::new("192.0.2.7", 443).unwrap()),
+            Command::Tcp(Target::new("2001:db8::1", 8443).unwrap()),
+            Command::Tcp(Target::new("example.com", 80).unwrap()),
+            Command::Dns,
+            Command::Ping(*b"nonce-08"),
+        ] {
+            let encoded = encode_preamble(&command, 33);
+            let bulk = decode(&encoded).await.unwrap();
+            let mut reader = trickled(encoded.to_vec());
+            assert_eq!(read_preamble(&mut reader).await.unwrap(), bulk);
+            assert_eq!(bulk, command);
+        }
+
+        let mut frames = Vec::new();
+        write_dns_frame(&mut frames, b"first query").await.unwrap();
+        write_dns_frame(&mut frames, &[7; MAX_DNS_MESSAGE_BYTES])
+            .await
+            .unwrap();
+        let mut bulk = &frames[..];
+        let mut slow = trickled(frames.clone());
+        for _ in 0..3 {
+            assert_eq!(
+                read_dns_frame(&mut slow).await.unwrap(),
+                read_dns_frame(&mut bulk).await.unwrap()
+            );
+        }
+
+        // Half a length prefix is a cut-off frame, not a clean end of stream.
+        let mut half = trickled(vec![0]);
+        assert!(matches!(
+            read_dns_frame(&mut half).await,
+            Err(ProtocolError::Truncated)
+        ));
+    }
+
+    // U2
+    #[tokio::test]
+    async fn payload_arriving_with_the_preamble_stays_in_the_reader() {
+        for command in [
+            Command::Tcp(Target::new("192.0.2.7", 443).unwrap()),
+            Command::Tcp(Target::new("2001:db8::1", 8443).unwrap()),
+            Command::Tcp(Target::new("example.com", 80).unwrap()),
+            Command::Dns,
+        ] {
+            let mut bytes = encode_preamble(&command, 5).to_vec();
+            bytes.extend_from_slice(b"\x00\x05hello, early payload");
+            let (mut writer, mut reader) = tokio::io::duplex(4096);
+            // One write, so one read can see the preamble and the payload together.
+            writer.write_all(&bytes).await.unwrap();
+            drop(writer);
+
+            assert_eq!(read_preamble(&mut reader).await.unwrap(), command);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"\x00\x05hello, early payload", "{command:?}");
+        }
+    }
 }

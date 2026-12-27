@@ -508,7 +508,7 @@ impl H2StreamTransport {
                     last = failure;
                     continue;
                 }
-                Err(OpenFailure::Fatal(error)) => return Err(OpenError::new(error, epoch)),
+                Err(OpenFailure::Fatal(error)) => return Err(OpenError::new(error, None)),
             };
             let mut stream = H2TunnelStream::new(send, recv);
             stream.write_closed = end_of_request;
@@ -525,7 +525,14 @@ impl H2StreamTransport {
                         None,
                     ));
                 }
-                Ok(Err(error)) => return Err(OpenError::new(stream_read_error(&error), epoch)),
+                Ok(Err(error)) => {
+                    let error = stream_read_error(&error);
+                    let failed_epoch = stream.permit.as_ref().and_then(|permit| {
+                        (error == TransportError::SessionClosed && permit.session.is_closed())
+                            .then_some(permit.session.epoch)
+                    });
+                    return Err(OpenError::new(error, failed_epoch));
+                }
                 Ok(Ok(_)) => {}
             }
             let status = StreamStatus::from_u8(status[0]).ok_or_else(|| {
@@ -534,7 +541,7 @@ impl H2StreamTransport {
                         "unknown stream status {:#04x}",
                         status[0]
                     )),
-                    epoch,
+                    None,
                 )
             })?;
             // In-band statuses are independent answers from a live session.
@@ -592,7 +599,10 @@ impl Inner {
             released.as_mut().enable();
 
             for slot in &self.slots {
-                let mut guard = lock_slot(slot, deadline).await?;
+                // A connector may hold this lock while another session has capacity.
+                let Ok(mut guard) = slot.try_lock() else {
+                    continue;
+                };
                 if let Some(session) = guard.as_ref() {
                     if session.is_closed() {
                         // In-flight streams keep the session alive until they drain.
@@ -992,6 +1002,308 @@ mod tests {
 
     fn options(endpoint: &str) -> H2StreamOptions {
         H2StreamOptions::new(endpoint, Token::parse(TOKEN).unwrap())
+    }
+
+    async fn pooled_duplex(
+        transport: &H2StreamTransport,
+        server: h2::server::Builder,
+    ) -> (
+        Arc<Session>,
+        h2::server::Connection<tokio::io::DuplexStream, Bytes>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let ((sender, connection), server) = tokio::try_join!(
+            h2::client::handshake(client_io),
+            server.handshake(server_io),
+        )
+        .unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        tokio::spawn(drive_session(
+            connection,
+            closed.clone(),
+            transport.inner.released.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ));
+        (
+            Arc::new(Session {
+                epoch: 1,
+                sender,
+                active: AtomicUsize::new(0),
+                closed,
+            }),
+            server,
+        )
+    }
+
+    async fn duplex_tunnel(window: u32) -> (H2TunnelStream, SendStream<Bytes>, RecvStream) {
+        let transport = H2StreamTransport::from_options(options("https://127.0.0.1:1")).unwrap();
+        let mut builder = h2::server::Builder::new();
+        builder.initial_window_size(window);
+        let (session, mut server) = pooled_duplex(&transport, builder).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, send) = sender.send_request(Request::new(()), false).unwrap();
+        let (request, mut respond) = server.accept().await.unwrap().unwrap();
+        let server_send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| server.poll_closed(cx)).await;
+        });
+        let tunnel = H2TunnelStream::new(send, response.await.unwrap().into_body());
+        (tunnel, server_send, request.into_body())
+    }
+
+    #[tokio::test]
+    async fn u24_writes_only_the_window_the_peer_releases() {
+        use tokio::io::AsyncWriteExt;
+
+        const WINDOW: u32 = 8;
+        const RELEASED: usize = 5;
+        let (mut client, _send, mut recv) = duplex_tunnel(WINDOW).await;
+        client.write_all(&[1; WINDOW as usize]).await.unwrap();
+        assert_eq!(
+            recv.data().await.unwrap().unwrap(),
+            &[1; WINDOW as usize][..]
+        );
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            Pin::new(&mut client)
+                .poll_write(&mut cx, &[2; 16])
+                .is_pending()
+        );
+        recv.flow_control().release_capacity(RELEASED).unwrap();
+        assert_eq!(client.write(&[2; 16]).await.unwrap(), RELEASED);
+        assert_eq!(recv.data().await.unwrap().unwrap(), &[2; RELEASED][..]);
+        assert!(Pin::new(&mut client).poll_write(&mut cx, &[3]).is_pending());
+    }
+
+    #[tokio::test]
+    async fn u25_cancel_resets_the_stream_and_no_error_preserves_end_stream_data() {
+        let (mut client, mut send, _recv) = duplex_tunnel(65_535).await;
+        send.send_reset(Reason::CANCEL);
+        assert_eq!(
+            client.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+
+        let (mut client, mut send, _recv) = duplex_tunnel(65_535).await;
+        send.send_data(Bytes::from_static(b"buffered"), true)
+            .unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'b');
+        assert_eq!(&client.buffered[..], b"uffered");
+        send.send_reset(Reason::NO_ERROR);
+        assert_eq!(
+            std::future::poll_fn(|cx| client.send.poll_reset(cx))
+                .await
+                .unwrap(),
+            Reason::NO_ERROR
+        );
+        let mut rest = Vec::new();
+        assert_eq!(client.read_to_end(&mut rest).await.unwrap(), 7);
+        assert_eq!(rest, b"uffered");
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn u26_checkout_skips_a_locked_slot_to_reuse_a_healthy_sibling() {
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 2,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let (session, _server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let _reconnecting = transport.inner.slots[0].lock().await;
+        *transport.inner.slots[1].lock().await = Some(session.clone());
+        let mut checkout = std::pin::pin!(transport.inner.checkout(
+            Instant::now() + Duration::from_secs(2),
+            None,
+            false,
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let Poll::Ready(Ok((permit, fresh))) = checkout.as_mut().poll(&mut cx) else {
+            panic!("checkout waited for slot 0 despite capacity in slot 1");
+        };
+        assert!(!fresh);
+        assert!(Arc::ptr_eq(&permit.session, &session));
+    }
+
+    #[tokio::test]
+    async fn u27_only_a_dead_h2_session_has_an_epoch_on_stream_failure() {
+        use tokio::sync::mpsc;
+
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 1,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        *transport.inner.slots[0].lock().await = Some(session.clone());
+        let (headers_sent, mut headers) = mpsc::channel(1);
+        let (proceed, mut server_steps) = mpsc::channel(1);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (_request, mut respond) = server.accept().await.unwrap().unwrap();
+                respond
+                    .send_response(
+                        http::Response::builder().status(502).body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+            }
+            let mut ping = server.ping_pong().unwrap();
+            for reset in [true, false] {
+                let (_request, mut respond) = server.accept().await.unwrap().unwrap();
+                let mut body = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                tokio::select! {
+                    result = ping.ping(Ping::opaque()) => result.unwrap(),
+                    result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+                };
+                headers_sent.send(()).await.unwrap();
+                assert_eq!(server_steps.recv().await, Some(()));
+                if reset {
+                    body.send_reset(Reason::CANCEL);
+                }
+            }
+        });
+        let context = OpenContext::with_timeout(Duration::from_secs(3));
+        for _ in 0..3 {
+            let error = transport.open_dns_detailed(&context).await.err().unwrap();
+            assert_eq!(
+                error.error,
+                TransportError::UnexpectedResponse { status: 502 }
+            );
+            assert_eq!(
+                error.session_epoch, None,
+                "502 was returned by a live session"
+            );
+            assert!(!session.is_closed());
+        }
+        for epoch in [None, Some(session.epoch)] {
+            let mut open = std::pin::pin!(transport.open_dns_detailed(&context));
+            tokio::select! {
+                result = &mut open => panic!("open completed before the status body: {:?}", result.err()),
+                signal = headers.recv() => assert_eq!(signal, Some(())),
+            }
+            // The PING acknowledgement proves the response headers reached the client.
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(open.as_mut().poll(&mut cx).is_pending());
+            proceed.send(()).await.unwrap();
+            let error = open.await.err().unwrap();
+            assert_eq!(error.error, TransportError::SessionClosed);
+            assert_eq!(error.session_epoch, epoch);
+            assert_eq!(session.is_closed(), epoch.is_some());
+        }
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_h2_502_responses_open_the_group_breaker() {
+        use crate::selector::{GroupFailurePolicy, HealthState, RelayGroup, SelectorPolicy};
+
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 1,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        *transport.inner.slots[0].lock().await = Some(session.clone());
+        let server_task = tokio::spawn(async move {
+            while let Some(Ok((_request, mut respond))) = server.accept().await {
+                let response = http::Response::builder().status(502).body(()).unwrap();
+                respond.send_response(response, true).unwrap();
+            }
+        });
+        let policy = SelectorPolicy {
+            base_cooldown: Duration::from_secs(2),
+            min_state_hold: Duration::ZERO,
+            jitter_percent: 0,
+            ..SelectorPolicy::default()
+        };
+        let group = RelayGroup::new(
+            "live-session",
+            vec![("primary".into(), transport)],
+            policy.clone(),
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap();
+        let open = || async {
+            let target = Target::new("example.test", 443).unwrap();
+            let ctx = OpenContext::with_timeout(Duration::from_secs(3));
+            group.open_tcp(target, &ctx).await.err().unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                open().await,
+                TransportError::UnexpectedResponse { status: 502 }
+            );
+        }
+        assert!(!session.is_closed());
+        assert_eq!(group.health("primary"), Some(HealthState::Open));
+        assert!(matches!(
+            open().await,
+            TransportError::RelayConnectFailed(_)
+        ));
+        tokio::time::advance(policy.base_cooldown).await;
+        assert_eq!(
+            open().await,
+            TransportError::UnexpectedResponse { status: 502 }
+        );
+        assert_eq!(group.member_health()[0].openings, 2);
+        tokio::time::advance(policy.base_cooldown).await;
+        assert!(matches!(
+            open().await,
+            TransportError::RelayConnectFailed(_)
+        ));
+        tokio::time::advance(policy.base_cooldown).await;
+        assert_eq!(
+            open().await,
+            TransportError::UnexpectedResponse { status: 502 }
+        );
+        assert!(!session.is_closed());
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_32_in_flight_h2_opens_releases_every_stream_permit() {
+        const STREAMS: usize = 32;
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 1,
+            max_concurrent_streams: STREAMS,
+            initial_stream_window: MIN_WINDOW,
+            initial_connection_window: MIN_WINDOW,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let mut builder = h2::server::Builder::new();
+        builder.max_concurrent_streams(STREAMS as u32);
+        let (session, mut server) = pooled_duplex(&transport, builder).await;
+        *transport.inner.slots[0].lock().await = Some(session);
+        let mut opens = tokio::task::JoinSet::new();
+        let ctx = OpenContext::with_timeout(Duration::from_secs(3));
+        for _ in 0..STREAMS {
+            let (transport, ctx) = (transport.clone(), ctx.clone());
+            opens.spawn(async move { transport.open_dns(&ctx).await });
+        }
+        let mut pending = Vec::new();
+        for _ in 0..STREAMS {
+            let (request, response) = timeout_at(ctx.deadline, server.accept())
+                .await
+                .expect("client must open every stream")
+                .unwrap()
+                .unwrap();
+            pending.push((request, response));
+        }
+        assert_eq!(transport.sessions().await[0].active_streams, STREAMS);
+        opens.abort_all();
+        while let Some(joined) = opens.join_next().await {
+            assert!(matches!(joined, Err(error) if error.is_cancelled()));
+        }
+        assert_eq!(transport.sessions().await[0].active_streams, 0);
+        drop(pending);
     }
 
     #[test]

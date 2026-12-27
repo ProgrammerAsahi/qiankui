@@ -238,4 +238,45 @@ mod tests {
         assert_eq!(error.scope(), ErrorScope::Target);
         assert!(!error.counts_against_relay());
     }
+
+    /// Blame, whether it counts against the relay, whether another relay may be tried,
+    /// and the SOCKS5 reply. No wildcard: a new variant must be classified here.
+    fn classification(error: &TransportError) -> (ErrorScope, bool, bool, u8) {
+        use ErrorScope::{Credential, Local, Relay, Session, Target};
+        match error {
+            TransportError::InvalidConfig(_) => (Local, false, false, 0x01),
+            TransportError::UnsupportedCapability(_) => (Local, false, false, 0x07),
+            TransportError::BootstrapDnsFailed(_) => (Relay, true, true, 0x01),
+            TransportError::RelayConnectFailed(_) => (Relay, true, true, 0x01),
+            TransportError::TlsIdentityFailed(_) => (Relay, true, false, 0x01),
+            TransportError::AuthenticationRejected => (Credential, false, false, 0x01),
+            TransportError::UnexpectedResponse { .. } => (Relay, true, true, 0x01),
+            TransportError::ProtocolViolation(_) => (Relay, true, true, 0x01),
+            TransportError::PolicyDenied => (Target, false, false, 0x02),
+            TransportError::TargetDnsFailed => (Target, false, false, 0x04),
+            TransportError::TargetConnectFailed => (Target, false, false, 0x05),
+            TransportError::RelayOverloaded => (Relay, true, true, 0x01),
+            TransportError::LocalOverloaded(_) => (Local, false, true, 0x01),
+            TransportError::SessionClosed => (Session, true, true, 0x01),
+            TransportError::DeadlineExceeded {
+                stage: TARGET_DIAL_STAGE,
+            } => (Target, false, false, 0x04),
+            TransportError::DeadlineExceeded { .. } => (Relay, true, true, 0x04),
+            TransportError::Cancelled => (Local, false, false, 0x01),
+        }
+    }
+
+    // U13
+    #[test]
+    fn every_variant_is_fully_classified() {
+        for error in all() {
+            let actual = (
+                error.scope(),
+                error.counts_against_relay(),
+                error.is_retryable_before_data(),
+                error.to_socks5_reply(),
+            );
+            assert_eq!(actual, classification(&error), "{error:?}");
+        }
+    }
 }

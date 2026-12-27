@@ -112,7 +112,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use tokio::{io::duplex, time::timeout};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::{
+        io::{ReadBuf, duplex},
+        time::timeout,
+    };
 
     use super::*;
 
@@ -189,5 +197,146 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Yields `data`, then fails with `ConnectionReset`; writes are swallowed.
+    struct DataThenReset(Option<&'static [u8]>);
+
+    impl AsyncRead for DataThenReset {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(match self.0.take() {
+                Some(data) => {
+                    buffer.put_slice(data);
+                    Ok(())
+                }
+                None => Err(io::ErrorKind::ConnectionReset.into()),
+            })
+        }
+    }
+
+    impl AsyncWrite for DataThenReset {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // U8
+    #[tokio::test]
+    async fn data_before_a_reset_is_delivered_and_the_reset_is_reported() {
+        let (mut client, mut left) = duplex(64);
+        let mut right = DataThenReset(Some(b"partial answer"));
+        let error = bridge(&mut left, &mut right).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+        drop(left);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"partial answer");
+    }
+
+    // U9
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_peer_after_half_close_times_out() {
+        let idle = Duration::from_secs(30);
+        let (mut client, mut left) = duplex(64);
+        let (mut right, mut server) = duplex(64);
+        let task =
+            tokio::spawn(
+                async move { bridge_with_idle_timeout(&mut left, &mut right, idle).await },
+            );
+
+        client.shutdown().await.unwrap();
+        // The EOF has been passed on once the server sees it.
+        assert_eq!(server.read(&mut [0_u8; 1]).await.unwrap(), 0);
+
+        tokio::time::advance(idle - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "timed out early");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Accepts 1 to 7 bytes per write and is not ready before every write.
+    #[derive(Default)]
+    struct Dribble {
+        received: Vec<u8>,
+        ready: bool,
+        writes: usize,
+        closed: bool,
+        /// Accept nothing: every write returns `Ok(0)`.
+        full: bool,
+    }
+
+    impl AsyncWrite for Dribble {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.full {
+                return Poll::Ready(Ok(0));
+            }
+            self.ready = !self.ready;
+            if self.ready {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.writes += 1;
+            let count = (1 + self.writes % 7).min(buffer.len());
+            self.received.extend_from_slice(&buffer[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // U10
+    #[tokio::test]
+    async fn partial_and_pending_writes_lose_nothing() {
+        let data: Vec<u8> = (0..1024 * 1024)
+            .map(|index| (index * 31 + index / 251) as u8)
+            .collect();
+        let mut reader = data.as_slice();
+        let mut writer = Dribble::default();
+        let copied = copy_half(&mut reader, &mut writer, &Activity::new())
+            .await
+            .unwrap();
+        assert_eq!(copied, data.len() as u64);
+        assert!(writer.received == data, "bytes were lost or reordered");
+        assert!(writer.closed);
+
+        let mut full = Dribble {
+            full: true,
+            ..Dribble::default()
+        };
+        let error = copy_half(&mut data.as_slice(), &mut full, &Activity::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
 }

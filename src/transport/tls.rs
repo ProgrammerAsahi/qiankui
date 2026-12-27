@@ -281,6 +281,140 @@ impl ServerCertVerifier for NoCertificateVerification {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn u21_real_handshakes_distinguish_identity_failure_from_eof() {
+        use rcgen::{CertificateParams, IsCa, Issuer, KeyPair, date_time_ymd};
+        use tokio::io::{AsyncReadExt, duplex};
+        use tokio_rustls::{TlsAcceptor, rustls::pki_types::PrivatePkcs8KeyDer};
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca.pem()).unwrap();
+        let trusted =
+            build_connector(Some(ca_file.path()), Some(CaMode::CustomOnly), false, &[]).unwrap();
+        let untrusted = build_connector(None, None, false, &[]).unwrap();
+
+        for (connector, name, expired, expected) in [
+            (&untrusted, "relay.test", false, "UnknownIssuer"),
+            (&trusted, "other.test", false, "NotValidForName"),
+            (&trusted, "relay.test", true, "Expired"),
+        ] {
+            let mut params = CertificateParams::new(vec!["relay.test".into()]).unwrap();
+            if expired {
+                params.not_before = date_time_ymd(2000, 1, 1);
+                params.not_after = date_time_ymd(2001, 1, 1);
+            }
+            let key = KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let (client, server) = duplex(16 * 1024);
+            let name = ServerName::try_from(name).unwrap();
+            let (client, _) =
+                tokio::join!(connector.connect(name, client), acceptor.accept(server));
+            let error = client.unwrap_err();
+            assert!(format!("{error:?}").contains(expected), "{error:?}");
+            assert!(matches!(
+                classify_tls_error(&error),
+                TransportError::TlsIdentityFailed(_)
+            ));
+        }
+
+        let (client, mut server) = duplex(16 * 1024);
+        let (client, ()) = tokio::join!(
+            trusted.connect(ServerName::try_from("relay.test").unwrap(), client),
+            async move {
+                // Consume the beginning of ClientHello, then disconnect mid-handshake.
+                assert_eq!(server.read_u8().await.unwrap(), 22);
+            }
+        );
+        assert!(matches!(
+            classify_tls_error(&client.unwrap_err()),
+            TransportError::RelayConnectFailed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn u22_connect_any_falls_through_to_a_live_listener() {
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listening = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listening.local_addr().unwrap();
+        let candidates = [refused.local_addr().unwrap(), address];
+        let connected = connect_any(
+            &candidates,
+            Instant::now() + std::time::Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(connected.peer_addr().unwrap(), address);
+        let (_, client) = listening.accept().await.unwrap();
+        assert_eq!(client, connected.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn u22_connect_any_rejects_empty_and_expired_inputs() {
+        assert!(matches!(
+            connect_any(&[], Instant::now(), None).await,
+            Err(TransportError::RelayConnectFailed(_))
+        ));
+        assert_eq!(
+            connect_any(&["127.0.0.1:1".parse().unwrap()], Instant::now(), None)
+                .await
+                .unwrap_err(),
+            TransportError::DeadlineExceeded { stage: "relay_tcp" }
+        );
+    }
+
+    #[test]
+    fn u23_bad_ca_files_do_not_fall_back_to_system_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.pem");
+        let empty = directory.path().join("empty.pem");
+        let malformed = directory.path().join("malformed.pem");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(
+            &malformed,
+            "-----BEGIN CERTIFICATE-----\n!bad-base64!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        for path in [missing, empty, malformed] {
+            let mut roots = RootCertStore::empty();
+            assert!(
+                matches!(
+                    add_ca_file(&mut roots, &path),
+                    Err(TransportError::InvalidConfig(_))
+                ),
+                "{path:?}"
+            );
+            assert!(roots.is_empty());
+            for mode in [CaMode::CustomOnly, CaMode::SystemAndCustom] {
+                assert!(
+                    matches!(
+                        build_connector(Some(&path), Some(mode), false, &[]),
+                        Err(TransportError::InvalidConfig(_))
+                    ),
+                    "{path:?} {mode:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn ca_mode_requires_a_consistent_ca_file() {
         let path = Path::new("/ca.pem");

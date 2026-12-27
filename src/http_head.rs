@@ -205,4 +205,18 @@ mod tests {
             Err(HeaderError::UnexpectedEof)
         ));
     }
+
+    // U3
+    #[tokio::test]
+    async fn one_byte_buffers_split_every_crlf_and_keep_the_payload() {
+        let head = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+        // The payload starts with line endings that must not be taken for header text.
+        let payload = b"\r\n\r\n\x00\xffpayload";
+        let input = [&head[..], &payload[..]].concat();
+        let mut reader = BufReader::with_capacity(1, input.as_slice());
+        assert_eq!(read_header(&mut reader).await.unwrap(), head);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, payload);
+    }
 }

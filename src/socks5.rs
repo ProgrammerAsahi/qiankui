@@ -10,7 +10,7 @@ use std::{
 
 use thiserror::Error;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -19,6 +19,7 @@ use crate::{
     Target, TargetError,
     bridge::bridge_with_idle_timeout,
     limits::{AcceptBackoff, Admission, ClientLimits, DropReporter, accept_resilient},
+    socket::abort_on_close,
     transport::{OpenContext, StreamOpener},
 };
 
@@ -154,10 +155,18 @@ async fn handle_client<T>(
     if send_reply(&mut stream, 0x00).await.is_err() {
         return;
     }
-    let _ = bridge_with_idle_timeout(&mut stream, upstream.as_mut(), idle_timeout).await;
+    if bridge_with_idle_timeout(&mut stream, upstream.as_mut(), idle_timeout)
+        .await
+        .is_err()
+    {
+        abort_on_close(&stream);
+    }
 }
 
-async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
+async fn negotiate<S>(stream: &mut S) -> Result<Target, SocksError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut greeting = [0_u8; 2];
     stream.read_exact(&mut greeting).await?;
     if greeting[0] != 0x05 || greeting[1] == 0 {
@@ -179,6 +188,9 @@ async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
         return Err(SocksError::Protocol);
     }
     if request[1] != 0x01 {
+        // Closing with unread request bytes resets the connection, which can destroy
+        // the reply. A request that stops short is refused all the same.
+        let _ = discard_destination(stream, request[3]).await;
         send_reply(stream, 0x07).await?;
         stream.shutdown().await?;
         return Err(SocksError::Answered);
@@ -226,7 +238,29 @@ async fn negotiate(stream: &mut TcpStream) -> Result<Target, SocksError> {
     }
 }
 
-async fn send_reply(stream: &mut TcpStream, code: u8) -> std::io::Result<()> {
+/// Consumes the address and port of a request that is going to be refused. An unknown
+/// address type has no known length, so nothing is read for it.
+async fn discard_destination<S>(stream: &mut S, address_type: u8) -> std::io::Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let address_bytes = match address_type {
+        0x01 => 4,
+        0x03 => usize::from(stream.read_u8().await?),
+        0x04 => 16,
+        _ => return Ok(()),
+    };
+    let mut discarded = [0_u8; u8::MAX as usize + 2];
+    stream
+        .read_exact(&mut discarded[..address_bytes + 2])
+        .await?;
+    Ok(())
+}
+
+async fn send_reply<S>(stream: &mut S, code: u8) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     stream
         .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await
@@ -234,6 +268,15 @@ async fn send_reply(stream: &mut TcpStream, code: u8) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::Mutex,
+        task::{Context, Poll, ready},
+    };
+
+    use tokio::{io::ReadBuf, sync::oneshot};
+
     use crate::{error::TransportError, transport::BoxedStream};
 
     use super::*;
@@ -329,6 +372,295 @@ mod tests {
         third.read_exact(&mut buffer).await.unwrap();
         assert_eq!(buffer, [0x05, 0x00]);
         server.abort();
+    }
+
+    /// An upstream whose read side fails with `ConnectionReset` once the test says so.
+    struct ResetOnSignal(Option<oneshot::Receiver<()>>);
+
+    impl AsyncRead for ResetOnSignal {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(signal) = self.0.as_mut() {
+                let _ = ready!(Pin::new(signal).poll(cx));
+                self.0 = None;
+            }
+            Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    impl AsyncWrite for ResetOnSignal {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct ResettingOpener(Mutex<Option<oneshot::Receiver<()>>>);
+
+    impl StreamOpener for ResettingOpener {
+        async fn open_tcp(
+            &self,
+            _target: Target,
+            _ctx: &OpenContext,
+        ) -> Result<BoxedStream, TransportError> {
+            let signal = self.0.lock().unwrap().take().expect("opened once");
+            Ok(Box::new(ResetOnSignal(Some(signal))))
+        }
+    }
+
+    // U17: a reset upstream must not look like a complete response to the local client.
+    #[tokio::test]
+    async fn upstream_reset_reaches_the_local_client_as_a_reset() {
+        let (reset, signal) = oneshot::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let opener = Arc::new(ResettingOpener(Mutex::new(Some(signal))));
+        let server = tokio::spawn(serve(listener, opener));
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0_u8; 2];
+        client.read_exact(&mut greeting).await.unwrap();
+        client
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 192, 0, 2, 1, 0x01, 0xbb])
+            .await
+            .unwrap();
+        let mut reply = [0_u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00);
+
+        reset.send(()).unwrap();
+        let mut buffer = [0_u8; 1];
+        let read = client.read(&mut buffer).await;
+        assert_eq!(
+            read.as_ref().map_err(std::io::Error::kind),
+            Err(std::io::ErrorKind::ConnectionReset),
+            "{read:?}"
+        );
+        server.abort();
+    }
+
+    /// Records every target it is asked to open, and refuses them all.
+    #[derive(Default)]
+    struct Recording(Mutex<Vec<Target>>);
+
+    impl Recording {
+        fn take(&self) -> Vec<Target> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    impl StreamOpener for Recording {
+        async fn open_tcp(
+            &self,
+            target: Target,
+            _ctx: &OpenContext,
+        ) -> Result<BoxedStream, TransportError> {
+            self.0.lock().unwrap().push(target);
+            Err(TransportError::TargetConnectFailed)
+        }
+    }
+
+    async fn recording_server() -> (std::net::SocketAddr, Arc<Recording>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let opener = Arc::new(Recording::default());
+        tokio::spawn(serve(listener, opener.clone()));
+        (address, opener)
+    }
+
+    const NO_AUTH: [u8; 3] = [0x05, 0x01, 0x00];
+
+    fn refusal(code: u8) -> [u8; 10] {
+        [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// Sends the greeting, waits for the method choice, sends `request`, and returns
+    /// everything up to the server's EOF.
+    async fn answer_to(address: std::net::SocketAddr, request: &[u8]) -> Vec<u8> {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&NO_AUTH).await.unwrap();
+        let mut choice = [0_u8; 2];
+        client.read_exact(&mut choice).await.unwrap();
+        assert_eq!(choice, [0x05, 0x00]);
+        client.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .expect("the connection must end cleanly");
+        answer
+    }
+
+    // U14
+    #[tokio::test]
+    async fn rejects_bad_greetings_and_reserved_bytes_without_opening() {
+        let (address, opener) = recording_server().await;
+        for (greeting, expected) in [
+            // Only username/password is offered.
+            (&[0x05, 0x01, 0x02][..], vec![0x05, 0xff]),
+            // SOCKS4, and no methods at all.
+            (&[0x04, 0x01], refusal(0x01).to_vec()),
+            (&[0x05, 0x00], refusal(0x01).to_vec()),
+        ] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(greeting).await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, expected, "{greeting:?}");
+        }
+        assert_eq!(
+            answer_to(address, &[0x05, 0x01, 0x01, 0x01]).await,
+            refusal(0x01)
+        );
+        assert!(opener.take().is_empty());
+    }
+
+    // U15
+    #[tokio::test]
+    async fn refuses_other_commands_and_address_types_with_one_reply_then_eof() {
+        let (address, opener) = recording_server().await;
+        let ipv4: &[u8] = &[0x01, 192, 0, 2, 1, 0x01, 0xbb];
+        let domain: &[u8] = b"\x03\x0bexample.com\x01\xbb";
+        let mut ipv6 = vec![0x04];
+        ipv6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        ipv6.extend_from_slice(&[0x01, 0xbb]);
+        for command in [0x02, 0x03] {
+            for destination in [ipv4, domain, &ipv6] {
+                let request = [&[0x05, command, 0x00][..], destination].concat();
+                assert_eq!(
+                    answer_to(address, &request).await,
+                    refusal(0x07),
+                    "{request:?}"
+                );
+            }
+        }
+        assert_eq!(
+            answer_to(address, &[0x05, 0x01, 0x00, 0x09]).await,
+            refusal(0x08)
+        );
+        assert!(opener.take().is_empty());
+    }
+
+    // Unread bytes at close would reset the connection and put the reply at risk.
+    #[tokio::test]
+    async fn a_refused_command_consumes_the_whole_request() {
+        let mut ipv6 = vec![0x04];
+        ipv6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        ipv6.extend_from_slice(&[0x01, 0xbb]);
+        for destination in [
+            &[0x01, 192, 0, 2, 1, 0x01, 0xbb][..],
+            b"\x03\x0bexample.com\x01\xbb",
+            &ipv6,
+        ] {
+            let bytes = [&NO_AUTH[..], &[0x05, 0x02, 0x00], destination].concat();
+            let mut stream = tokio::io::join(bytes.as_slice(), Vec::new());
+            assert!(matches!(
+                negotiate(&mut stream).await,
+                Err(SocksError::Answered)
+            ));
+            let (unread, written) = stream.into_inner();
+            assert!(unread.is_empty(), "{unread:?}");
+            assert_eq!(written, [&[0x05, 0x00][..], &refusal(0x07)].concat());
+        }
+    }
+
+    fn connect_request(address_type: u8, address: &[u8], port: u16) -> Vec<u8> {
+        let mut request = vec![0x05, 0x01, 0x00, address_type];
+        if address_type == 0x03 {
+            request.push(address.len() as u8);
+        }
+        request.extend_from_slice(address);
+        request.extend_from_slice(&port.to_be_bytes());
+        request
+    }
+
+    /// Runs the negotiation over a pipe that delivers one byte at a time.
+    async fn negotiate_trickled(request: &[u8]) -> Result<Target, SocksError> {
+        let (mut client, mut server) = tokio::io::duplex(1);
+        let bytes = [&NO_AUTH[..], request].concat();
+        let client = async {
+            let mut choice = [0_u8; 2];
+            let (mut reader, mut writer) = tokio::io::split(&mut client);
+            let _ = tokio::join!(writer.write_all(&bytes), reader.read_exact(&mut choice));
+        };
+        let negotiation = async {
+            let result = negotiate(&mut server).await;
+            drop(server);
+            result
+        };
+        tokio::join!(client, negotiation).1
+    }
+
+    // U16
+    #[tokio::test]
+    async fn fragmented_requests_yield_exact_targets_and_reject_bad_ones() {
+        let ipv6: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let accepted = [
+            (
+                connect_request(0x01, &[192, 0, 2, 7], 443),
+                Target::new("192.0.2.7", 443).unwrap(),
+            ),
+            (
+                connect_request(0x04, &ipv6.octets(), 8443),
+                Target::new("2001:db8::7", 8443).unwrap(),
+            ),
+            (
+                connect_request(0x03, b"Example.COM", 80),
+                Target::new("example.com", 80).unwrap(),
+            ),
+            // An IP literal sent as a name becomes an IP target.
+            (
+                connect_request(0x03, b"192.0.2.9", 80),
+                Target::new("192.0.2.9", 80).unwrap(),
+            ),
+        ];
+        let rejected = [
+            connect_request(0x01, &[192, 0, 2, 7], 0),
+            connect_request(0x03, b"example.com", 0),
+            connect_request(0x03, b"exa\0mple.com", 80),
+            connect_request(0x03, b"example.com\r\nX: y", 80),
+        ];
+
+        let (address, opener) = recording_server().await;
+        for (request, target) in &accepted {
+            assert_eq!(&negotiate_trickled(request).await.unwrap(), target);
+
+            // The same through a served connection, byte by byte.
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            for byte in [&NO_AUTH[..], request].concat() {
+                client.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, [&[0x05, 0x00][..], &refusal(0x05)].concat());
+            assert_eq!(opener.take(), std::slice::from_ref(target));
+        }
+        for request in &rejected {
+            assert!(negotiate_trickled(request).await.is_err(), "{request:?}");
+            assert_eq!(
+                answer_to(address, request).await,
+                refusal(0x01),
+                "{request:?}"
+            );
+        }
+        assert!(opener.take().is_empty());
     }
 
     #[tokio::test]

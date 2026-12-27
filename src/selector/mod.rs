@@ -13,6 +13,8 @@
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
+    io,
+    net::SocketAddr,
     sync::Mutex,
     time::Duration,
 };
@@ -298,6 +300,8 @@ impl HealthTracker {
         if self.state == HealthState::HalfOpen && admission == Admission::Normal {
             return false;
         }
+        // Only session failures carry an epoch. Independent responses on a live
+        // session each contribute to the breaker.
         if let Some(epoch) = session_epoch {
             if self.last_failed_epoch == Some(epoch) {
                 return false;
@@ -749,31 +753,45 @@ async fn dial_direct(
             });
         }
         Ok(Err(_)) => return Err(TransportError::TargetDnsFailed),
-        Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
+        Ok(Ok(addrs)) => addrs,
     };
-    let mut permitted = false;
-    for address in addrs {
-        if !crate::policy::is_public_address(address.ip()) {
-            continue;
+    let candidates: Vec<_> = addrs
+        .filter(|address| crate::policy::is_public_address(address.ip()))
+        .collect();
+    let stream = dial_direct_candidates(&candidates, deadline, |address| {
+        socket::connect(address, mark)
+    })
+    .await?;
+    let _ = stream.set_nodelay(true);
+    Ok(Box::new(stream))
+}
+
+async fn dial_direct_candidates<T, F: Future<Output = io::Result<T>>>(
+    candidates: &[SocketAddr],
+    deadline: Instant,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> Result<T, TransportError> {
+    if candidates.is_empty() {
+        return Err(TransportError::PolicyDenied);
+    }
+    for (index, &address) in candidates.iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
-        permitted = true;
-        match timeout_at(deadline, socket::connect(address, mark)).await {
-            Err(_) => {
-                return Err(TransportError::DeadlineExceeded {
-                    stage: TARGET_DIAL_STAGE,
-                });
-            }
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(Box::new(stream));
-            }
-            Ok(Err(_)) => {}
+        let left = u32::try_from(candidates.len() - index).unwrap_or(u32::MAX);
+        let attempt_deadline = now + (deadline - now) / left;
+        if let Ok(Ok(stream)) = timeout_at(attempt_deadline, connect(address)).await {
+            return Ok(stream);
         }
     }
-    if permitted {
-        Err(TransportError::TargetConnectFailed)
+
+    if Instant::now() >= deadline {
+        Err(TransportError::DeadlineExceeded {
+            stage: TARGET_DIAL_STAGE,
+        })
     } else {
-        Err(TransportError::PolicyDenied)
+        Err(TransportError::TargetConnectFailed)
     }
 }
 
@@ -806,6 +824,27 @@ mod tests {
     fn succeed(tracker: &mut HealthTracker, policy: &SelectorPolicy, now: Instant) {
         let admission = tracker.try_admit(policy, now).expect("member admits");
         tracker.record_success(admission, policy, now);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn u28_direct_dial_gives_a_stalled_first_candidate_only_its_share() {
+        let addresses = [
+            "[2606:4700::1111]:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+        ];
+        let started = Instant::now();
+        let budget = Duration::from_secs(10);
+        let connected =
+            dial_direct_candidates(&addresses, started + budget, |address| async move {
+                if address == addresses[0] {
+                    std::future::pending().await
+                } else {
+                    Ok(address)
+                }
+            })
+            .await;
+        assert_eq!(connected, Ok(addresses[1]));
+        assert!(started.elapsed() < budget);
     }
 
     #[test]

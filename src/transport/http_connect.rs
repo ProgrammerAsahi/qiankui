@@ -307,7 +307,7 @@ fn parse_status(header: &[u8]) -> Result<u16, TransportError> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::{net::IpAddr, path::PathBuf};
 
     use super::*;
 
@@ -425,10 +425,8 @@ mod tests {
         }
     }
 
-    /// Serves one TLS connection per status code and checks how each is classified.
-    #[tokio::test]
-    async fn maps_relay_status_codes_to_structured_errors() {
-        use tokio::{io::AsyncReadExt, net::TcpListener};
+    /// A TLS acceptor for `127.0.0.1` and the CA file that verifies it.
+    fn relay_tls() -> (tokio_rustls::TlsAcceptor, tempfile::TempDir, PathBuf) {
         use tokio_rustls::{
             TlsAcceptor,
             rustls::{self, ServerConfig, pki_types::PrivateKeyDer},
@@ -450,6 +448,15 @@ mod tests {
                 )
                 .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        (acceptor, directory, ca_path)
+    }
+
+    /// Serves one TLS connection per status code and checks how each is classified.
+    #[tokio::test]
+    async fn maps_relay_status_codes_to_structured_errors() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        let (acceptor, _directory, ca_path) = relay_tls();
 
         let cases = [
             (401, TransportError::AuthenticationRejected),
@@ -498,5 +505,59 @@ mod tests {
             assert_eq!(error, expected, "HTTP {status}");
             server.await.unwrap();
         }
+    }
+
+    // U20
+    #[tokio::test]
+    async fn payload_sent_with_a_fragmented_response_header_is_preserved() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        let (acceptor, _directory, ca_path) = relay_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bulk: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+        let tail = bulk.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(tls.read_u8().await.unwrap());
+            }
+            // The header ends in the middle of a fragment that already carries payload.
+            for fragment in [
+                &b"HTTP/1.1 2"[..],
+                b"00 Connection Established\r",
+                b"\n\r",
+                b"\nfirst ",
+                b"payload|",
+                &tail,
+            ] {
+                tls.write_all(fragment).await.unwrap();
+                tls.flush().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            tls.shutdown().await.unwrap();
+        });
+
+        let transport = HttpConnectTransport::new(
+            &format!("https://127.0.0.1:{port}"),
+            Token::parse("a-client-test-token-0123456789").unwrap(),
+            Some(&ca_path),
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut stream = transport
+            .open_tcp(
+                Target::new("192.0.2.1", 80).unwrap(),
+                &OpenContext::with_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert!(received == [b"first payload|".as_slice(), &bulk].concat());
+        server.await.unwrap();
     }
 }

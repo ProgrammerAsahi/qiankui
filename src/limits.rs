@@ -248,7 +248,8 @@ impl RelayAdmission {
 /// Returns true when an `accept()` failure is temporary and the loop should keep going.
 ///
 /// Covers descriptor exhaustion (`EMFILE`, `ENFILE`), connections that died in the
-/// backlog, interrupted calls, and spurious wakeups.
+/// backlog (including network errors already pending on them), interrupted calls, and
+/// spurious wakeups.
 pub fn is_transient_accept_error(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
@@ -275,8 +276,31 @@ fn is_transient_os_error(code: i32) -> bool {
         ENFILE | EMFILE | ENOMEM => true,
         ENOBUFS_LINUX if cfg!(target_os = "linux") => true,
         ENOBUFS_BSD if !cfg!(target_os = "linux") => true,
-        _ => false,
+        _ => is_pending_network_error(code),
     }
+}
+
+/// Network errors already pending on a new connection, which `accept` reports as its
+/// own failure (see accept(2)). The listener itself is fine.
+#[cfg(target_os = "linux")]
+fn is_pending_network_error(code: i32) -> bool {
+    matches!(
+        code,
+        libc::EPROTO
+            | libc::ENETDOWN
+            | libc::EHOSTDOWN
+            | libc::ENONET
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+    )
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pending_network_error(code: i32) -> bool {
+    // ENETDOWN, ENETUNREACH, EHOSTDOWN and EHOSTUNREACH are shared by macOS and the
+    // BSDs; EPROTO is not.
+    const EPROTO_APPLE: i32 = 100;
+    matches!(code, 50 | 51 | 64 | 65) || (cfg!(target_vendor = "apple") && code == EPROTO_APPLE)
 }
 
 #[cfg(windows)]
@@ -506,6 +530,37 @@ mod tests {
         }
         #[cfg(unix)]
         assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(9)));
+    }
+
+    // U11: accept(2) reports pending network errors of the new socket through accept
+    // itself on Linux; they must not stop the listener.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_errnos_are_transient_accept_errors() {
+        for (name, code) in [
+            ("EPROTO", libc::EPROTO),
+            ("ENETDOWN", libc::ENETDOWN),
+            ("EHOSTDOWN", libc::EHOSTDOWN),
+            ("ENONET", libc::ENONET),
+            ("EHOSTUNREACH", libc::EHOSTUNREACH),
+            ("ENETUNREACH", libc::ENETUNREACH),
+        ] {
+            assert!(
+                is_transient_accept_error(&io::Error::from_raw_os_error(code)),
+                "{name}"
+            );
+        }
+        for (name, code) in [
+            ("EBADF", libc::EBADF),
+            ("EINVAL", libc::EINVAL),
+            ("EFAULT", libc::EFAULT),
+            ("ENOTSOCK", libc::ENOTSOCK),
+        ] {
+            assert!(
+                !is_transient_accept_error(&io::Error::from_raw_os_error(code)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
