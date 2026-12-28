@@ -3352,6 +3352,97 @@ heartbeat_command = ["/opt/gateway.sh", "heartbeat"]
     }
 
     #[test]
+    fn a_reload_is_all_or_nothing_down_to_the_shrink_threshold() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (cidrs, domains) = (
+            directory.path().join("cn.txt"),
+            directory.path().join("domains.txt"),
+        );
+        // Both lists have exactly as many entries as asked for.
+        let list = |count: usize| -> String {
+            (0..count - 1)
+                .map(|index| format!("100.{}.{}.0/24\n", 64 + index / 128, index % 128 * 2))
+                .chain(["114.114.0.0/16\n".to_owned()])
+                .collect()
+        };
+        let names = |prefix: &str, count: usize| -> String {
+            (0..count)
+                .map(|index| format!("{prefix}{index}.example\n"))
+                .collect()
+        };
+        fs::write(&cidrs, list(201))?;
+        fs::write(&domains, names("old", 200))?;
+        let config = ResolvedConfig::from_toml_str(
+            &routed_config(
+                "[routing]\ndirect_cidr_file = \"cn.txt\"\ndirect_domain_file = \"domains.txt\"\n\
+                 direct_domains = [\"inline.example\"]\n",
+            ),
+            Some(directory.path()),
+            &Overrides::default(),
+        )?;
+        let router = config.build_router()?;
+        let discovered: IpAddr = "203.0.113.77".parse()?;
+        router.set_relay_ips([discovered]);
+        let before = router.snapshot();
+        let knows = |name: &str| {
+            let name = DomainName::parse(name).unwrap();
+            router.snapshot().domains().lookup(&name).is_some()
+        };
+
+        // A new, valid domain list must not get in alongside a broken address list.
+        let whole = list(300);
+        for broken in [
+            // Cut off inside a line.
+            &whole[..whole.len() / 2 + 3],
+            "100.64.0.0/24\n100.64.2.0/",
+            "\u{0}\u{1}binary",
+            "<html>502 Bad Gateway</html>",
+            "",
+        ] {
+            fs::write(&cidrs, broken)?;
+            fs::write(&domains, names("new", 300))?;
+            config
+                .reload_router(&router)
+                .expect_err("a broken address list");
+            assert!(Arc::ptr_eq(&before, &router.snapshot()), "{broken:?}");
+            assert!(knows("old0.example") && !knows("new0.example"));
+            assert_eq!(router.snapshot().relay_ips(), [discovered]);
+        }
+
+        // Half of 201 addresses and of 200 listed names, one entry short of it each.
+        for (addresses, listed) in [(99, 100), (100, 99)] {
+            fs::write(&cidrs, list(addresses))?;
+            fs::write(&domains, names("new", listed))?;
+            let error = config.reload_router(&router).expect_err("too short");
+            assert!(
+                format!("{error:#}").contains("expected at least 100"),
+                "{error:#}"
+            );
+            assert!(Arc::ptr_eq(&before, &router.snapshot()));
+        }
+        fs::write(&cidrs, list(100))?;
+        fs::write(&domains, names("new", 100))?;
+        config.reload_router(&router)?;
+        let after = router.snapshot();
+        // The inline name comes on top of the listed ones.
+        assert_eq!(
+            (after.direct_cidrs().len(), after.domains().len()),
+            (100, 101)
+        );
+        assert!(knows("new0.example") && !knows("old0.example"));
+        assert_eq!(after.relay_ips(), [discovered]);
+
+        // Lists below the floor may shrink to a single entry.
+        assert_eq!(
+            minimum_after_reload(RELOAD_SHRINK_FLOOR),
+            RELOAD_SHRINK_FLOOR / 2
+        );
+        assert_eq!(minimum_after_reload(RELOAD_SHRINK_FLOOR - 1), 1);
+        assert_eq!(minimum_after_reload(0), 1);
+        Ok(())
+    }
+
+    #[test]
     fn reloading_replaces_the_rules_or_keeps_the_old_ones() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let (cidrs, domains) = (

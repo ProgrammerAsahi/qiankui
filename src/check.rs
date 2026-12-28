@@ -274,13 +274,20 @@ impl CheckReport {
 
     /// Removes tokens and control characters from every message, wherever it came from.
     fn redact(&mut self, secrets: &[String]) {
+        // Longest first: replacing a token that is part of another one first would leave
+        // the rest of the longer one behind.
+        let mut secrets: Vec<&str> = secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|secret| secret.len() >= MIN_REDACTED_BYTES)
+            .collect();
+        secrets.sort_unstable_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+        secrets.dedup();
         let probes = self.probes.iter_mut().flatten();
         let messages = probes.filter_map(|probe| probe.result.as_mut().err());
         for message in messages.chain(&mut self.errors).chain(&mut self.warnings) {
-            for secret in secrets {
-                if secret.len() >= MIN_REDACTED_BYTES {
-                    *message = message.replace(secret, "[redacted]");
-                }
+            for secret in &secrets {
+                *message = message.replace(secret, "[redacted]");
             }
             *message = message.replace(char::is_control, " ");
         }
@@ -605,6 +612,26 @@ mod tests {
             for text in [report.render(), report.to_json()] {
                 assert!(text.contains(expected), "{text}");
                 assert!(text.contains("[redacted]"), "{text}");
+                assert!(!text.contains(TOKEN), "{text}");
+            }
+        }
+    }
+
+    // U20
+    #[tokio::test]
+    async fn overlapping_tokens_leave_no_suffix_behind() {
+        let longer = format!("{TOKEN}-us-region");
+        for (first, second) in [(TOKEN, longer.as_str()), (longer.as_str(), TOKEN)] {
+            let report = check_text(&format!(
+                "[[relays]]\nname = \"a\"\nendpoint = \"https://192.0.2.1\"\ntoken = \"{first}\"\n\
+                 [[relays]]\nname = \"b\"\nendpoint = \"https://192.0.2.2\"\ntoken = \"{second}\"\n\
+                 [[groups]]\nname = \"g\"\nmembers = [\"{longer}\"]\n"
+            ))
+            .await;
+            for text in [report.render(), report.to_json()] {
+                assert!(text.contains("references unknown relay"), "{text}");
+                assert!(text.contains("[redacted]"), "{text}");
+                assert!(!text.contains("us-region"), "{text}");
                 assert!(!text.contains(TOKEN), "{text}");
             }
         }

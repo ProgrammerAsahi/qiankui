@@ -370,6 +370,111 @@ mod tests {
         assert_eq!(rules.lookup(&name("host20000.example1.com")), None);
     }
 
+    /// What [`DomainRuleSet::lookup`] promises, written as a scan over the rules.
+    fn linear_lookup<'a>(
+        rules: &'a [(String, bool, RouteAction)],
+        query: &str,
+    ) -> Option<&'a RouteAction> {
+        let matching = rules.iter().filter(|(pattern, exact, _)| {
+            query == pattern
+                || (!exact
+                    && query
+                        .strip_suffix(pattern.as_str())
+                        .is_some_and(|rest| rest.ends_with('.')))
+        });
+        let mut best: Option<&(String, bool, RouteAction)> = None;
+        for rule in matching {
+            if rule.2 == RouteAction::Reject {
+                return Some(&rule.2);
+            }
+            // Longer is more specific, then exact; a later equal rule changes nothing.
+            if best.is_none_or(|best| (rule.0.len(), rule.1) > (best.0.len(), best.1)) {
+                best = Some(rule);
+            }
+        }
+        best.map(|rule| &rule.2)
+    }
+
+    #[test]
+    fn agrees_with_a_linear_reference() {
+        // Few labels, so that names nest and repeat. Some are punycode.
+        const LABELS: [&str; 8] = [
+            "a",
+            "b",
+            "ab",
+            "com",
+            "xn--fiqs8s",
+            "xn--bcher-kva",
+            "xn--p1ai",
+            "c_d-e",
+        ];
+        let mut state = 0x2545_f491_u32;
+        let mut random = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % bound
+        };
+        let actions = [
+            RouteAction::Reject,
+            RouteAction::Direct,
+            group("us"),
+            group("jp"),
+        ];
+        // The same name as it may be written: any case, with or without the root dot.
+        let spelled = |name: &str, random: &mut dyn FnMut(usize) -> usize| {
+            let mut spelled: String = name
+                .chars()
+                .map(|c| match random(4) {
+                    0 => c.to_ascii_uppercase(),
+                    _ => c,
+                })
+                .collect();
+            if random(4) == 0 {
+                spelled.push('.');
+            }
+            spelled
+        };
+        // Matches, misses, and rejections.
+        let mut seen = [0_usize; 3];
+        for round in 0..200 {
+            let mut builder = DomainRuleSet::builder();
+            let mut rules: Vec<(String, bool, RouteAction)> = Vec::new();
+            for _ in 0..1 + random(40) {
+                let labels: Vec<_> = (0..1 + random(3)).map(|_| LABELS[random(8)]).collect();
+                let name = labels.join(".");
+                let exact = random(3) == 0;
+                // Rejections are rarer, so that they do not hide every other rule.
+                let action = match random(10) {
+                    0 => &actions[0],
+                    other => &actions[1 + other % 3],
+                };
+                let prefix = if exact { EXACT_PREFIX } else { "" };
+                let pattern = format!("{prefix}{}", spelled(&name, &mut random));
+                builder.add(&pattern, action).unwrap();
+                rules.push((name, exact, action.clone()));
+            }
+            let set = builder.build();
+            for _ in 0..200 {
+                let labels: Vec<_> = (0..1 + random(5)).map(|_| LABELS[random(8)]).collect();
+                let query = labels.join(".");
+                let expected = linear_lookup(&rules, &query);
+                let written = spelled(&query, &mut random);
+                assert_eq!(
+                    set.lookup(&name(&written)),
+                    expected,
+                    "round {round}, {written}, rules {rules:?}"
+                );
+                seen[match expected {
+                    Some(RouteAction::Reject) => 2,
+                    Some(_) => 0,
+                    None => 1,
+                }] += 1;
+            }
+        }
+        assert!(seen.iter().all(|count| *count > 1000), "{seen:?}");
+    }
+
     #[test]
     fn handles_the_longest_names() {
         let label = "a".repeat(63);

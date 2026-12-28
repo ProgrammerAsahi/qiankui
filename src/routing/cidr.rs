@@ -311,6 +311,53 @@ mod tests {
     }
 
     #[test]
+    fn mapped_addresses_match_exactly_like_ipv4() {
+        let ranges = "1.2.3.0/24\n5.0.0.0/8\n9.9.9.9/32\n255.255.255.254/31\n";
+        let native = table(ranges);
+        // The same ranges written in their mapped form.
+        let written_mapped = table(
+            "::ffff:1.2.3.0/120\n::ffff:5.0.0.0/104\n::ffff:9.9.9.9/128\n\
+             ::ffff:255.255.255.254/127\n",
+        );
+        assert_eq!(native, written_mapped);
+        for probe in [
+            "0.0.0.0",
+            "1.2.2.255",
+            "1.2.3.0",
+            "1.2.3.255",
+            "1.2.4.0",
+            "4.255.255.255",
+            "5.0.0.0",
+            "5.255.255.255",
+            "6.0.0.0",
+            "9.9.9.8",
+            "9.9.9.9",
+            "9.9.9.10",
+            "255.255.255.253",
+            "255.255.255.255",
+        ] {
+            let v4: Ipv4Addr = probe.parse().unwrap();
+            let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+            assert_eq!(
+                native.contains(mapped),
+                native.contains(IpAddr::V4(v4)),
+                "{probe}"
+            );
+            for line in ranges.lines() {
+                let cidr: IpCidr = line.parse().unwrap();
+                assert_eq!(
+                    cidr.contains(mapped),
+                    cidr.contains(IpAddr::V4(v4)),
+                    "{line} {probe}"
+                );
+            }
+        }
+        // An IPv4-compatible address is not a mapped one.
+        assert!(native.contains(ip("::ffff:1.2.3.4")));
+        assert!(!native.contains(ip("::1.2.3.4")));
+    }
+
+    #[test]
     fn handles_the_whole_address_space() {
         for text in ["0.0.0.0/0", "0.0.0.0/1\n128.0.0.0/1\n255.255.255.255/32"] {
             let table = table(text);

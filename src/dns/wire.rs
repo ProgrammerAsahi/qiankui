@@ -861,6 +861,57 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn tc_is_set_only_beyond_the_advertised_udp_size() {
+        // (advertised EDNS size, the limit that applies)
+        for (advertised, limit) in [
+            (None, 512),
+            (Some(0), 512),
+            (Some(100), 512),
+            (Some(511), 512),
+            (Some(512), 512),
+            (Some(513), 513),
+            (Some(1232), 1232),
+            (Some(u16::MAX), MAX_MESSAGE_BYTES.min(usize::from(u16::MAX))),
+        ] {
+            let mut raw = query_bytes(1, "a.example", TYPE_A);
+            if let Some(size) = advertised {
+                raw = with_opt(raw, size);
+            }
+            let query = Query::parse(&raw).unwrap();
+            assert_eq!(query.max_udp_response(), limit, "{advertised:?}");
+        }
+
+        // Answers of exactly the limit and one byte more, with and without EDNS. The
+        // length of the name pads the message to the byte.
+        for (advertised, records, name_length) in [(None, 30, 14), (Some(100), 29, 19)] {
+            for extra in [0, 1] {
+                let name = format!("{}.example", "a".repeat(name_length + extra - 8));
+                let plain = query_bytes(1, &name, TYPE_A);
+                let raw = match advertised {
+                    Some(size) => with_opt(plain.clone(), size),
+                    None => plain.clone(),
+                };
+                let query = Query::parse(&raw).unwrap();
+                let answers = vec![(TYPE_A, 60, &[192, 0, 2, 1][..]); records];
+                let answer =
+                    Answer::parse(&response_bytes(&plain, 0, &answers), &query.question).unwrap();
+                let unlimited = answer.render(&query, 0, MAX_MESSAGE_BYTES);
+                assert_eq!(unlimited.len(), 512 + extra, "{advertised:?}");
+
+                let rendered = answer.render(&query, 0, query.max_udp_response());
+                if extra == 0 {
+                    assert_eq!(rendered, unlimited, "{advertised:?}");
+                    assert_eq!(rendered[2] & FLAG_TC, 0, "{advertised:?}");
+                } else {
+                    assert_ne!(rendered[2] & FLAG_TC, 0, "{advertised:?}");
+                    assert_eq!(&rendered[6..8], &[0, 0], "no answers");
+                    assert!(rendered.len() < 512);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn builders_preserve_the_id_rd_and_question() {
         let raw = query_bytes(0x4242, "Blocked.Example", TYPE_AAAA);
         let query = Query::parse(&raw).unwrap();

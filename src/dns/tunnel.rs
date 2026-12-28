@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -38,16 +39,39 @@ const DNS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_QUEUE: usize = 64;
 const DNS_STAGE: &str = "relay_dns";
 
+/// Where a [`DnsTunnel`] gets its streams: a relay group, or a stand-in in tests.
+pub(super) trait DnsStreams: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn open_dns(
+        &self,
+        ctx: &OpenContext,
+    ) -> impl Future<Output = Result<BoxedStream, TransportError>> + Send;
+}
+
+impl DnsStreams for RelayGroup {
+    fn name(&self) -> &str {
+        RelayGroup::name(self)
+    }
+
+    fn open_dns(
+        &self,
+        ctx: &OpenContext,
+    ) -> impl Future<Output = Result<BoxedStream, TransportError>> + Send {
+        RelayGroup::open_dns(self, ctx)
+    }
+}
+
 /// Resolves names through the relay group. Never falls back to another resolver.
-pub(super) struct DnsTunnel {
-    group: Arc<RelayGroup>,
+pub(super) struct DnsTunnel<G = RelayGroup> {
+    group: Arc<G>,
     current: tokio::sync::Mutex<Option<Arc<Channel>>>,
     failing: AtomicBool,
     log: Option<Arc<RingLog>>,
 }
 
-impl DnsTunnel {
-    pub fn new(group: Arc<RelayGroup>, log: Option<Arc<RingLog>>) -> Self {
+impl<G: DnsStreams> DnsTunnel<G> {
+    pub fn new(group: Arc<G>, log: Option<Arc<RingLog>>) -> Self {
         Self {
             group,
             current: tokio::sync::Mutex::new(None),
@@ -108,7 +132,9 @@ impl DnsTunnel {
         {
             return Ok(channel.clone());
         }
-        // Queries still waiting on the old stream keep it alive until they finish.
+        // A retired or ended stream has already failed the queries that were waiting on
+        // it, and `resolve_with_retry` sends them again on a new one. A stream that is
+        // only too old stays open until the queries still waiting on it finish.
         *current = None;
         let ctx = OpenContext {
             route_id: Some("dns".to_owned()),
@@ -213,7 +239,7 @@ impl Channel {
         })
     }
 
-    /// Stops the stream and releases any queries still waiting on it.
+    /// Stops the stream, interrupting any queries still waiting on it.
     fn retire(&self) {
         self.retired.store(true, Ordering::Relaxed);
         self.shared.retired.notify_one();
@@ -310,6 +336,8 @@ async fn drive(stream: BoxedStream, mut queue: mpsc::Receiver<Vec<u8>>, shared: 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use tokio::io::{AsyncReadExt, duplex};
 
     use super::*;
@@ -427,6 +455,114 @@ mod tests {
             Err(TransportError::SessionClosed)
         );
         relay_task.await.unwrap();
+    }
+
+    /// A relay whose DNS streams are pipes. Every query is answered at once, except
+    /// that the first `silent_streams` streams only read, and that `slow.example` is
+    /// answered after `slow`.
+    #[derive(Default)]
+    struct PipeRelay {
+        silent_streams: usize,
+        slow: Duration,
+        opened: AtomicUsize,
+        /// How many queries each stream received.
+        received: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl DnsStreams for PipeRelay {
+        fn name(&self) -> &str {
+            "pipe"
+        }
+
+        async fn open_dns(&self, _ctx: &OpenContext) -> Result<BoxedStream, TransportError> {
+            let stream = self.opened.fetch_add(1, Ordering::Relaxed);
+            let silent = stream < self.silent_streams;
+            let (near, far) = duplex(4096);
+            let (slow, received) = (self.slow, self.received.clone());
+            received.lock().unwrap().push(0);
+            tokio::spawn(async move {
+                let (mut reader, writer) = tokio::io::split(far);
+                let writer = Arc::new(tokio::sync::Mutex::new(writer));
+                while let Ok(Some(query)) = read_dns_frame(&mut reader).await {
+                    received.lock().unwrap()[stream] += 1;
+                    if silent {
+                        continue;
+                    }
+                    let writer = writer.clone();
+                    tokio::spawn(async move {
+                        if query[13..].starts_with(b"slow") {
+                            tokio::time::sleep(slow).await;
+                        }
+                        let response = response_bytes(&query, 0, &[(TYPE_A, 60, &[192, 0, 2, 1])]);
+                        let _ = write_dns_frame(&mut *writer.lock().await, &response).await;
+                    });
+                }
+            });
+            Ok(Box::new(near))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_is_replaced_within_the_query_budget() {
+        let relay = Arc::new(PipeRelay {
+            silent_streams: 1,
+            ..PipeRelay::default()
+        });
+        let tunnel = DnsTunnel::new(relay.clone(), None);
+
+        let started = Instant::now();
+        let answer = tunnel.resolve(&query("a.example")).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(answer.addresses.len(), 1);
+        assert!(took >= SILENCE_TIMEOUT && took < QUERY_TIMEOUT, "{took:?}");
+        assert_eq!(relay.opened.load(Ordering::Relaxed), 2);
+        assert_eq!(*relay.received.lock().unwrap(), [1, 1]);
+
+        // The replacement is kept.
+        tunnel.resolve(&query("b.example")).await.unwrap();
+        assert_eq!(relay.opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_stays_silent_fails_the_query_in_time() {
+        let relay = Arc::new(PipeRelay {
+            silent_streams: usize::MAX,
+            ..PipeRelay::default()
+        });
+        let tunnel = DnsTunnel::new(relay.clone(), None);
+
+        let started = Instant::now();
+        assert_eq!(
+            tunnel.resolve(&query("a.example")).await,
+            Err(TransportError::DeadlineExceeded { stage: DNS_STAGE })
+        );
+        assert!(started.elapsed() <= QUERY_TIMEOUT);
+        assert_eq!(relay.opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_slow_name_does_not_retire_the_stream() {
+        let relay = Arc::new(PipeRelay {
+            slow: SILENCE_TIMEOUT + Duration::from_secs(1),
+            ..PipeRelay::default()
+        });
+        let tunnel = Arc::new(DnsTunnel::new(relay.clone(), None));
+
+        let started = Instant::now();
+        let slow = tokio::spawn({
+            let tunnel = tunnel.clone();
+            async move { tunnel.resolve(&query("slow.example")).await }
+        });
+        // Other names keep being answered while that one waits.
+        for name in ["a.example", "b.example", "c.example"] {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tunnel.resolve(&query(name)).await.unwrap();
+        }
+        slow.await.unwrap().unwrap();
+        assert!(started.elapsed() > SILENCE_TIMEOUT);
+        tunnel.resolve(&query("d.example")).await.unwrap();
+        assert_eq!(relay.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(*relay.received.lock().unwrap(), [5]);
     }
 
     #[tokio::test]

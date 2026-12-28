@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -50,6 +51,7 @@ use crate::{
         Command, MAX_DNS_MESSAGE_BYTES, ProtocolError, StreamStatus, read_dns_frame, read_preamble,
         write_dns_frame,
     },
+    sniff::PrefixedStream,
     socket::abort_on_close,
     transport::{
         DEFAULT_AUTH_HEADER, DEFAULT_PATH, H2TunnelStream, parse_auth_header, validate_path,
@@ -72,6 +74,8 @@ const H2_CONNECTION_WINDOW: u32 = H2_MAX_CONCURRENT_STREAMS * H2_STREAM_WINDOW;
 /// dropped outright.
 const H2_IDLE_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const H2_MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
+/// Most bytes kept from a client that sends before its target is connected.
+const MAX_EARLY_BYTES: usize = 16 * 1024;
 /// Upper bound for one upstream DNS exchange, including a TCP retry.
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// DNS queries in flight on one `cmd = DNS` stream.
@@ -588,9 +592,52 @@ async fn finish_with_status(tunnel: &mut H2TunnelStream, status: StreamStatus) {
     }
 }
 
+/// Runs `dial` for as long as the client waits for it, so that a dial nobody wants any
+/// more releases its permits at once. Returns `None` once the client has given up.
+///
+/// The client can only be watched by reading from it. Whatever it sends before it has
+/// been answered is kept in `early`; past [`MAX_EARLY_BYTES`] it is no longer watched.
+/// With `end_is_abandonment`, the end of the client's data means that it gave up;
+/// otherwise it is a half-close, and only an error does.
+async fn dial_while_wanted<C, F>(
+    client: &mut C,
+    end_is_abandonment: bool,
+    early: &mut Vec<u8>,
+    dial: F,
+) -> Option<F::Output>
+where
+    C: AsyncRead + Unpin,
+    F: Future,
+{
+    let abandoned = async {
+        let mut chunk = [0_u8; 1024];
+        while early.len() < MAX_EARLY_BYTES {
+            let room = chunk.len().min(MAX_EARLY_BYTES - early.len());
+            match client.read(&mut chunk[..room]).await {
+                Ok(0) if end_is_abandonment => return,
+                Ok(0) => break,
+                Ok(read) => early.extend_from_slice(&chunk[..read]),
+                Err(_) => return,
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        biased;
+        () = abandoned => None,
+        output = dial => Some(output),
+    }
+}
+
 async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayConfig) {
     let deadline = Instant::now() + config.policy.connect_timeout();
-    let mut outbound = match config.policy.dial_with_deadline(target, deadline).await {
+    let mut early = Vec::new();
+    let dial = config.policy.dial_with_deadline(target, deadline);
+    // An HTTP/2 client may half-close before the answer; giving up resets the stream.
+    let Some(dialed) = dial_while_wanted(&mut tunnel, false, &mut early, dial).await else {
+        return;
+    };
+    let mut outbound = match dialed {
         Ok(outbound) => outbound,
         Err(error) => {
             finish_with_status(&mut tunnel, StreamStatus::from_policy_error(&error)).await;
@@ -600,6 +647,7 @@ async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayCo
     if write_status(&mut tunnel, StreamStatus::Ok).await.is_err() {
         return;
     }
+    let mut tunnel = PrefixedStream::new(early, tunnel);
     let bridged = bridge_with_idle_timeout(
         &mut tunnel,
         &mut outbound,
@@ -787,7 +835,13 @@ where
     };
 
     let deadline = Instant::now() + config.policy.connect_timeout();
-    let mut outbound = match config.policy.dial_with_deadline(&target, deadline).await {
+    let mut early = Vec::new();
+    let dial = config.policy.dial_with_deadline(&target, deadline);
+    // A CONNECT client that closes before the answer has given up.
+    let Some(dialed) = dial_while_wanted(&mut stream, true, &mut early, dial).await else {
+        return;
+    };
+    let mut outbound = match dialed {
         Ok(outbound) => outbound,
         Err(PolicyError::PortDenied | PolicyError::AddressDenied) => {
             respond_and_close(&mut stream, 403, "Forbidden").await;
@@ -819,6 +873,7 @@ where
     {
         return;
     }
+    let mut stream = PrefixedStream::new(early, stream);
     let bridged = bridge_with_idle_timeout(
         &mut stream,
         &mut outbound,
@@ -1000,6 +1055,69 @@ mod tests {
         assert!(config().with_path("/a b").is_err());
         assert!(config().with_auth_header("").is_err());
         assert!(config().with_auth_header("bad header").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dial_keeps_what_the_client_sends_meanwhile() {
+        let (mut client, mut relay) = tokio::io::duplex(64);
+        let (connect, connected) = tokio::sync::oneshot::channel::<()>();
+        let dialing = tokio::spawn(async move {
+            let mut early = Vec::new();
+            let dialed = dial_while_wanted(&mut relay, false, &mut early, connected).await;
+            (dialed.is_some(), early)
+        });
+        // More than the pipe holds, so it is read while the dial is still running; the
+        // half-close that follows does not end the dial.
+        client.write_all(&[7; 200]).await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!dialing.is_finished());
+        connect.send(()).unwrap();
+        let (dialed, early) = dialing.await.unwrap();
+        assert!(dialed);
+        assert_eq!(early, [7; 200]);
+    }
+
+    #[tokio::test]
+    async fn a_dial_ends_with_a_client_that_gives_up() {
+        let never = std::future::pending::<()>;
+        // The end of the data means that an HTTP/1.1 client gave up.
+        let (client, mut relay) = tokio::io::duplex(64);
+        drop(client);
+        let mut early = Vec::new();
+        let dialed = dial_while_wanted(&mut relay, true, &mut early, never()).await;
+        assert!(dialed.is_none());
+
+        // A reset stream or connection reports an error.
+        let mut broken = reset_reader();
+        let dialed = dial_while_wanted(&mut broken, false, &mut early, never()).await;
+        assert!(dialed.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_dial_reads_a_bounded_amount_of_early_data() {
+        let (mut client, mut relay) = tokio::io::duplex(4 * MAX_EARLY_BYTES);
+        client.write_all(&[1; 2 * MAX_EARLY_BYTES]).await.unwrap();
+        let mut early = Vec::new();
+        let dialed =
+            dial_while_wanted(&mut relay, false, &mut early, tokio::task::yield_now()).await;
+        assert!(dialed.is_some());
+        assert_eq!(early.len(), MAX_EARLY_BYTES);
+    }
+
+    /// A reader that fails like a reset stream.
+    fn reset_reader() -> impl AsyncRead + Unpin {
+        struct Reset;
+        impl AsyncRead for Reset {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        Reset
     }
 
     #[test]

@@ -1105,6 +1105,219 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rule_for_an_unregistered_group_asks_nobody() {
+        let local = Upstream::start(1, 0, Duration::ZERO).await;
+        let domestic = Upstream::start(2, 0, Duration::ZERO).await;
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        relay.set_nonblocking(true).unwrap();
+        // "work.example" goes to the group "other", which this server does not have.
+        let server = server_with_relay(
+            relay.local_addr().unwrap().port(),
+            Duration::from_secs(60),
+            local.address,
+            vec![domestic.address],
+        );
+        for qtype in [TYPE_A, TYPE_AAAA, TYPE_HTTPS] {
+            let response = ask(&server, "www.work.example", qtype).await;
+            assert_eq!(rcode(&response), RCODE_SERVFAIL, "{qtype}");
+        }
+        assert_eq!((local.count(), domestic.count()), (0, 0));
+        // Not even the default group was tried.
+        assert_eq!(
+            relay.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn any_queries_are_filtered_when_either_filter_is_on() {
+        let nowhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for (aaaa, https) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut server = server(nowhere, vec![nowhere]);
+            server.options.filter_aaaa_for_proxy = aaaa;
+            server.options.filter_https_rr_for_proxy = https;
+            for (name, qtype, filtered) in [
+                ("proxied.example", TYPE_ANY, aaaa || https),
+                ("proxied.example", TYPE_AAAA, aaaa),
+                ("proxied.example", TYPE_HTTPS, https),
+                ("proxied.example", TYPE_SVCB, https),
+                ("proxied.example", TYPE_A, false),
+                // Only proxied names are filtered.
+                ("cn.example", TYPE_ANY, false),
+                ("printer.lan", TYPE_ANY, false),
+            ] {
+                let query = Query::parse(&query_bytes(7, name, qtype)).unwrap();
+                let dispatch = server.dispatch(&query.question);
+                assert_eq!(
+                    dispatch == Dispatch::NoData,
+                    filtered,
+                    "AAAA {aaaa}, HTTPS {https}: {name} {qtype} -> {dispatch:?}"
+                );
+                assert!(matches!(dispatch, Dispatch::NoData | Dispatch::Forward(_)));
+            }
+        }
+    }
+
+    /// What a resolver does with the TCP retry of an answer that it truncated.
+    #[derive(Clone, Copy, Debug)]
+    enum TcpRetry {
+        Refused,
+        Reset,
+        WrongId,
+    }
+
+    /// A resolver whose UDP answers are truncated, partial address included.
+    async fn truncating_upstream(retry: TcpRetry) -> (SocketAddr, Arc<AtomicUsize>) {
+        // Both protocols on one port; another socket may hold the TCP side of it.
+        let (udp, tcp) = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+            if tcp.bind(udp.local_addr().unwrap()).is_ok() {
+                break (udp, tcp);
+            }
+        };
+        let address = udp.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = queries.clone();
+        tokio::spawn(async move {
+            // A bound socket that does not listen refuses connections.
+            let (_refusing, listener) = match retry {
+                TcpRetry::Refused => (Some(tcp), None),
+                _ => (None, Some(tcp.listen(8).unwrap())),
+            };
+            let serve_tcp = async {
+                let Some(listener) = listener else {
+                    return std::future::pending::<()>().await;
+                };
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let query = read_dns_frame(&mut stream).await.unwrap().unwrap();
+                    match retry {
+                        TcpRetry::Reset => socket::abort_on_close(&stream),
+                        _ => {
+                            let ip = [192, 0, 2, 66];
+                            let mut response = response_bytes(&query, 0, &[(TYPE_A, 60, &ip)]);
+                            response[1] ^= 1;
+                            write_dns_frame(&mut stream, &response).await.unwrap();
+                        }
+                    }
+                }
+            };
+            let serve_udp = async {
+                let mut buffer = [0_u8; 512];
+                while let Ok((length, peer)) = udp.recv_from(&mut buffer).await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let ip = [192, 0, 2, 1];
+                    let mut response = response_bytes(&buffer[..length], 0, &[(TYPE_A, 60, &ip)]);
+                    response[2] |= 0x02;
+                    let _ = udp.send_to(&response, peer).await;
+                }
+            };
+            tokio::join!(serve_tcp, serve_udp);
+        });
+        (address, queries)
+    }
+
+    #[tokio::test]
+    async fn a_failed_tcp_retry_moves_on_and_never_caches_the_truncated_answer() {
+        for retry in [TcpRetry::Refused, TcpRetry::Reset, TcpRetry::WrongId] {
+            let (broken, asked) = truncating_upstream(retry).await;
+            let working = Upstream::start(3, 0, Duration::ZERO).await;
+            let expected: IpAddr = "192.0.2.3".parse().unwrap();
+
+            let failing_over = server(broken, vec![broken, working.address]);
+            for _ in 0..2 {
+                let response = ask(&failing_over, "cn.example", TYPE_A).await;
+                assert_eq!(
+                    addresses(&response, "cn.example", TYPE_A),
+                    [expected],
+                    "{retry:?}"
+                );
+            }
+            // The second answer came from the cache.
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{retry:?}");
+            assert_eq!(working.count(), 1, "{retry:?}");
+
+            // Without another resolver there is no answer, and nothing to remember.
+            let alone = server(broken, vec![broken]);
+            for round in 1..=2 {
+                let response = ask(&alone, "cn.example", TYPE_A).await;
+                assert_eq!(rcode(&response), RCODE_SERVFAIL, "{retry:?}");
+                assert_eq!(&response[6..8], &[0, 0], "{retry:?}: no answers");
+                assert_eq!(
+                    asked.load(Ordering::SeqCst),
+                    1 + round * PLAIN_ROUNDS,
+                    "{retry:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_answer_to_this_very_query_is_accepted() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let server = server(address, vec![address]);
+        let resolver = async {
+            let mut buffer = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            let query = &buffer[..length];
+            let id = u16::from_be_bytes([query[0], query[1]]);
+            let answer =
+                |query: &[u8], last| response_bytes(query, 0, &[(TYPE_A, 60, &[192, 0, 2, last])]);
+            let other_id = answer(&query_bytes(id ^ 1, "cn.example", TYPE_A), 66);
+            let other_name = answer(&query_bytes(id, "other.example", TYPE_A), 77);
+            for response in [other_id, other_name, answer(query, 1)] {
+                upstream.send_to(&response, peer).await.unwrap();
+            }
+        };
+        let (response, ()) = tokio::join!(ask(&server, "cn.example", TYPE_A), resolver);
+        let expected: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(addresses(&response, "cn.example", TYPE_A), [expected]);
+        // The first query was enough.
+        let mut buffer = [0_u8; 512];
+        assert_eq!(
+            upstream.try_recv_from(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_question_takes_over_from_a_cancelled_one() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let server = Arc::new(server(address, vec![address]));
+        let mut buffer = [0_u8; 512];
+
+        let leader = tokio::spawn({
+            let server = server.clone();
+            async move { ask(&server, "cn.example", TYPE_A).await }
+        });
+        upstream.recv_from(&mut buffer).await.unwrap();
+        let mut waiter = std::pin::pin!(ask(&server, "cn.example", TYPE_A));
+        // Polled once, so that it is waiting on the leader before the leader goes.
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("nothing has answered yet"),
+            () = std::future::ready(()) => {}
+        }
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+
+        let (length, peer) = tokio::select! {
+            received = upstream.recv_from(&mut buffer) => received.unwrap(),
+            _ = &mut waiter => panic!("nothing has answered yet"),
+        };
+        let response = response_bytes(&buffer[..length], 0, &[(TYPE_A, 60, &[192, 0, 2, 1])]);
+        upstream.send_to(&response, peer).await.unwrap();
+        assert_eq!(addresses(&waiter.await, "cn.example", TYPE_A).len(), 1);
+        assert_eq!(
+            upstream.try_recv_from(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(server.flights().is_empty());
+    }
+
+    #[tokio::test]
     async fn plain_queries_fail_over_to_the_next_server() {
         let failing = Upstream::start(1, RCODE_SERVFAIL, Duration::ZERO).await;
         let refusing = Upstream::start(1, RCODE_REFUSED, Duration::ZERO).await;

@@ -245,6 +245,36 @@ mod tests {
     }
 
     #[test]
+    fn an_original_destination_of_the_wrong_family_is_refused() {
+        let v4 = libc::AF_INET as libc::sa_family_t;
+        let v6 = libc::AF_INET6 as libc::sa_family_t;
+        assert!(check_family(v4, libc::AF_INET).is_ok());
+        assert!(check_family(v6, libc::AF_INET6).is_ok());
+        for (found, expected) in [
+            (v4, libc::AF_INET6),
+            (v6, libc::AF_INET),
+            (0, libc::AF_INET),
+        ] {
+            let error = check_family(found, expected).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_destinations_become_plain_ipv4() {
+        for (address, expected) in [
+            ("[::ffff:192.0.2.7]:443", "192.0.2.7:443"),
+            ("192.0.2.7:443", "192.0.2.7:443"),
+            ("[2001:db8::7]:443", "[2001:db8::7]:443"),
+            // Only the mapped prefix stands for IPv4.
+            ("[::192.0.2.7]:443", "[::192.0.2.7]:443"),
+        ] {
+            let normalized = canonical(address.parse().unwrap());
+            assert_eq!(normalized, expected.parse().unwrap(), "{address}");
+        }
+    }
+
+    #[test]
     fn socket_marks_either_apply_or_report_missing_privileges() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         match set_socket_mark(&socket, 0x51) {

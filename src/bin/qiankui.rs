@@ -407,23 +407,26 @@ fn describe_table(table: &RoutingTable) -> String {
 }
 
 /// Handles `SIGHUP`: loads the rule files again. A broken file changes nothing.
+///
+/// Without rule files there is nothing to load, which counts as a successful reload, so
+/// that whoever sent the signal can see that it was handled.
 fn reload_rules(
     config: &ResolvedConfig,
     router: Option<&Router>,
     log: &RingLog,
-) -> Option<Result<(), &'static str>> {
+) -> Result<(), &'static str> {
     let rule_files = config
         .routing
         .as_ref()
         .is_some_and(|routing| routing.has_rule_files());
     let Some(router) = router.filter(|_| rule_files) else {
         log.info("SIGHUP: no rule files to reload");
-        return None;
+        return Ok(());
     };
     match config.reload_router(router) {
         Ok(()) => {
             log.info(&format!("reloaded {}", describe_table(&router.snapshot())));
-            Some(Ok(()))
+            Ok(())
         }
         Err(_) => {
             // Parser errors can contain file contents and paths.
@@ -431,7 +434,7 @@ fn reload_rules(
             let message = format!("reload failed, keeping the current rules: {summary}");
             eprintln!("{message}");
             log.error(&message);
-            Some(Err(summary))
+            Err(summary)
         }
     }
 }
@@ -710,13 +713,11 @@ async fn run_proxy(
             () = hangup.recv() => {
                 let result = reload_rules(&config, router.as_ref(), &log);
                 if let Some(reporter) = &mut reporter {
-                    if let Some(result) = result {
-                        reporter.rules_reload_attempts += 1;
-                        if result.is_ok() {
-                            reporter.rules_generation += 1;
-                        }
-                        reporter.rules_reload_error = result.err();
+                    reporter.rules_reload_attempts += 1;
+                    if result.is_ok() {
+                        reporter.rules_generation += 1;
                     }
+                    reporter.rules_reload_error = result.err();
                     reporter.write(true);
                 }
             }

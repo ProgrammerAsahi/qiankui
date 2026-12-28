@@ -432,6 +432,36 @@ mod tests {
     const PINNED: &str = "192.168.1.50";
 
     #[test]
+    fn an_empty_group_name_means_the_inbound_group_for_domain_and_source_rules() {
+        let mut domains = DomainRuleSet::builder();
+        domains
+            .add("global.test", &RouteAction::default_group())
+            .unwrap();
+        domains.add("video.test", &group("us")).unwrap();
+        let table = RoutingTable::new("fallback")
+            .with_default_group("lan", "jp")
+            .with_domains(domains.build())
+            .with_direct_cidrs(CidrTable::parse_text("114.114.0.0/16\n", 1024).unwrap())
+            .with_source_rules(vec![SourceRule {
+                cidr: "192.168.1.50".parse().unwrap(),
+                action: RouteAction::default_group(),
+            }]);
+
+        for (src, name) in [
+            // A domain rule with no group name, which also beats the direct CIDRs.
+            (PLAIN, "global.test"),
+            // A source rule with no group name, which also beats the domain rules.
+            (PINNED, "video.test"),
+            (PINNED, "other.test"),
+        ] {
+            let mut flow = flow(src, DOMESTIC, Some(name));
+            assert_eq!(table.decide(&flow), group("jp"), "{src} {name}");
+            flow.inbound_name = "guest".to_owned();
+            assert_eq!(table.decide(&flow), group("fallback"), "{src} {name}");
+        }
+    }
+
+    #[test]
     fn every_level_beats_the_ones_below_it() {
         let table = table();
         let decide = |src, dst, name| table.decide(&flow(src, dst, name));

@@ -24,6 +24,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::{
+    io::DuplexStream,
     net::{TcpListener, TcpStream},
     time::timeout_at,
 };
@@ -43,6 +44,21 @@ use crate::{
 
 /// Default time allowed for one direct connection attempt.
 pub const DEFAULT_DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A client connection that a [`TransparentHandler`] serves.
+pub trait ClientStream: AsyncStream {
+    /// Makes the coming close tell the client that its stream was cut short.
+    fn abort_on_close(&self) {}
+}
+
+impl ClientStream for TcpStream {
+    fn abort_on_close(&self) {
+        socket::abort_on_close(self);
+    }
+}
+
+/// An in-memory stream has no reset to send.
+impl ClientStream for DuplexStream {}
 
 /// How an inbound learns the destination of a connection.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -392,8 +408,9 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
 
     /// Sniffs, routes, and bridges one connection until it ends.
     ///
-    /// Rejected and failed connections are simply closed.
-    pub async fn handle<S: AsyncStream>(
+    /// Rejected and failed connections are simply closed. When an established bridge
+    /// fails, the client's connection is reset instead.
+    pub async fn handle<S: ClientStream>(
         &self,
         mut stream: S,
         source: IpAddr,
@@ -447,12 +464,15 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
             ..OpenContext::with_timeout(self.limits.stream_open_timeout)
         };
         if let Ok(mut upstream) = self.opener.open(&flow, relay_target, &ctx).await {
-            let _ = bridge_with_idle_timeout(
+            let bridged = bridge_with_idle_timeout(
                 &mut stream,
                 upstream.as_mut(),
                 self.limits.bridge_idle_timeout,
             )
             .await;
+            if bridged.is_err() {
+                stream.get_ref().abort_on_close();
+            }
         }
     }
 }
@@ -592,6 +612,11 @@ mod tests {
 
     impl Harness {
         async fn new(sniff_timeout: Option<Duration>) -> Self {
+            Self::with_direct(sniff_timeout, start_echo().await).await
+        }
+
+        /// Direct connections go to `server` instead of the real destination.
+        async fn with_direct(sniff_timeout: Option<Duration>, server: SocketAddr) -> Self {
             let relayed = Arc::new(Mutex::new(Vec::new()));
             let direct = Arc::new(Mutex::new(Vec::new()));
             let groups = ["jp", "us"]
@@ -614,7 +639,7 @@ mod tests {
                 Router::new(table()),
                 Arc::new(groups),
                 Arc::new(FakeDirect {
-                    echo: start_echo().await,
+                    echo: server,
                     addresses: direct.clone(),
                 }),
             );
@@ -749,6 +774,87 @@ mod tests {
         let reply = harness.exchange(LAN, PUBLIC, &get).await;
         assert_eq!(reply, format!("jp:{get}"));
         assert_eq!(harness.relayed(), ["site.test:80"]);
+    }
+
+    #[tokio::test]
+    async fn a_sniffed_name_outside_the_rules_is_not_rejected_for_its_dns_name() {
+        // The address last resolved for a blocked name also serves other names.
+        let map = Arc::new(DnsIpMap::default());
+        map.insert(
+            "93.184.216.34".parse().unwrap(),
+            DomainName::parse("ads.test").unwrap(),
+            Duration::from_secs(60),
+        );
+        let mut harness = Harness::new(Some(Duration::from_secs(2))).await;
+        let handler = Arc::into_inner(harness.handler).unwrap();
+        harness.handler = Arc::new(handler.with_dns_map(map));
+
+        assert_eq!(harness.exchange(LAN, PUBLIC, "\x01raw").await, "");
+        assert_eq!(harness.relayed(), Vec::<String>::new());
+
+        let get = request("site.test");
+        let reply = harness.exchange(LAN, PUBLIC, &get).await;
+        assert_eq!(reply, format!("jp:{get}"));
+        assert_eq!(harness.relayed(), ["site.test:80"]);
+    }
+
+    /// How a transparent client sees its connection end after the upstream ends.
+    async fn client_sees_after_the_upstream_ends(reset: bool) -> io::Result<usize> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let (end, ended) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"partial").await.unwrap();
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            ended.await.unwrap();
+            if reset {
+                socket::abort_on_close(&stream);
+            }
+        });
+        let harness = Harness::with_direct(None, server).await;
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(inbound.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = inbound.accept().await.unwrap();
+        let handler = harness.handler.clone();
+        let task = tokio::spawn(async move {
+            handler
+                .handle(accepted, LAN.parse().unwrap(), DOMESTIC.parse().unwrap())
+                .await;
+        });
+        client.write_all(b"ping").await.unwrap();
+        // Read first, so that a reset cannot discard data that is still in flight.
+        let mut partial = [0_u8; 7];
+        client.read_exact(&mut partial).await.unwrap();
+        assert_eq!(&partial, b"partial");
+        end.send(()).unwrap();
+
+        let mut rest = [0_u8; 8];
+        let seen = tokio::time::timeout(Duration::from_secs(5), client.read(&mut rest))
+            .await
+            .expect("the end of the upstream must reach the client");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_broken_bridge_resets_the_transparent_client() {
+        let error = client_sees_after_the_upstream_ends(true)
+            .await
+            .expect_err("a truncated stream must not end like a complete one");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn a_finished_upstream_ends_the_transparent_client_cleanly() {
+        assert_eq!(client_sees_after_the_upstream_ends(false).await.unwrap(), 0);
     }
 
     #[tokio::test]

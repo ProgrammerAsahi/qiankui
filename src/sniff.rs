@@ -139,10 +139,17 @@ impl<'a> Cursor<'a> {
 fn parse_tls(data: &[u8]) -> Parsed {
     let mut records = Cursor(data);
     let mut handshake = Vec::with_capacity(data.len());
+    // Set once a record of another type shows that no more of the hello will follow.
+    let mut ended = false;
     while !records.0.is_empty() {
         // Check each header byte as soon as it arrives, so other protocols fail fast.
         let header = &records.0[..records.0.len().min(5)];
-        if header[0] != TLS_HANDSHAKE || header.get(1).is_some_and(|major| *major != 0x03) {
+        if header[0] != TLS_HANDSHAKE {
+            // A client may send ChangeCipherSpec or 0-RTT data right behind its hello.
+            ended = true;
+            break;
+        }
+        if header.get(1).is_some_and(|major| *major != 0x03) {
             return Parsed::Nothing;
         }
         let &[_, _, _, high, low] = header else {
@@ -165,10 +172,17 @@ fn parse_tls(data: &[u8]) -> Parsed {
         return Parsed::Nothing;
     }
     let Some((&[_, a, b, c], body)) = handshake.split_first_chunk::<4>() else {
-        return Parsed::NeedMore;
+        return if ended {
+            Parsed::Nothing
+        } else {
+            Parsed::NeedMore
+        };
     };
     let len = u32::from_be_bytes([0, a, b, c]) as usize;
     let complete = body.len() >= len;
+    if ended && !complete {
+        return Parsed::Nothing;
+    }
     match client_hello_name(&body[..len.min(body.len())]) {
         Some(Some(name)) => Parsed::Found(name),
         Some(None) => Parsed::Nothing,
@@ -651,6 +665,159 @@ mod tests {
             replayed.extend_from_slice(&chunk[..read]);
         }
         assert_eq!(replayed, request);
+    }
+
+    /// Sniffs `data` as it arrives in one read, and checks that buffered plus remaining
+    /// bytes are exactly the input.
+    async fn sniff_whole(data: &[u8]) -> SniffResult {
+        let mut reader = data;
+        let result = sniff_stream(&mut reader, LONG).await.unwrap();
+        let mut replayed = result.buffered.clone();
+        replayed.extend_from_slice(reader);
+        assert_eq!(replayed, data, "bytes lost or reordered");
+        result
+    }
+
+    const CHANGE_CIPHER_SPEC: &[u8] = &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+
+    fn early_data(len: usize) -> Vec<u8> {
+        let [high, low] = (len as u16).to_be_bytes();
+        let mut record = vec![0x17, 0x03, 0x03, high, low];
+        record.resize(5 + len, 0xab);
+        record
+    }
+
+    // U1
+    #[tokio::test]
+    async fn records_after_a_complete_hello_do_not_hide_its_name() {
+        let hello = client_hello("www.example.com").await;
+        let early = early_data(64);
+        for (what, trailer) in [
+            ("change cipher spec", CHANGE_CIPHER_SPEC.to_vec()),
+            ("early data", early.clone()),
+            ("both", [CHANGE_CIPHER_SPEC, &early].concat()),
+            ("a lone content type byte", vec![0x17]),
+            ("early data beyond the sniff limit", early_data(8 * 1024)),
+        ] {
+            let data = [hello.as_slice(), &trailer].concat();
+            let result = sniff_whole(&data).await;
+            assert_eq!(result.domain, Some(name("www.example.com")), "{what}");
+        }
+    }
+
+    /// A ClientHello in one record with the given extensions.
+    fn hello_with(extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut block = Vec::new();
+        for (kind, body) in extensions {
+            block.extend_from_slice(&kind.to_be_bytes());
+            block.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            block.extend_from_slice(body);
+        }
+        let mut hello = vec![0x03, 0x03];
+        hello.extend_from_slice(&[7; 32]);
+        hello.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        hello.extend_from_slice(&(block.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&block);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(hello.len() as u16 + 4).to_be_bytes());
+        record.extend_from_slice(&[1, 0]);
+        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello);
+        record
+    }
+
+    fn sni(host: &str) -> Vec<u8> {
+        let mut body = (host.len() as u16 + 3).to_be_bytes().to_vec();
+        body.push(SERVER_NAME_HOST);
+        body.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        body.extend_from_slice(host.as_bytes());
+        body
+    }
+
+    // U2
+    #[tokio::test]
+    async fn a_partial_hello_followed_by_another_record_gives_up_at_once() {
+        let padding = (0x0015_u16, vec![0; 200]);
+        let server_name = (EXTENSION_SERVER_NAME, sni("www.example.com"));
+        // One hello is cut before its name, the other one behind it.
+        for extensions in [
+            [padding.clone(), server_name.clone()],
+            [server_name, padding],
+        ] {
+            let whole = hello_with(&extensions);
+            let kept = whole.len() - 5 - 100;
+            let mut partial = vec![0x16, 0x03, 0x01];
+            partial.extend_from_slice(&(kept as u16).to_be_bytes());
+            partial.extend_from_slice(&whole[5..5 + kept]);
+            for trailer in [early_data(64), CHANGE_CIPHER_SPEC.to_vec()] {
+                let data = [partial.as_slice(), &trailer].concat();
+                assert_eq!(parse(&data), Parsed::Nothing);
+                assert_eq!(sniff_whole(&data).await.domain, None);
+            }
+        }
+        // Not even the handshake header is complete.
+        let data = [&[0x16, 0x03, 0x01, 0, 2, 1, 0][..], &early_data(8)].concat();
+        assert_eq!(parse(&data), Parsed::Nothing);
+        assert_eq!(parse(&data[..7]), Parsed::NeedMore);
+    }
+
+    // U3
+    #[tokio::test]
+    async fn grease_and_padding_before_the_name_up_to_the_sniff_limit() {
+        let grease = (0x0a0a_u16, vec![0]);
+        let server_name = (EXTENSION_SERVER_NAME, sni("www.example.com"));
+        let data = hello_with(&[grease.clone(), server_name.clone()]);
+        let result = sniff_whole(&data).await;
+        assert_eq!(result.domain, Some(name("www.example.com")));
+
+        // The padding extension moves the last byte of the name to an exact offset.
+        let ending_at = |end: usize| {
+            let padded = |len: usize| {
+                let padding = (0x0015_u16, vec![0; len]);
+                hello_with(&[grease.clone(), padding, server_name.clone()])
+            };
+            let data = padded(end - padded(0).len());
+            assert_eq!(data.len(), end);
+            data
+        };
+        let data = ending_at(MAX_SNIFF_BYTES);
+        let result = sniff_whole(&data).await;
+        assert_eq!(result.domain, Some(name("www.example.com")));
+        assert_eq!(result.buffered.len(), MAX_SNIFF_BYTES);
+
+        let data = ending_at(MAX_SNIFF_BYTES + 1);
+        let result = sniff_whole(&data).await;
+        assert_eq!(result.domain, None);
+        assert_eq!(result.buffered.len(), MAX_SNIFF_BYTES);
+    }
+
+    // U4
+    #[tokio::test]
+    async fn host_header_variants() {
+        let found = |host: &str| Parsed::Found(name(host));
+        for (headers, expected) in [
+            ("HOST: a.test\r\n", found("a.test")),
+            ("Host: h:443\r\n", found("h")),
+            ("Host: [::1]:80\r\n", Parsed::Nothing),
+            ("Host: h:abc\r\n", Parsed::Nothing),
+            ("Host: a.test.\r\n", found("a.test")),
+            ("Host: a.test.:8080\r\n", found("a.test")),
+            // The first one counts.
+            ("Host: a.test\r\nHost: b.test\r\n", found("a.test")),
+            ("Host: h:abc\r\nHost: b.test\r\n", Parsed::Nothing),
+        ] {
+            let request = format!("GET / HTTP/1.1\r\n{headers}\r\n");
+            assert_eq!(parse(request.as_bytes()), expected, "{request:?}");
+            let result = sniff_whole(request.as_bytes()).await;
+            assert_eq!(
+                result.domain.map_or(Parsed::Nothing, Parsed::Found),
+                expected,
+                "{request:?}"
+            );
+            // Bare line feeds end lines just as well.
+            let bare = request.replace("\r\n", "\n");
+            assert_eq!(parse(bare.as_bytes()), expected, "{bare:?}");
+        }
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
@@ -64,10 +64,41 @@ struct ValidatedArtifact {
 pub fn update(check_only: bool) -> anyhow::Result<UpdateStatus> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("the built-in client version is invalid")?;
-    let target = supported_target()?;
-    let manifest_url = parse_https_url(DEFAULT_MANIFEST_URL, "update manifest URL")?;
+    let release = Release {
+        manifest_url: DEFAULT_MANIFEST_URL,
+        public_key: RELEASE_PUBLIC_KEY,
+        target: supported_target()?,
+        current,
+    };
     let agent = http_agent();
-    let update = fetch_update(&agent, &manifest_url, target)?;
+    update_from(
+        release,
+        check_only,
+        |url, limit| fetch_bytes(&agent, url, limit),
+        || std::env::current_exe().context("could not locate the running qiankui"),
+    )
+}
+
+/// Where releases come from, whom to trust, and what is running. [`update`] fills in the
+/// built-in values; tests substitute their own.
+pub(crate) struct Release<'a> {
+    pub manifest_url: &'a str,
+    pub public_key: &'a str,
+    pub target: &'a str,
+    pub current: Version,
+}
+
+/// Installs the latest release over `executable` if it is newer and correctly signed.
+/// `fetch` downloads at most the given number of bytes from a URL.
+pub(crate) fn update_from(
+    release: Release<'_>,
+    check_only: bool,
+    fetch: impl Fn(&Url, u64) -> anyhow::Result<Vec<u8>>,
+    executable: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<UpdateStatus> {
+    let manifest_url = parse_https_url(release.manifest_url, "update manifest URL")?;
+    let update = fetch_update(&fetch, &manifest_url, release.public_key, release.target)?;
+    let current = release.current;
 
     if update.version <= current {
         return Ok(UpdateStatus::UpToDate {
@@ -82,7 +113,7 @@ pub fn update(check_only: bool) -> anyhow::Result<UpdateStatus> {
         });
     }
 
-    let executable = std::env::current_exe().context("could not locate the running qiankui")?;
+    let executable = executable()?;
     if is_homebrew_managed(&executable) {
         return Ok(UpdateStatus::ManagedByHomebrew {
             current,
@@ -90,7 +121,7 @@ pub fn update(check_only: bool) -> anyhow::Result<UpdateStatus> {
         });
     }
 
-    let binary = fetch_bytes(&agent, &update.artifact.url, update.artifact.size + 1)
+    let binary = fetch(&update.artifact.url, update.artifact.size + 1)
         .context("could not download the client update")?;
     verify_artifact(&binary, &update.artifact)?;
     install_candidate(&executable, &binary, &update.version)?;
@@ -111,18 +142,19 @@ fn http_agent() -> ureq::Agent {
 }
 
 fn fetch_update(
-    agent: &ureq::Agent,
+    fetch: &impl Fn(&Url, u64) -> anyhow::Result<Vec<u8>>,
     manifest_url: &Url,
+    public_key: &str,
     target: &str,
 ) -> anyhow::Result<ValidatedUpdate> {
-    let manifest = fetch_bytes(agent, manifest_url, MANIFEST_LIMIT)
-        .context("could not download the update manifest")?;
+    let manifest =
+        fetch(manifest_url, MANIFEST_LIMIT).context("could not download the update manifest")?;
     let signature_url = signature_url(manifest_url)?;
-    let signature = fetch_bytes(agent, &signature_url, SIGNATURE_LIMIT)
+    let signature = fetch(&signature_url, SIGNATURE_LIMIT)
         .context("could not download the update manifest signature")?;
     let signature = std::str::from_utf8(&signature).context("manifest signature is not UTF-8")?;
 
-    verify_signature(&manifest, signature, RELEASE_PUBLIC_KEY)?;
+    verify_signature(&manifest, signature, public_key)?;
     validate_manifest(&manifest, target)
 }
 
@@ -451,6 +483,253 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
 
         assert!(install_candidate(&destination, wrong_version, &Version::new(0, 2, 0)).is_err());
         assert_eq!(fs::read(&destination)?, b"old client");
+        Ok(())
+    }
+
+    // Fixtures signed with a throwaway key for an artifact that only prints a version.
+    const SIGNER_PUBLIC_KEY: &str =
+        "untrusted comment: test key\nRWQBAgMEBQYHCEeJryRZBfwGC1ikVLI2QRbhD+HgtEi9BBr1HqJCG/7b\n";
+    const OTHER_PUBLIC_KEY: &str =
+        "untrusted comment: test key\nRWQBAgMEBQYHCKDoX9LuGTqQuj7aH8O9xvaFWcoyLcCFfIROgf6Js8eh\n";
+    const MANIFEST: &str = r#"{"schema_version":1,"channel":"stable","version":"999.0.0","published_at":"2026-01-01T00:00:00Z","artifacts":{"test-target":{"url":"https://releases.test/qiankui","sha256":"a6f4c3d5662ea66e611b93209137e36d365e2df3839f3c8ea6e612c877d96eab","size":37}}}"#;
+    const MANIFEST_SHORT: &str = r#"{"schema_version":1,"channel":"stable","version":"999.0.0","published_at":"2026-01-01T00:00:00Z","artifacts":{"test-target":{"url":"https://releases.test/qiankui","sha256":"a6f4c3d5662ea66e611b93209137e36d365e2df3839f3c8ea6e612c877d96eab","size":36}}}"#;
+    const MANIFEST_LONG: &str = r#"{"schema_version":1,"channel":"stable","version":"999.0.0","published_at":"2026-01-01T00:00:00Z","artifacts":{"test-target":{"url":"https://releases.test/qiankui","sha256":"a6f4c3d5662ea66e611b93209137e36d365e2df3839f3c8ea6e612c877d96eab","size":38}}}"#;
+    const MANIFEST_SIGNATURE: &str = "untrusted comment: signature from a test key\n\
+RUQBAgMEBQYHCNzAjbQsulbB3ZWYD4YzDczmEDaTmYYkIlJ/ud8RgvEIXw4iyDJvEfbPKl8FvOiFaun5RXRxQTK9rZgXZUe67Qs=\n\
+trusted comment: timestamp:1700000000\tfile:qiankui-update.json\n\
+aIi0pRHmszc7S2lcTQPIPSiNfi+Is8ICENCQhNdvSB7TCdRON2FNxJZIztQslnWSnZ7zpGTUyRlnQ+cRh1jcAA==\n";
+    const LEGACY_SIGNATURE: &str = "untrusted comment: signature from a test key\n\
+RWQBAgMEBQYHCBFfOAz9C3K/zCBvTXjuFRjWDScKTJ9SruDFsMN+KJjxEnS8fjX3c5vxhpyqCyN8dwK25/f2hEoNGesGjNZC4w0=\n\
+trusted comment: timestamp:1700000000\tfile:qiankui-update.json\n\
+f3nCMkH2FuXbtL20PcI1VaoHxTVQf2o5NeXduJ6N+nwdIeC5w2LmskmiSVBVkvsM2YKlmphd/7m97h8NfYgOBQ==\n";
+    const SHORT_SIGNATURE: &str = "untrusted comment: signature from a test key\n\
+RUQBAgMEBQYHCNCVJhy2sKIBmqkPi3EfQYeQQKFsb7ECNfJYIBbFpBJ+BG8Y1U26mRhGBDqyEqhZawgSg+jth+qVVSX/kCZBAAY=\n\
+trusted comment: timestamp:1700000000\tfile:qiankui-update.json\n\
+TeOY6r99+dY7ytq/k4XCJnGHM5B8xFu+ey5Ms+OZfrPdBhOnCuIJgrTavrGnQMoxx0UPx0+nORQ02kXqP0YjCw==\n";
+    const LONG_SIGNATURE: &str = "untrusted comment: signature from a test key\n\
+RUQBAgMEBQYHCER3hyevx+yNaM+XiROBKQbYppnD3sT2CjYZ3woWj57vXsbDzKp5NBGoRsEtM+bkY9jNjZIGUmxnSnNlI42YdAE=\n\
+trusted comment: timestamp:1700000000\tfile:qiankui-update.json\n\
+7RnEd+2gJnSN7hXPteE8T6w/4zVZEWy6sJsdn26g1phO/wUqnqOevp9TVz1pHijYp4cbHQMZD9XANbucuCGmBA==\n";
+
+    const ARTIFACT: &[u8] = b"#!/bin/sh\nprintf 'qiankui 999.0.0\\n'\n";
+    const OLD_CLIENT: &[u8] = b"old client";
+
+    /// Serves `files` over HTTP on loopback until the test process ends.
+    fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> std::net::SocketAddr {
+        use std::io::{BufRead, BufReader};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = BufReader::new(stream.try_clone().unwrap()).lines();
+                let request = head.next().unwrap().unwrap();
+                while head.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                let path = request.split(' ').nth(1).unwrap();
+                let body = files.iter().find(|(name, _)| *name == path);
+                let (status, body) = match body {
+                    Some((_, body)) => ("200 OK", body.as_slice()),
+                    None => ("404 Not Found", &[][..]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                // A client that has read enough may hang up first.
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        address
+    }
+
+    /// The names in `directory`, sorted.
+    fn entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Updates an installed `qiankui` from a server with these three files, and returns
+    /// the result with what is installed afterwards.
+    #[cfg(unix)]
+    fn update_with(
+        manifest: &str,
+        signature: &str,
+        artifact: &[u8],
+        public_key: &str,
+    ) -> anyhow::Result<(anyhow::Result<UpdateStatus>, Vec<u8>)> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let server = serve_files(vec![
+            ("/qiankui-update.json", manifest.into()),
+            ("/qiankui-update.json.minisig", signature.into()),
+            ("/qiankui", artifact.into()),
+        ]);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        let directory = tempfile::tempdir()?;
+        let installed = directory.path().join("qiankui");
+        fs::write(&installed, OLD_CLIENT)?;
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+
+        let result = update_from(
+            Release {
+                manifest_url: "https://releases.test/qiankui-update.json",
+                public_key,
+                target: "test-target",
+                current: Version::new(0, 1, 0),
+            },
+            false,
+            |url, limit| {
+                assert_eq!(url.host_str(), Some("releases.test"));
+                let local = Url::parse(&format!("http://{server}{}", url.path()))?;
+                fetch_bytes(&agent, &local, limit)
+            },
+            || Ok(installed.clone()),
+        );
+        assert_eq!(entries(directory.path()), ["qiankui"], "a file was left");
+        Ok((result, fs::read(&installed)?))
+    }
+
+    /// Changes one character of the given line of a signature file.
+    fn alter_line(signature: &str, line: usize) -> String {
+        let mut lines: Vec<String> = signature.lines().map(str::to_owned).collect();
+        // Inside the signature bytes, past the algorithm and key identifier.
+        let replacement = if &lines[line][40..41] == "A" {
+            "B"
+        } else {
+            "A"
+        };
+        lines[line].replace_range(40..41, replacement);
+        lines.join("\n") + "\n"
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_correctly_signed_release_is_installed() -> anyhow::Result<()> {
+        let (result, installed) =
+            update_with(MANIFEST, MANIFEST_SIGNATURE, ARTIFACT, SIGNER_PUBLIC_KEY)?;
+        assert_eq!(
+            result?,
+            UpdateStatus::Updated {
+                previous: Version::new(0, 1, 0),
+                current: Version::new(999, 0, 0),
+            }
+        );
+        assert_eq!(installed, ARTIFACT);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anything_but_the_signed_release_is_rejected() -> anyhow::Result<()> {
+        // A real signature of the manifest, only in the old form.
+        PublicKey::decode(SIGNER_PUBLIC_KEY)?.verify(
+            MANIFEST.as_bytes(),
+            &Signature::decode(LEGACY_SIGNATURE)?,
+            true,
+        )?;
+        let retimed = MANIFEST_SIGNATURE.replace("timestamp:1700000000", "timestamp:1700000001");
+        assert_ne!(retimed, MANIFEST_SIGNATURE);
+        let corrupt = alter_line(MANIFEST_SIGNATURE, 1);
+        // The same size, so that only the hash can tell.
+        let mut other_artifact = ARTIFACT.to_vec();
+        let digit = other_artifact
+            .iter()
+            .rposition(|byte| *byte == b'0')
+            .unwrap();
+        other_artifact[digit] = b'1';
+
+        let good = (MANIFEST, MANIFEST_SIGNATURE, ARTIFACT, SIGNER_PUBLIC_KEY);
+        for (case, (manifest, signature, artifact, public_key), reason) in [
+            (
+                "corrupt signature",
+                (good.0, corrupt.as_str(), good.2, good.3),
+                "signature verification failed",
+            ),
+            (
+                "truncated signature",
+                (good.0, &good.1[..80], good.2, good.3),
+                "signature is malformed",
+            ),
+            (
+                "wrong public key",
+                (good.0, good.1, good.2, OTHER_PUBLIC_KEY),
+                "signature verification failed",
+            ),
+            (
+                "tampered trusted comment",
+                (good.0, retimed.as_str(), good.2, good.3),
+                "signature verification failed",
+            ),
+            (
+                "legacy signature",
+                (good.0, LEGACY_SIGNATURE, good.2, good.3),
+                "signature verification failed",
+            ),
+            (
+                "signature of another manifest",
+                (MANIFEST_LONG, good.1, good.2, good.3),
+                "signature verification failed",
+            ),
+            (
+                "one byte more than signed",
+                (MANIFEST_SHORT, SHORT_SIGNATURE, good.2, good.3),
+                // Cut off while downloading.
+                "larger than request limit",
+            ),
+            (
+                "one byte less than signed",
+                (MANIFEST_LONG, LONG_SIGNATURE, good.2, good.3),
+                "size differs",
+            ),
+            (
+                "other contents",
+                (good.0, good.1, other_artifact.as_slice(), good.3),
+                "SHA-256 differs",
+            ),
+        ] {
+            let (result, installed) = update_with(manifest, signature, artifact, public_key)?;
+            let error = format!("{:#}", result.expect_err(case));
+            assert!(error.contains(reason), "{case}: {error}");
+            assert_eq!(installed, OLD_CLIENT, "{case}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_installation_leaves_the_target_and_no_temporary_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let version = Version::new(999, 0, 0);
+        let temporary = tempfile::tempdir()?;
+        let installed = temporary.path().join("qiankui");
+        fs::write(&installed, OLD_CLIENT)?;
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+        // The right version, then a failure.
+        let failing = [ARTIFACT, b"exit 3\n"].concat();
+        let error = install_candidate(&installed, &failing, &version).unwrap_err();
+        assert!(error.to_string().contains("version check"), "{error:#}");
+        assert_eq!(fs::read(&installed)?, OLD_CLIENT);
+        assert_eq!(entries(temporary.path()), ["qiankui"]);
+
+        // A directory cannot be replaced by a file.
+        fs::remove_file(&installed)?;
+        fs::create_dir(&installed)?;
+        fs::write(installed.join("keep"), b"kept")?;
+        let error = install_candidate(&installed, ARTIFACT, &version).unwrap_err();
+        assert!(error.to_string().contains("could not replace"), "{error:#}");
+        assert_eq!(fs::read(installed.join("keep"))?, b"kept");
+        assert_eq!(entries(temporary.path()), ["qiankui"]);
         Ok(())
     }
 }

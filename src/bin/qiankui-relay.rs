@@ -128,6 +128,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .with_context(|| format!("could not listen on {}", args.listen))?;
 
     let local = listener.local_addr()?;
+    // Installed before the relay says that it listens: the default action of an
+    // unhandled SIGHUP ends the process.
+    let mut hangup = HangupSignal::new().context("could not install SIGHUP handler")?;
     if args.h2c {
         println!("Qiankui relay listening on {local} (plaintext HTTP/2, h2c)");
         if !local.ip().is_loopback() {
@@ -158,7 +161,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    let mut hangup = HangupSignal::new().context("could not install SIGHUP handler")?;
     let reload_config = config.clone();
     tokio::spawn(async move {
         loop {

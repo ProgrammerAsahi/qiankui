@@ -496,6 +496,67 @@ mod tests {
     }
 
     #[test]
+    fn the_charged_bytes_are_always_those_of_the_live_entries() {
+        let cache = DnsCache::new(4, DEFAULT_CACHE_BYTES);
+        let start = Instant::now();
+        // Recomputed from the keys and answers, not from the recorded costs.
+        let live = |cache: &DnsCache| -> usize {
+            let state = lock(&cache.state);
+            state
+                .entries
+                .entries
+                .iter()
+                .map(|(key, (entry, _))| entry_cost(key, &entry.answer))
+                .sum()
+        };
+        let check = |step: &str| {
+            assert_eq!(cache.bytes(), live(&cache), "{step}");
+        };
+        let insert = |name: &str, records: usize, ttl: u32| {
+            cache.insert_at(
+                key(name, DnsView::Proxy(0)),
+                answer(name, 0, &vec![([192, 0, 2, 1], ttl); records]),
+                start,
+            );
+        };
+
+        insert("zero.example", 1, 0);
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
+
+        insert("a.example", 1, 60);
+        let small = cache.bytes();
+        check("insert");
+        insert("a.example", 20, 60);
+        assert!(cache.bytes() > small);
+        check("replace with a larger answer");
+        insert("a.example", 1, 60);
+        assert_eq!(cache.bytes(), small);
+        check("replace with a smaller answer");
+        insert("a.example", 20, 0);
+        assert_eq!(cache.bytes(), small);
+        check("an answer that must not be cached replaces nothing");
+
+        insert("much-longer-name.example", 3, 10);
+        check("another entry");
+        assert!(
+            cache
+                .get_at(
+                    &key("much-longer-name.example", DnsView::Proxy(0)),
+                    after(start, 10)
+                )
+                .is_none()
+        );
+        assert_eq!(cache.bytes(), small);
+        check("expiry");
+
+        for index in 0..10 {
+            insert(&format!("e{index}.example"), 1 + index % 5, 60);
+            check("eviction by count");
+        }
+        assert_eq!(cache.len(), 4);
+    }
+
+    #[test]
     fn mapped_addresses_expire_and_are_bounded() {
         let map = DnsIpMap::new(2);
         let start = Instant::now();

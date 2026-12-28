@@ -51,6 +51,10 @@ const STEP: Duration = Duration::from_secs(30);
 const MIB: usize = 1024 * 1024;
 /// The relay's fixed TLS handshake and HTTP/1.1 header timeouts.
 const RELAY_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A relay dial deadline that outlasts [`STEP`], so that only giving up the dial can
+/// release its permits in time.
+#[cfg(target_os = "linux")]
+const ABANDONED_DIAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -819,6 +823,27 @@ async fn assert_new_client_succeeds(carrier: &impl StreamOpener, listener: &TcpL
     send(&mut server, &mut client, b"world").await;
 }
 
+/// Like [`assert_new_client_succeeds`], while the relay may still be releasing what an
+/// abandoned dial held.
+#[cfg(target_os = "linux")]
+async fn assert_new_client_is_admitted(carrier: &impl StreamOpener, listener: &TcpListener) {
+    let port = listener.local_addr().unwrap().port();
+    let mut client = timeout(STEP, async {
+        loop {
+            match carrier.open_tcp(target(port), &ctx()).await {
+                Ok(client) => break client,
+                Err(TransportError::RelayOverloaded) => tokio::task::yield_now().await,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .expect("the relay kept the permits of an abandoned dial");
+    let mut server = accept(listener).await;
+    send(&mut client, &mut server, b"hello").await;
+    send(&mut server, &mut client, b"world").await;
+}
+
 #[tokio::test]
 async fn c4_a_stalled_tls_handshake_is_dropped_at_its_deadline() {
     let pki = pki();
@@ -1137,7 +1162,7 @@ async fn c7_the_pending_dial_limit_rejects_and_recovers() {
         max_pending_dials: 1,
         ..limits()
     };
-    let dial_timeout = Duration::from_secs(5);
+    let dial_timeout = ABANDONED_DIAL_TIMEOUT;
     let policy = policy(&[port, stalled.port], true, dial_timeout);
     let relay = serve_relay(tls_config(&pki, policy, one_dial)).await;
     let transport = h2_transport(relay, &pki, DEFAULT_PATH);
@@ -1153,11 +1178,7 @@ async fn c7_the_pending_dial_limit_rejects_and_recovers() {
 
     pending.abort();
     let _ = pending.await;
-    {
-        let _clock = freeze_clock();
-        tokio::time::advance(dial_timeout + Duration::from_secs(1)).await;
-    }
-    assert_new_client_succeeds(&transport, &listener).await;
+    assert_new_client_is_admitted(&transport, &listener).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1171,7 +1192,7 @@ async fn c10_canceling_mid_dial_frees_the_client_slot_and_the_relay_permits() {
         max_pending_dials: 1,
         ..limits()
     };
-    let dial_timeout = Duration::from_secs(5);
+    let dial_timeout = ABANDONED_DIAL_TIMEOUT;
     let policy = policy(&[port, stalled.port], true, dial_timeout);
     let relay = serve_relay(tls_config(&pki, policy, one_at_a_time)).await;
     let transport = h2_transport(relay, &pki, DEFAULT_PATH);
@@ -1189,13 +1210,55 @@ async fn c10_canceling_mid_dial_frees_the_client_slot_and_the_relay_permits() {
     assert!(pending.await.unwrap_err().is_cancelled());
     assert_eq!(transport.sessions().await[0].active_streams, 0);
 
-    // The relay holds its permits no longer than its own dial deadline.
-    {
-        let _clock = freeze_clock();
-        tokio::time::advance(dial_timeout + Duration::from_secs(1)).await;
-    }
-    assert_new_client_succeeds(&transport, &listener).await;
+    // The relay gives up the dial with the client, long before its own deadline.
+    assert_new_client_is_admitted(&transport, &listener).await;
     assert_eq!(transport.sessions().await[0].epoch, epoch);
+}
+
+/// The HTTP/1.1 carrier has no stream to reset: closing the connection is how it
+/// gives up.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn c10_closing_an_http1_connect_mid_dial_frees_the_relay_permits() {
+    let pki = pki();
+    let (listener, port) = listen().await;
+    let (_probed, probe_port) = listen().await;
+    let stalled = stalled_target().await;
+    let one_dial = RelayLimits {
+        max_pending_dials: 1,
+        ..limits()
+    };
+    let policy = policy(
+        &[port, probe_port, stalled.port],
+        true,
+        ABANDONED_DIAL_TIMEOUT,
+    );
+    let relay = serve_relay(tls_config(&pki, policy, one_dial)).await;
+    let transport = Arc::new(h1_transport(relay, &pki));
+
+    let opener = transport.clone();
+    let stalled_port = stalled.port;
+    let pending = tokio::spawn(async move {
+        // A probe below may hold the only permit for a moment.
+        while matches!(
+            opener.open_tcp(target(stalled_port), &ctx()).await,
+            Err(TransportError::RelayOverloaded)
+        ) {}
+    });
+    // Refused probes show that the stalled dial is running.
+    timeout(STEP, async {
+        while !matches!(
+            transport.open_tcp(target(probe_port), &ctx()).await,
+            Err(TransportError::RelayOverloaded)
+        ) {}
+    })
+    .await
+    .unwrap();
+    assert!(!pending.is_finished());
+
+    pending.abort();
+    let _ = pending.await;
+    assert_new_client_is_admitted(transport.as_ref(), &listener).await;
 }
 
 // ---------------------------------------------------------------------------
