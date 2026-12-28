@@ -104,3 +104,46 @@ Immediately after accepting an authenticated v2 stream and executing the command
 - Relays authenticate against a set of named credentials (`id` + SHA-256 digest only; plaintext secrets are not retained in relay memory).
 - Multiple active credentials allow per-device revocation and zero-downtime key rotation with overlapping validity windows.
 - Operational logs MAY record non-sensitive credential IDs on authorization failures or connection limits, and MUST NEVER log raw tokens or destination hostnames.
+
+## 6. Compatibility Listener (VLESS over WebSocket)
+
+`qiankui-relay --compat-ws-listen` adds a listener for third-party clients. It is off by default, accepts only loopback addresses, and expects a reverse proxy to terminate TLS. It is separate from the v2 protocol above; the `qiankui` client does not use it.
+
+### 6.1 WebSocket
+
+- The upgrade is `GET <path> HTTP/1.1` (RFC 6455, version 13). The path must match exactly, without a query. Compression is not negotiated, and requests with `Sec-WebSocket-Protocol` (also used for early data) are refused.
+- Payloads of binary messages form one byte stream; message and frame boundaries carry no meaning. Fragmented messages and Ping are supported.
+- Client frames must be masked and at most 1 MiB long. The relay closes with `1002` on a protocol violation, `1003` on a text message, and `1009` on an oversized frame.
+
+### 6.2 VLESS version 0
+
+```text
+request:  00 | uuid[16] | addons_len (1B) | addons | cmd (1B) | port (2B BE) | atyp (1B) | addr | data
+response: 00 00 | data
+```
+
+- `atyp`: `01` IPv4 (4 bytes), `02` domain (1-byte length, then the name), `03` IPv6 (16 bytes).
+- `cmd = 01` (TCP): the destination is subject to the same egress policy and `--ports` list as native streams.
+- `cmd = 02` (UDP): only port 53. The stream then carries DNS messages with a 2-byte length prefix, as in section 3.3, and the queries go to the relay's resolver whatever address the client named.
+- Other UDP ports, `cmd = 03` (Mux) and a non-empty `flow` in the addons are refused. Other well-formed addon fields are ignored.
+- The response header `00 00` precedes the first downstream data, or the Close if there is none. A refused request never receives it.
+
+### 6.3 Behavior Toward Probes and Failures
+
+- Every request that is not a valid upgrade of the configured path gets the same `404 Not Found`.
+- The upgrade and the VLESS request share one 10-second deadline. On a wrong version or UUID, or a malformed request, the relay reads and discards input until that deadline and then closes with `1000`, so the moment of the close does not reveal how much it checked.
+- An authenticated request that is refused (unsupported command or flow, policy, limits, or a failed dial) is closed with `1000` at once.
+- Compatibility clients share the limits on connections, streams and dials with native clients. Their handshakes have separate slots (128), so they cannot starve native TLS handshakes.
+
+### 6.4 Closing
+
+WebSocket has no half-close. The relay maps the two as follows:
+
+| Event | Relay action |
+|---|---|
+| Target ends its data | Close `1000` |
+| Client sends Close `1000` (or without a code) | Delivers the upload, half-closes the target, and gives it up to 5 seconds to finish |
+| Client disconnects without Close, sends another code, or breaks the protocol | Resets the target connection |
+| An established target connection fails or is reset | Resets the client connection; never Close `1000` |
+
+On shutdown, unauthenticated connections are dropped at once and established streams get the same drain period as native ones.

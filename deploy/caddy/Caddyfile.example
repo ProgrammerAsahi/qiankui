@@ -12,6 +12,10 @@
 #      example: printf '/%s\n' "$(openssl rand -hex 16)"). If the relay runs with
 #      --auth-header, use that header in the matcher instead of Authorization.
 #   3. Put a real static site in /var/www/qiankui-site.
+#
+# Optional, for third-party clients (VLESS over WebSocket; see section 4.4 of the
+# deployment guide): uncomment the @compat block below and replace
+# /replace-with-compat-path with the path in the relay's --compat-ws-path-file.
 
 relay.example.com {
 	# Every line has to match, and the path exactly: /replace-with-random-path/anything
@@ -48,6 +52,42 @@ relay.example.com {
 			}
 		}
 	}
+
+	# Third-party clients, served only if the relay runs with --compat-ws-listen. A request
+	# that is not a WebSocket upgrade of the exact path falls through to the site.
+	#
+	# @compat {
+	# 	path /replace-with-compat-path
+	# 	method GET
+	# 	header_regexp up Upgrade `(?i)^websocket$`
+	# 	header_regexp conn Connection `(?i)(^|,)\s*upgrade\s*(,|$)`
+	# 	header Sec-WebSocket-Version 13
+	# 	header Sec-WebSocket-Key *
+	# 	header !Sec-WebSocket-Protocol
+	# }
+	# handle @compat {
+	# 	reverse_proxy 127.0.0.1:8444 {
+	# 		transport http {
+	# 			versions 1.1
+	# 		}
+	#
+	# 		# Without this, reloading Caddy cuts every open WebSocket at once.
+	# 		stream_close_delay 5m
+	#
+	# 		header_up -X-Forwarded-For
+	# 		header_up -X-Forwarded-Proto
+	# 		header_up -X-Forwarded-Host
+	# 		header_up -Via
+	#
+	# 		header_down -Server
+	# 		header_down -Via
+	#
+	# 		@rejected status 404
+	# 		handle_response @rejected {
+	# 			error 404
+	# 		}
+	# 	}
+	# }
 
 	handle {
 		root * /var/www/qiankui-site

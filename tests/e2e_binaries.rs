@@ -42,6 +42,9 @@ use tokio_rustls::{
 const TOKEN: &str = "e2e-canary-token-7Qm2x9LpZs4VbN8d";
 const WRONG_TOKEN: &str = "e2e-wrong-token-Kd83hJs02LqPz71m";
 const SECRET_PATH: &str = "/e2e-canary-path-9f3ac1d07b52";
+const COMPAT_PATH: &str = "/e2e-compat_canary.4b~7d19/ws-c02f";
+const PHONE_UUID: &str = "7d9f2c1a-44be-4f06-9a31-5ce8b0d6a2f4";
+const LAPTOP_UUID: &str = "e1b4a907-6c23-48d5-b7fa-09d2c5813e6b";
 /// Upper bound for any single step, generous enough for a loaded machine.
 const STEP: Duration = Duration::from_secs(20);
 /// The drain window of `qiankui-relay`, which has no command line flag for it.
@@ -220,6 +223,8 @@ fn binary(path: &str, directory: &Path) -> Command {
         "QIANKUI_CONFIG",
         "QIANKUI_STATUS_FILE",
         "QIANKUI_RELAY_PATH",
+        "QIANKUI_COMPAT_WS_PATH",
+        "QIANKUI_COMPAT_WS_UUID",
     ] {
         command.env_remove(variable);
     }
@@ -228,7 +233,16 @@ fn binary(path: &str, directory: &Path) -> Command {
 
 fn assert_no_secrets(shown: &str) {
     assert!(!shown.is_empty(), "nothing was captured to inspect");
-    for secret in [TOKEN, WRONG_TOKEN, &SECRET_PATH[1..]] {
+    for secret in [
+        TOKEN,
+        WRONG_TOKEN,
+        &SECRET_PATH[1..],
+        &COMPAT_PATH[1..],
+        // The part that survives percent-encoding.
+        "4b~7d19",
+        PHONE_UUID,
+        LAPTOP_UUID,
+    ] {
         assert!(!shown.contains(secret), "{secret:?} was printed:\n{shown}");
     }
 }
@@ -264,8 +278,12 @@ impl Ca {
     }
 
     fn leaf(&self) -> Leaf {
+        self.leaf_for("127.0.0.1")
+    }
+
+    fn leaf_for(&self, name: &str) -> Leaf {
         let key = KeyPair::generate().unwrap();
-        let certificate = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        let certificate = CertificateParams::new(vec![name.to_owned()])
             .unwrap()
             .signed_by(&key, &self.issuer)
             .unwrap();
@@ -1799,4 +1817,678 @@ async fn e8_sigterm_force_closes_after_the_drain_window() {
         .expect("the endless stream ends")
         .expect("no panic");
     assert!(ended.is_err(), "the endless stream was never cut");
+}
+
+// ---------------------------------------------------------------------------------------
+// The compatibility listener: a client of raw bytes
+// ---------------------------------------------------------------------------------------
+
+// Nothing here uses `qiankui::compat`: an encoding mistake there must not be mirrored.
+
+const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const WS_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+/// Writes both compatibility files, readable by the owner only.
+fn write_compat_files(sandbox: &Sandbox) {
+    use std::os::unix::fs::PermissionsExt;
+
+    sandbox.write("compat.path", &format!("{COMPAT_PATH}\n"));
+    sandbox.write(
+        "compat.toml",
+        &format!(
+            "[[clients]]\nid = \"iphone\"\nuuid = \"{PHONE_UUID}\"\n\
+             [[clients]]\nid = \"laptop\"\nuuid = \"{LAPTOP_UUID}\"\n"
+        ),
+    );
+    for file in ["compat.path", "compat.toml"] {
+        fs::set_permissions(sandbox.path(file), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+const COMPAT_ARGS: [&str; 6] = [
+    "--compat-ws-listen",
+    "127.0.0.1:0",
+    "--compat-ws-path-file",
+    "compat.path",
+    "--compat-ws-uuid-file",
+    "compat.toml",
+];
+
+fn uuid_bytes(text: &str) -> Vec<u8> {
+    let digits: String = text.chars().filter(|character| *character != '-').collect();
+    assert_eq!(digits.len(), 32, "not a UUID");
+    (0..16)
+        .map(|index| u8::from_str_radix(&digits[2 * index..2 * index + 2], 16).unwrap())
+        .collect()
+}
+
+fn upgrade_request(host: &str, path: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {WS_KEY}\r\n\r\n"
+    )
+}
+
+/// One masked client frame.
+fn ws_frame(first: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [0x1f, 0x2e, 0x3d, 0x4c];
+    let mut frame = vec![first];
+    if payload.len() < 126 {
+        frame.push(0x80 | payload.len() as u8);
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(a, b)| a ^ b));
+    frame
+}
+
+/// One unmasked server frame: its first byte and payload.
+async fn server_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, Vec<u8>)> {
+    let first = reader.read_u8().await?;
+    let length = match reader.read_u8().await? {
+        126 => usize::from(reader.read_u16().await?),
+        127 => usize::try_from(reader.read_u64().await?).unwrap(),
+        short => {
+            assert_eq!(short & 0x80, 0, "a server frame is masked");
+            usize::from(short)
+        }
+    };
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload).await?;
+    Ok((first, payload))
+}
+
+/// A VLESS stream over an upgraded connection.
+struct Vless<S> {
+    stream: S,
+    /// The two response bytes are still to come.
+    header_pending: bool,
+}
+
+/// Upgrades `stream` and asks for a TCP connection to `127.0.0.1:port`.
+async fn vless_open<S>(mut stream: S, host: &str, path: &str, uuid: &str, port: u16) -> Vless<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    timeout(STEP, async {
+        stream
+            .write_all(upgrade_request(host, path).as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        assert!(head.contains(WS_ACCEPT), "{head}");
+
+        let mut request = vec![0];
+        request.extend(uuid_bytes(uuid));
+        request.extend_from_slice(&[0, 1]);
+        request.extend_from_slice(&port.to_be_bytes());
+        request.extend_from_slice(&[1, 127, 0, 0, 1]);
+        stream.write_all(&ws_frame(0x82, &request)).await.unwrap();
+        stream.flush().await.unwrap();
+    })
+    .await
+    .expect("upgrade in time");
+    Vless {
+        stream,
+        header_pending: true,
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Vless<S> {
+    /// Sends `data` while reading it back from an echo target, and compares.
+    async fn exchange(&mut self, data: &[u8]) {
+        let header = if self.header_pending { 2 } else { 0 };
+        let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
+        let send = async {
+            for chunk in data.chunks(16 * 1024) {
+                writer.write_all(&ws_frame(0x82, chunk)).await.unwrap();
+            }
+            writer.flush().await.unwrap();
+        };
+        let receive = async {
+            let mut received = Vec::new();
+            while received.len() < header + data.len() {
+                let (first, payload) = server_frame(&mut reader).await.unwrap();
+                assert_eq!(first, 0x82, "after {} bytes", received.len());
+                received.extend(payload);
+            }
+            received
+        };
+        let ((), received) = timeout(STEP, async { tokio::join!(send, receive) })
+            .await
+            .expect("an echo in time");
+        assert_eq!(&received[..header], &[0, 0][..header]);
+        assert!(received[header..] == *data, "the echoed bytes differ");
+        self.header_pending = false;
+    }
+
+    /// Closes with Close 1000 and expects the same back, with no data before it.
+    async fn finish(mut self) {
+        timeout(STEP, async {
+            self.stream
+                .write_all(&ws_frame(0x88, &1000_u16.to_be_bytes()))
+                .await
+                .unwrap();
+            self.stream.flush().await.unwrap();
+            let answer = server_frame(&mut self.stream).await.unwrap();
+            assert_eq!(answer, (0x88, 1000_u16.to_be_bytes().to_vec()));
+        })
+        .await
+        .expect("a Close in time");
+    }
+}
+
+/// A TLS front door for both listeners, as Caddy would be: HTTP/2 goes to the native
+/// relay, anything else to the compatibility listener.
+async fn compat_front_door(leaf: &Leaf, native: SocketAddr, compat: SocketAddr) -> SocketAddr {
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.cert_der.clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der.clone())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    bridge(stream, if h2 { native } else { compat }, Arc::default()).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+// ---------------------------------------------------------------------------------------
+// E9: native and compatibility clients behind one TLS front door
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e9_front_door_serves_native_and_compat_clients_at_once() {
+    let sandbox = Sandbox::new();
+    write_compat_files(&sandbox);
+    let echo = Echo::start().await;
+    let mut relay = start_relay(&sandbox, Mode::H2c, &[echo.port], &COMPAT_ARGS).await;
+    let compat = relay.process.address_after("Compat listener on ").await;
+    let front = compat_front_door(&sandbox.leaf, relay.address, compat).await;
+    let config = [good_relay("relay", front), group("relay", &["relay"])].concat();
+    let mut client = start_client(&sandbox, &config, &["relay"], None).await;
+    let ca = &sandbox.ca;
+
+    let native = round_trip(client.socks("relay"), echo.port, 91, 1 << 20);
+    let third_party = async {
+        let tls = tls_connect(ca, front, &["http/1.1"]).await.unwrap();
+        let mut tunnel = vless_open(tls, "127.0.0.1", COMPAT_PATH, PHONE_UUID, echo.port).await;
+        tunnel.exchange(&payload(92, 1 << 20)).await;
+        tunnel.finish().await;
+    };
+    tokio::join!(native, third_party);
+    assert_eq!(echo.accepted(), 2);
+
+    let probe = |request: String| async move {
+        let tls = tls_connect(ca, front, &["http/1.1"]).await.unwrap();
+        String::from_utf8(raw_exchange(tls, request.as_bytes(), false).await).unwrap()
+    };
+    let good = upgrade_request("127.0.0.1", COMPAT_PATH);
+    let ordinary = probe("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_owned()).await;
+    assert!(
+        ordinary.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{ordinary}"
+    );
+    assert!(ordinary.ends_with("</html>\n"), "{ordinary}");
+    for (name, request) in [
+        ("bad path", upgrade_request("127.0.0.1", "/e2e-other-path")),
+        ("native path", upgrade_request("127.0.0.1", SECRET_PATH)),
+        (
+            "missing upgrade",
+            good.replace("Upgrade: websocket\r\n", ""),
+        ),
+        ("wrong method", good.replace("GET ", "POST ")),
+        ("bad key", good.replace(WS_KEY, "dG9vIHNob3J0")),
+    ] {
+        assert_eq!(probe(request).await, ordinary, "{name}");
+    }
+    // The control: the request those were derived from is upgraded.
+    let tls = tls_connect(ca, front, &["http/1.1"]).await.unwrap();
+    let reply = raw_exchange(tls, good.as_bytes(), true).await;
+    assert!(reply.starts_with(b"HTTP/1.1 101 "), "{reply:?}");
+    assert_eq!(echo.accepted(), 2, "a probe reached the target");
+
+    let relay_output = relay.process.stop();
+    assert!(relay_output.contains("Compat path: from --compat-ws-path-file"));
+    assert!(relay_output.contains("Compat client(s): iphone,laptop"));
+    assert_no_secrets(&relay_output);
+    assert_no_secrets(&client.process.stop());
+}
+
+// ---------------------------------------------------------------------------------------
+// E10: SIGTERM drains both listeners
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e10_sigterm_finishes_native_and_compat_transfers() {
+    let sandbox = Sandbox::new();
+    write_compat_files(&sandbox);
+    let echo = Echo::start().await;
+    let mut relay = start_relay(&sandbox, Mode::Tls, &[echo.port], &COMPAT_ARGS).await;
+    let compat = relay.process.address_after("Compat listener on ").await;
+    let config = [
+        good_relay("relay", relay.address),
+        group("relay", &["relay"]),
+    ]
+    .concat();
+    let client = start_client(&sandbox, &config, &["relay"], None).await;
+
+    let data = payload(10, 3 << 20);
+    let (before, after) = data.split_at(1 << 20);
+    let mut native = socks(client.socks("relay"), "127.0.0.1", echo.port)
+        .await
+        .unwrap();
+    let tcp = TcpStream::connect(compat).await.unwrap();
+    let mut third_party = vless_open(tcp, "127.0.0.1", COMPAT_PATH, PHONE_UUID, echo.port).await;
+    tokio::join!(
+        async { exchange(&mut native, before).await.unwrap() },
+        third_party.exchange(before),
+    );
+    let mut unauthenticated = TcpStream::connect(compat).await.unwrap();
+    unauthenticated
+        .write_all(b"GET /half a request")
+        .await
+        .unwrap();
+
+    // The signal lands while both transfers are under way.
+    let signalled = Instant::now();
+    tokio::join!(
+        async { exchange(&mut native, after).await.unwrap() },
+        third_party.exchange(after),
+        async {
+            relay.process.signal("-TERM");
+            relay.process.wait_for("draining connections", 1).await;
+        },
+    );
+    wait_refused(relay.address).await;
+    wait_refused(compat).await;
+    // Dropped at once: it has nothing to drain.
+    let mut rest = Vec::new();
+    let _ = timeout(
+        Duration::from_secs(3),
+        unauthenticated.read_to_end(&mut rest),
+    )
+    .await
+    .expect("an unauthenticated connection was drained");
+    assert!(rest.is_empty());
+
+    assert!(relay.process.is_running(), "exited with streams in flight");
+    tokio::join!(
+        async { exchange(&mut native, before).await.unwrap() },
+        third_party.exchange(before),
+    );
+    finish(native).await;
+    assert!(
+        relay.process.is_running(),
+        "exited with a compat stream open"
+    );
+    third_party.finish().await;
+
+    let status = relay.process.wait_exit().await;
+    let elapsed = signalled.elapsed();
+    assert_eq!(status.code(), Some(0), "{}", relay.process.output());
+    assert!(
+        elapsed < RELAY_DRAIN - Duration::from_millis(500),
+        "waited out the drain window instead of finishing: {elapsed:?}"
+    );
+    assert!(relay.process.output().contains("Qiankui relay stopped."));
+    assert_no_secrets(&relay.process.output());
+}
+
+// ---------------------------------------------------------------------------------------
+// E11: what `export-vless` prints is what connects
+// ---------------------------------------------------------------------------------------
+
+/// The parts of a `vless://` URI that a client needs.
+struct ShareUri {
+    uuid: String,
+    host: String,
+    port: u16,
+    query: BTreeMap<String, String>,
+    label: String,
+}
+
+fn percent_decode(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte == b'%' {
+            let digits = std::str::from_utf8(&after[..2]).unwrap();
+            bytes.push(u8::from_str_radix(digits, 16).unwrap());
+            rest = &after[2..];
+        } else {
+            bytes.push(byte);
+            rest = after;
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+impl ShareUri {
+    fn parse(line: &str) -> Self {
+        let rest = line.strip_prefix("vless://").expect("a VLESS URI");
+        let (uuid, rest) = rest.split_once('@').unwrap();
+        let (authority, rest) = rest.split_once('?').unwrap();
+        let (query, label) = rest.split_once('#').unwrap();
+        let (host, port) = authority.rsplit_once(':').unwrap();
+        Self {
+            uuid: uuid.to_owned(),
+            host: host.to_owned(),
+            port: port.parse().unwrap(),
+            query: query
+                .split('&')
+                .map(|pair| pair.split_once('=').unwrap())
+                .map(|(name, value)| (name.to_owned(), percent_decode(value)))
+                .collect(),
+            label: percent_decode(label),
+        }
+    }
+
+    /// Connects as the URI says, and nothing else: TCP, TLS, upgrade, VLESS.
+    async fn connect(&self, ca: &Ca, port: u16) -> Vless<TlsStream<TcpStream>> {
+        assert_eq!(self.query["encryption"], "none");
+        assert_eq!(self.query["security"], "tls");
+        assert_eq!(self.query["type"], "ws");
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der.clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .unwrap();
+        let name = ServerName::try_from(self.query["sni"].clone()).unwrap();
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        vless_open(
+            tls,
+            &self.query["host"],
+            &self.query["path"],
+            &self.uuid,
+            port,
+        )
+        .await
+    }
+}
+
+/// Runs `qiankui-relay export-vless`, returning its status, stdout and stderr.
+async fn export_vless(
+    sandbox: &Sandbox,
+    arguments: &[&str],
+    environment: &[(&str, String)],
+) -> (ExitStatus, String, String) {
+    let mut command = binary(
+        env!("CARGO_BIN_EXE_qiankui-relay"),
+        sandbox.directory.path(),
+    );
+    command.arg("export-vless").args(arguments);
+    command.envs(environment.iter().map(|(name, value)| (name, value)));
+    let mut process = Proc::spawn("qiankui-relay export-vless", command);
+    let status = process.wait_exit().await;
+    (status, text(&process.stdout), text(&process.stderr))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e11_the_exported_uri_connects_and_secrets_stay_out_of_sight() {
+    let sandbox = Sandbox::new();
+    write_compat_files(&sandbox);
+    let echo = Echo::start().await;
+    let mut relay = start_relay(&sandbox, Mode::H2c, &[echo.port], &COMPAT_ARGS).await;
+    let compat = relay.process.address_after("Compat listener on ").await;
+    // A share URI names a domain, so the front door's certificate is for one.
+    let leaf = sandbox.ca.leaf_for("localhost");
+    let front = compat_front_door(&leaf, relay.address, compat).await;
+
+    let port = front.port().to_string();
+    let files = [
+        "--compat-ws-path-file",
+        "compat.path",
+        "--compat-ws-uuid-file",
+        "compat.toml",
+    ];
+    let base = [&["--host", "localhost", "--port", &port][..], &files].concat();
+    let (status, stdout, stderr) = export_vless(&sandbox, &base, &[]).await;
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    let uris: Vec<_> = stdout.lines().map(ShareUri::parse).collect();
+    assert_eq!(uris.len(), 2, "{} lines", uris.len());
+    for (uri, (uuid, label)) in uris.iter().zip([
+        (PHONE_UUID, "qiankui-iphone"),
+        (LAPTOP_UUID, "qiankui-laptop"),
+    ]) {
+        assert!(uri.uuid == uuid && uri.label == label, "{}", uri.label);
+        assert_eq!((uri.host.as_str(), uri.port), ("localhost", front.port()));
+        assert_eq!(uri.query["fp"], "chrome");
+        assert!(uri.query["path"] == COMPAT_PATH);
+        let mut tunnel = uri.connect(&sandbox.ca, echo.port).await;
+        tunnel.exchange(&payload(11, 256 * 1024)).await;
+        tunnel.finish().await;
+    }
+    assert_eq!(echo.accepted(), 2);
+
+    let only = [&base[..], &["--id", "laptop", "--fingerprint", "none"]].concat();
+    let (status, stdout, _) = export_vless(&sandbox, &only, &[]).await;
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(stdout.lines().count(), 1);
+    let uri = ShareUri::parse(stdout.trim_end());
+    assert!(uri.uuid == LAPTOP_UUID && !uri.query.contains_key("fp"));
+
+    // The variables work too, line endings and all.
+    let environment = [
+        ("QIANKUI_COMPAT_WS_PATH", format!("{COMPAT_PATH}\r\n")),
+        ("QIANKUI_COMPAT_WS_UUID", format!("{PHONE_UUID}\n")),
+    ];
+    let (status, stdout, stderr) =
+        export_vless(&sandbox, &["--host", "relay.example.com"], &environment).await;
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    let uri = ShareUri::parse(stdout.trim_end());
+    assert!(uri.uuid == PHONE_UUID && uri.query["path"] == COMPAT_PATH);
+    assert_eq!((uri.port, uri.label.as_str()), (443, "qiankui-default"));
+
+    for (wrong, reason) in [
+        ([&base[..], &["--id", PHONE_UUID]].concat(), "no client"),
+        (
+            [&["--host", "127.0.0.1"][..], &files].concat(),
+            "domain name",
+        ),
+        (vec!["--host", "localhost"], "--compat-ws-path-file"),
+    ] {
+        let (status, stdout, stderr) = export_vless(&sandbox, &wrong, &[]).await;
+        assert_eq!(status.code(), Some(1), "{reason}");
+        assert_eq!(stdout, "", "{reason}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_no_secrets(&stderr);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let command_line = fs::read(format!("/proc/{}/cmdline", relay.process.child.id())).unwrap();
+        let command_line = String::from_utf8_lossy(&command_line).replace('\0', " ");
+        assert!(command_line.contains("--compat-ws-uuid-file compat.toml"));
+        assert_no_secrets(&command_line);
+    }
+    assert!(relay.process.is_running());
+    assert_no_secrets(&relay.process.stop());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compat_startup_is_validated_and_never_prints_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    write_compat_files(&sandbox);
+    let relay = |extra: &[&str], environment: &[(&str, String)]| {
+        let mut command = binary(
+            env!("CARGO_BIN_EXE_qiankui-relay"),
+            sandbox.directory.path(),
+        );
+        command
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--h2c",
+                "--path-file",
+                "relay.path",
+            ])
+            .args(extra)
+            .env("QIANKUI_TOKEN", TOKEN);
+        command.envs(environment.iter().map(|(name, value)| (name, value)));
+        command
+    };
+    let listen = ["--compat-ws-listen", "127.0.0.1:0"];
+    let path = ("QIANKUI_COMPAT_WS_PATH", format!("{COMPAT_PATH}\n"));
+    let uuid = ("QIANKUI_COMPAT_WS_UUID", format!("{PHONE_UUID}\r\n"));
+    let native_path = ("QIANKUI_COMPAT_WS_PATH", SECRET_PATH.to_owned());
+    let not_a_uuid = ("QIANKUI_COMPAT_WS_UUID", PHONE_UUID[1..].to_owned());
+
+    for (arguments, environment, reason) in [
+        (
+            &listen[..],
+            vec![path.clone()],
+            "--compat-ws-uuid-file or QIANKUI_COMPAT_WS_UUID",
+        ),
+        (
+            &listen[..],
+            vec![uuid.clone()],
+            "--compat-ws-path-file or QIANKUI_COMPAT_WS_PATH",
+        ),
+        (
+            &["--compat-ws-listen", "0.0.0.0:0"][..],
+            vec![path.clone(), uuid.clone()],
+            "loopback",
+        ),
+        (&listen[..], vec![native_path, uuid.clone()], "must differ"),
+        (&listen[..], vec![path.clone(), not_a_uuid], "UUID"),
+    ] {
+        let mut process = Proc::spawn("qiankui-relay", relay(arguments, &environment));
+        let status = process.wait_exit().await;
+        let output = process.output();
+        assert_eq!(status.code(), Some(1), "{reason}: {output}");
+        assert!(output.contains(reason), "{reason}: {output}");
+        assert!(!output.contains("listening on "), "{output}");
+        assert_no_secrets(&output);
+    }
+
+    // From the variables, the compatibility listener works.
+    let echo = Echo::start().await;
+    let ports = echo.port.to_string();
+    let arguments = [&listen[..], &["--allow-private", "--ports", &ports]].concat();
+    let mut process = Proc::spawn("qiankui-relay", relay(&arguments, &[path, uuid]));
+    let compat = process.address_after("Compat listener on ").await;
+    process.wait_for("Allowed destination ports", 1).await;
+    let tcp = TcpStream::connect(compat).await.unwrap();
+    let mut tunnel = vless_open(tcp, "localhost", COMPAT_PATH, PHONE_UUID, echo.port).await;
+    tunnel.exchange(b"from the environment").await;
+    tunnel.finish().await;
+    let output = process.stop();
+    assert!(output.contains("Compat path: from QIANKUI_COMPAT_WS_PATH"));
+    assert!(output.contains("Compat client(s): default (from QIANKUI_COMPAT_WS_UUID)"));
+    assert!(!output.contains("accessible by other users"), "{output}");
+    assert_eq!(output.matches("listening on ").count(), 1, "{output}");
+    assert_no_secrets(&output);
+
+    // Files that others can read are reported, without their contents.
+    for file in ["compat.path", "compat.toml"] {
+        fs::set_permissions(sandbox.path(file), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut process = Proc::spawn("qiankui-relay", relay(&COMPAT_ARGS, &[]));
+    process.wait_for("Allowed destination ports", 1).await;
+    let output = process.stop();
+    assert_eq!(
+        output.matches("accessible by other users").count(),
+        2,
+        "{output}"
+    );
+    assert_no_secrets(&output);
+}
+
+// ---------------------------------------------------------------------------------------
+// Interoperability with a real Xray client (optional)
+// ---------------------------------------------------------------------------------------
+
+/// Not part of the normal run. With an Xray-core executable:
+///
+/// ```sh
+/// XRAY_BIN=/path/to/xray cargo test --test e2e_binaries -- --ignored interop
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs an Xray-core executable in XRAY_BIN"]
+async fn interop_a_real_xray_client_transfers_data() {
+    let Some(xray) = std::env::var_os("XRAY_BIN") else {
+        eprintln!("skipped: XRAY_BIN is not set");
+        return;
+    };
+    let sandbox = Sandbox::new();
+    write_compat_files(&sandbox);
+    let echo = Echo::start().await;
+    let mut relay = start_relay(&sandbox, Mode::H2c, &[echo.port], &COMPAT_ARGS).await;
+    let compat = relay.process.address_after("Compat listener on ").await;
+    let leaf = sandbox.ca.leaf_for("localhost");
+    let front = compat_front_door(&leaf, relay.address, compat).await;
+    let socks_address = {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        free.local_addr().unwrap()
+    };
+    sandbox.write(
+        "xray.json",
+        &format!(
+            r#"{{
+  "log": {{"loglevel": "warning"}},
+  "inbounds": [{{"listen": "127.0.0.1", "port": {socks}, "protocol": "socks"}}],
+  "outbounds": [{{
+    "protocol": "vless",
+    "settings": {{"vnext": [{{"address": "127.0.0.1", "port": {port},
+      "users": [{{"id": "{PHONE_UUID}", "encryption": "none"}}]}}]}},
+    "streamSettings": {{
+      "network": "ws",
+      "security": "tls",
+      "tlsSettings": {{"serverName": "localhost", "disableSystemRoot": true,
+        "certificates": [{{"usage": "verify", "certificateFile": "ca.pem"}}]}},
+      "wsSettings": {{"path": "{COMPAT_PATH}", "host": "localhost"}}
+    }}
+  }}]
+}}"#,
+            socks = socks_address.port(),
+            port = front.port(),
+        ),
+    );
+    let mut command = binary(xray.to_str().unwrap(), sandbox.directory.path());
+    command.args(["run", "-c", "xray.json"]);
+    let _xray = Proc::spawn("xray", command);
+    let started = Instant::now();
+    while TcpStream::connect(socks_address).await.is_err() {
+        assert!(started.elapsed() < STEP, "xray never listened");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut stream = socks(socks_address, "127.0.0.1", echo.port).await.unwrap();
+    exchange(&mut stream, &payload(12, 4 << 20)).await.unwrap();
+    assert_eq!(echo.accepted(), 1);
 }

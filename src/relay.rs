@@ -4,6 +4,13 @@
 //! anything else the v1 `CONNECT` handler), so v0.1 clients keep working. In `h2c`
 //! mode the relay speaks plaintext HTTP/2 with prior knowledge for a local reverse
 //! proxy (such as Caddy) that terminates public TLS.
+//!
+//! An optional second listener (`compat`) serves third-party VLESS-over-WebSocket
+//! clients under the same policy and admission limits.
+
+mod compat;
+
+pub use compat::{CompatRelayConfig, serve_compat, serve_compat_with_shutdown};
 
 use std::{
     collections::HashMap,
@@ -681,7 +688,10 @@ async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayCo
 /// Up to [`MAX_DNS_QUERIES_PER_STREAM`] queries are forwarded concurrently; responses
 /// are written back as they complete and may arrive out of order (DNS message IDs
 /// correlate them).
-async fn relay_dns(tunnel: H2TunnelStream, config: &RelayConfig) {
+async fn relay_dns<S>(tunnel: S, config: &RelayConfig)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut reader, writer) = tokio::io::split(tunnel);
     let writer = Arc::new(Mutex::new(writer));
     let slots = Arc::new(Semaphore::new(MAX_DNS_QUERIES_PER_STREAM));

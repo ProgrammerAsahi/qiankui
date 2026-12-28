@@ -113,6 +113,71 @@ Notes:
 - `--dns-upstream` sets the resolver for the clients' DNS queries; see [DNS queries of the clients](#dns-queries-of-the-clients).
 - With Caddy in front, certificate renewal is handled by Caddy. There is nothing for the relay to reload.
 
+### 4.4 Third-party clients (VLESS over WebSocket)
+
+Optionally, the relay can also serve phone and desktop apps that speak VLESS over WebSocket, on a second listener behind the same Caddy and domain. It is off unless `--compat-ws-listen` is given. The listener speaks plaintext HTTP/1.1, so the relay accepts only a loopback address for it. So far it has been tested only with the repository's own test client, not with any third-party app, so check yours before relying on it.
+
+It needs a secret path and a client UUID. Both are read from a file or from an environment variable, never from the command line:
+
+| Secret | File | Environment variable |
+|---|---|---|
+| Request path | `--compat-ws-path-file` | `QIANKUI_COMPAT_WS_PATH` |
+| Client UUID | `--compat-ws-uuid-file` | `QIANKUI_COMPAT_WS_UUID` |
+
+A file takes precedence over the variable. The path must start with `/`, may contain only letters, digits, `/`, `_`, `.`, `~` and `-`, and must differ from the native path.
+
+```sh
+sudo install -m 0600 -o qiankui -g qiankui /dev/null /etc/qiankui/compat-path
+sudo install -m 0600 -o qiankui -g qiankui /dev/null /etc/qiankui/compat-uuid
+printf '/%s\n' "$(openssl rand -hex 16)" | sudo tee /etc/qiankui/compat-path >/dev/null
+cat /proc/sys/kernel/random/uuid | sudo tee /etc/qiankui/compat-uuid >/dev/null
+```
+
+The variable holds one UUID, for a client named `default`. The UUID file holds either one UUID, or one entry per device so that each can be revoked on its own:
+
+```toml
+[[clients]]
+id = "phone"
+uuid = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+[[clients]]
+id = "tablet"
+uuid = "yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy"
+```
+
+Add the listener with `sudo systemctl edit qiankui-relay`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/qiankui-relay --h2c --listen 127.0.0.1:8443 --credentials-file /etc/qiankui/credentials.toml --ports 80,443,587,993,5223,5228 --compat-ws-listen 127.0.0.1:8444 --compat-ws-path-file /etc/qiankui/compat-path --compat-ws-uuid-file /etc/qiankui/compat-uuid
+```
+
+Then uncomment the `@compat` block in `/etc/caddy/Caddyfile`, replace `/replace-with-compat-path` with the content of `/etc/qiankui/compat-path`, and restart both:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart qiankui-relay
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+```
+
+The relay logs `Compat listener on 127.0.0.1:8444`, where the secrets came from, and the client ids, but never a path or a UUID. These secrets are read at startup only and SIGHUP does not reload them, so restart the relay after changing them.
+
+**Destination ports.** `--ports` applies to both listeners. Its default, `80,443`, suits browsing, but an app that sends all of a phone's traffic through the relay usually needs more, for example `587` and `993` for mail and `5223` and `5228` for push notifications.
+
+**Import a client.** `export-vless` prints one `vless://` URI per client. It works offline and needs the public domain name of the relay (not an IP address):
+
+```sh
+sudo qiankui-relay export-vless --host relay.example.com \
+  --compat-ws-path-file /etc/qiankui/compat-path \
+  --compat-ws-uuid-file /etc/qiankui/compat-uuid
+```
+
+`--id <client-id>` selects one client, `--port` changes the port (default 443), and `--fingerprint none` leaves the TLS fingerprint to the app (default `chrome`). **The URI contains both secrets.** To scan it with a phone, pipe one URI into `qrencode -t ansiutf8` instead of pasting it into a chat or a web page.
+
+In the app, leave multiplexing (Mux), XTLS flow and WebSocket early data (`?ed=`) off; the relay accepts none of them. TCP and DNS (UDP port 53, answered by the `--dns-upstream` resolver) work; other UDP, including QUIC, is refused. The [protocol specification](PROTOCOL.md#6-compatibility-listener-vless-over-websocket) describes the exact behavior.
+
 ## 5. Enable BBR on the VPS
 
 BBR congestion control usually improves throughput and latency for long-distance tunnels. Enable it with `fq` queueing on the relay host:
@@ -363,6 +428,7 @@ or set `QIANKUI_STATUS_FILE` and run `qiankui status`.
 - Bearer tokens are at least 16 bytes (ideally 32 random bytes) and never stored in Git, shell history, or CLI arguments.
 - The credentials file is mode `0600`, owned by the service user, and old credentials are removed after rotation.
 - With Caddy, `--h2c` is bound to loopback only, and the secret path is identical in the Caddyfile and `/etc/qiankui/relay.env`.
+- If third-party clients are enabled: the compatibility path and UUID files are mode `0600`, and no exported `vless://` URI is kept in chats, tickets or shell history.
 - Standalone TLS mode: `--h2-only` is set if no client uses `h1-connect`.
 - The local SOCKS5 listener binds only to loopback (`127.0.0.1`), or on a gateway can be reached only from the LAN. It has no authentication.
 - The relay certificate matches its domain and the client does not use `--insecure`.

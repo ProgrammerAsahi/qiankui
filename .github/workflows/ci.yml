@@ -54,6 +54,22 @@ jobs:
           fi
       - name: Build release binaries
         run: cargo build --release --locked
+      - name: Check that the router client carries no compatibility code
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The RFC 6455 GUID is present in any binary that can accept a WebSocket.
+          guid=258EAFA5-E914-47DA-95CA-C5AB0DC85B11
+          relay=target/release/qiankui-relay
+          router=target/x86_64-unknown-linux-musl/release/qiankui
+          test -f "$relay"
+          test -f "$router"
+          # Positive control: without it, the next check could pass for the wrong reason.
+          grep -aq "$guid" "$relay"
+          if grep -aq "$guid" "$router"; then
+            echo "the router client contains the WebSocket compatibility code" >&2
+            exit 1
+          fi
       - name: Check deployment script syntax
         run: |
           for f in deploy/azure/*.sh; do bash -n "$f"; done
@@ -144,6 +160,11 @@ jobs:
           grep -q 'ARM aarch64' <<<"$description"
           grep -Eq 'statically linked|static-pie linked' <<<"$description"
           "$binary" --version
+          # No WebSocket compatibility code (see the positive control in the rust job).
+          if grep -aq 258EAFA5-E914-47DA-95CA-C5AB0DC85B11 "$binary"; then
+            echo "the router client contains the WebSocket compatibility code" >&2
+            exit 1
+          fi
           size="$(stat -c '%s' "$binary")"
           limit=$((10 * 1024 * 1024))
           printf 'Router binary size: %s bytes (limit %s)\n' "$size" "$limit"

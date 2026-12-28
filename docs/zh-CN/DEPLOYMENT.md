@@ -113,6 +113,71 @@ sudo systemctl status qiankui-relay caddy
 - `--dns-upstream` 指定为客户端 DNS 查询服务的解析器，见[客户端的 DNS 查询](#客户端的-dns-查询)。
 - 前置 Caddy 后，证书续期由 Caddy 负责，中继无需重新加载任何内容。
 
+### 4.4 第三方客户端（VLESS over WebSocket）
+
+中继可以另开一个监听，经同一个 Caddy 和域名，服务使用 VLESS over WebSocket 的手机与桌面应用。不传 `--compat-ws-listen` 时该功能完全关闭。这个监听使用明文 HTTP/1.1，因此中继只接受回环地址。目前只用仓库自带的测试客户端测过，尚未用任何第三方应用验证，依赖它之前请先实测你的应用。
+
+它需要一个秘密路径和一个客户端 UUID。两者只能从文件或环境变量读取，不能从命令行传入：
+
+| 秘密 | 文件 | 环境变量 |
+|---|---|---|
+| 请求路径 | `--compat-ws-path-file` | `QIANKUI_COMPAT_WS_PATH` |
+| 客户端 UUID | `--compat-ws-uuid-file` | `QIANKUI_COMPAT_WS_UUID` |
+
+同时给出时文件优先。路径必须以 `/` 开头，只能包含字母、数字、`/`、`_`、`.`、`~` 和 `-`，并且不能与原生路径相同。
+
+```sh
+sudo install -m 0600 -o qiankui -g qiankui /dev/null /etc/qiankui/compat-path
+sudo install -m 0600 -o qiankui -g qiankui /dev/null /etc/qiankui/compat-uuid
+printf '/%s\n' "$(openssl rand -hex 16)" | sudo tee /etc/qiankui/compat-path >/dev/null
+cat /proc/sys/kernel/random/uuid | sudo tee /etc/qiankui/compat-uuid >/dev/null
+```
+
+环境变量只放一个 UUID，对应名为 `default` 的客户端。UUID 文件可以只放一个 UUID，也可以每台设备一条，便于单独吊销：
+
+```toml
+[[clients]]
+id = "phone"
+uuid = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+[[clients]]
+id = "tablet"
+uuid = "yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy"
+```
+
+用 `sudo systemctl edit qiankui-relay` 加上监听：
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/qiankui-relay --h2c --listen 127.0.0.1:8443 --credentials-file /etc/qiankui/credentials.toml --ports 80,443,587,993,5223,5228 --compat-ws-listen 127.0.0.1:8444 --compat-ws-path-file /etc/qiankui/compat-path --compat-ws-uuid-file /etc/qiankui/compat-uuid
+```
+
+然后取消 `/etc/caddy/Caddyfile` 中 `@compat` 段的注释，把 `/replace-with-compat-path` 换成 `/etc/qiankui/compat-path` 的内容，再让两个服务生效：
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart qiankui-relay
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+```
+
+中继日志会记录 `Compat listener on 127.0.0.1:8444`、秘密的来源和客户端 id，但不会记录路径或 UUID。这两项秘密只在启动时读取，SIGHUP 不会重新加载，修改后需重启中继。
+
+**目标端口。** `--ports` 同时作用于两个监听。默认值 `80,443` 够网页浏览用，但让应用代理手机全部流量时通常还要放行其他端口，例如邮件的 `587`、`993`，推送通知的 `5223`、`5228`。
+
+**导入客户端。** `export-vless` 为每个客户端打印一行 `vless://` URI。它完全离线运行，需要中继的公网域名（不能是 IP 地址）：
+
+```sh
+sudo qiankui-relay export-vless --host relay.example.com \
+  --compat-ws-path-file /etc/qiankui/compat-path \
+  --compat-ws-uuid-file /etc/qiankui/compat-uuid
+```
+
+`--id <客户端 id>` 只导出一个客户端，`--port` 修改端口（默认 443），`--fingerprint none` 让应用自行决定 TLS 指纹（默认 `chrome`）。**URI 里包含上述两项秘密。** 要用手机扫码时，把单条 URI 通过管道交给 `qrencode -t ansiutf8`，不要粘贴到聊天软件或网页里。
+
+应用里请关闭多路复用（Mux）、XTLS flow 和 WebSocket 早期数据（`?ed=`），中继都不支持。可用的是 TCP 和 DNS（UDP 53 端口，由 `--dns-upstream` 指定的解析器应答）；其他 UDP（包括 QUIC）会被拒绝。确切行为见[协议规范](PROTOCOL.md#6-兼容监听vless-over-websocket)。
+
 ## 5. 在 VPS 上启用 BBR
 
 BBR 拥塞控制通常能改善长距离隧道的吞吐和延迟。在中继主机上配合 `fq` 队列启用：
@@ -363,6 +428,7 @@ qiankui status --status-file /tmp/qiankui-status.toml
 - Token 不少于 16 字节（建议 32 字节随机值），不进入 Git、Shell 历史或进程命令行参数。
 - 凭据文件权限为 `0600`、所有者为服务用户，轮换完成后已删除旧凭据。
 - 使用 Caddy 时，`--h2c` 只绑定回环地址，且 Caddyfile 与 `/etc/qiankui/relay.env` 中的秘密路径完全一致。
+- 如果启用了第三方客户端：兼容路径与 UUID 文件权限为 `0600`，导出的 `vless://` URI 没有留在聊天记录、工单或 Shell 历史里。
 - 独立 TLS 模式：如果没有客户端使用 `h1-connect`，已启用 `--h2-only`。
 - 本地 SOCKS5 仅监听回环地址（`127.0.0.1`），在网关上则只能从局域网访问；它没有认证。
 - 服务端证书与域名匹配，客户端未启用 `--insecure`。
