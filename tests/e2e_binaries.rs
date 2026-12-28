@@ -26,7 +26,7 @@ use qiankui::status::{StatusSnapshot, read_snapshot};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -1618,11 +1618,23 @@ async fn e7_check_probes_a_mixed_matrix_in_parallel() {
     let sandbox = Sandbox::new();
     let healthy = start_relay(&sandbox, Mode::Tls, &[], &[]).await;
     let other = start_relay(&sandbox, Mode::Tls, &[], &[]).await;
-    // Bound but never listening: connections are refused, and nothing else can take the
-    // port while this socket lives.
-    let reserved = TcpSocket::new_v4().unwrap();
-    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let closed = reserved.local_addr().unwrap();
+    // On Linux, a bound-but-unlistening TCP socket refuses connections immediately while
+    // reserving the port against concurrent reuse. On macOS/BSD XNU, connecting to an
+    // unlistening bound TCP socket stalls SYN instead of sending RST, so drop a listener.
+    #[cfg(target_os = "linux")]
+    let (_reserved, closed) = {
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = reserved.local_addr().unwrap();
+        (reserved, address)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        address
+    };
     let (silent, arrivals) = blackhole().await;
     let config = [
         good_relay("healthy", healthy.address),
