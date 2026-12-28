@@ -55,6 +55,7 @@ const OP_PONG: u8 = 0xa;
 const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_UNSUPPORTED_DATA: u16 = 1003;
+const CLOSE_INVALID_PAYLOAD: u16 = 1007;
 const CLOSE_TOO_BIG: u16 = 1009;
 
 /// A valid upgrade request, holding the response that accepts it.
@@ -78,6 +79,7 @@ pub fn parse_upgrade(head: &[u8], expected_path: &str) -> Option<UpgradeAccept> 
     let head = head.strip_suffix(b"\r\n\r\n")?;
     let mut lines = head.split(|byte| *byte == b'\n').peekable();
     let mut request_line = None;
+    let mut host = false;
     let mut upgrade = false;
     let mut connection = false;
     let mut version = false;
@@ -103,6 +105,11 @@ pub fn parse_upgrade(head: &[u8], expected_path: &str) -> Option<UpgradeAccept> 
         let is = |expected: &str| name.eq_ignore_ascii_case(expected.as_bytes());
         if is("content-length") || is("transfer-encoding") || is("sec-websocket-protocol") {
             return None;
+        } else if is("host") {
+            if host || value.is_empty() || !value.iter().all(u8::is_ascii_graphic) {
+                return None;
+            }
+            host = true;
         } else if is("upgrade") {
             if upgrade || !value.eq_ignore_ascii_case(b"websocket") {
                 return None;
@@ -130,7 +137,7 @@ pub fn parse_upgrade(head: &[u8], expected_path: &str) -> Option<UpgradeAccept> 
             .is_some_and(|target| target == expected_path.as_bytes() && !target.contains(&b'?'))
         && parts.next() == Some(b"HTTP/1.1")
         && parts.next().is_none();
-    if !(request_matches && upgrade && connection && version) {
+    if !(request_matches && host && upgrade && connection && version) {
         return None;
     }
     Some(UpgradeAccept {
@@ -536,13 +543,27 @@ where
             }
             OP_CLOSE => {
                 let code = &payload.bytes[..payload.length];
+                if code.len() == 1 {
+                    return Err(Failure {
+                        close: Some(CLOSE_PROTOCOL_ERROR),
+                        kind: io::ErrorKind::ConnectionReset,
+                        reason: "WebSocket close frame has a 1-byte payload",
+                    });
+                }
+                if code.len() > 2 && std::str::from_utf8(&code[2..]).is_err() {
+                    return Err(Failure {
+                        close: Some(CLOSE_INVALID_PAYLOAD),
+                        kind: io::ErrorKind::InvalidData,
+                        reason: "WebSocket close reason is not valid UTF-8",
+                    });
+                }
                 if code.is_empty() || code.starts_with(&CLOSE_NORMAL.to_be_bytes()) {
                     self.peer_closed = true;
                     self.queue_close(Some(CLOSE_NORMAL));
                     return Ok(true);
                 }
                 Err(Failure {
-                    close: (code.len() == 1).then_some(CLOSE_PROTOCOL_ERROR),
+                    close: None,
                     kind: io::ErrorKind::ConnectionReset,
                     reason: "peer closed the WebSocket abnormally",
                 })
@@ -942,7 +963,7 @@ mod tests {
     fn header_names_and_tokens_ignore_case() {
         // The spelling Go's HTTP library, and therefore Caddy, forwards.
         let head = request(
-            "uPgRaDe: WebSocket\r\nCONNECTION: keep-alive , upgrade\r\n\
+            "hOsT: relay.example.com\r\nuPgRaDe: WebSocket\r\nCONNECTION: keep-alive , upgrade\r\n\
              Sec-Websocket-Version:13\r\nSec-Websocket-Key: \t dGhlIHNhbXBsZSBub25jZQ== \r\n",
         );
         assert_eq!(
@@ -951,6 +972,7 @@ mod tests {
         );
         let split = request(
             &[
+                HOST,
                 UPGRADE,
                 "Connection: keep-alive\r\n",
                 CONNECTION,
@@ -964,7 +986,7 @@ mod tests {
 
     #[test]
     fn rejects_every_other_request() {
-        let all = [UPGRADE, CONNECTION, VERSION, WS_KEY];
+        let all = [HOST, UPGRADE, CONNECTION, VERSION, WS_KEY];
         let reject = |head: Vec<u8>| {
             assert!(
                 parse_upgrade(&head, "/secret").is_none(),
@@ -981,6 +1003,13 @@ mod tests {
                 reject(request(&[all.concat(), all[index].to_owned()].concat()));
             }
         }
+        // Empty or whitespace-containing Host headers are rejected.
+        reject(request(
+            &["Host: \r\n", UPGRADE, CONNECTION, VERSION, WS_KEY].concat(),
+        ));
+        reject(request(
+            &["Host: a b\r\n", UPGRADE, CONNECTION, VERSION, WS_KEY].concat(),
+        ));
         for extra in [
             "Content-Length: 0\r\n",
             "content-length: 5\r\n",
@@ -1584,5 +1613,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(counts, (3000, 5000));
+    }
+
+    #[tokio::test]
+    async fn close_1000_with_invalid_utf8_reason_is_rejected_with_1007() {
+        let mut payload = CLOSE_NORMAL.to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0xff, 0xfe]);
+        assert_violation(frame(0x88, &payload), CLOSE_INVALID_PAYLOAD).await;
     }
 }

@@ -10,6 +10,7 @@
 //! read until the handshake deadline and then closed.
 
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::Arc,
@@ -330,6 +331,7 @@ async fn relay_tcp(
         PrefixedStream::new(early, &mut client),
         &closed,
         &close_sent,
+        UPLOAD_STALL_TIMEOUT,
     );
     // Once the client has closed, the target has a short time to finish. Once the relay
     // has closed, the client has a longer one to answer.
@@ -385,30 +387,45 @@ struct CloseWatch<'a, S> {
     close_sent: &'a Notify,
     /// Whether that Close was handed to the transport, after all the data.
     close_delivered: bool,
-    /// Set by the first failed write: when the upload last made progress since.
-    write_failed: Option<Instant>,
+    /// How long an upload may stall after the first write failure.
+    upload_stall_timeout: Duration,
+    /// Armed by the first failed write, refreshed on real upload progress, and polled on
+    /// both reads and writes so a silent target cannot postpone expiration.
+    upload_stall: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<'a, S> CloseWatch<'a, S> {
-    fn new(inner: S, closed: &'a Notify, close_sent: &'a Notify) -> Self {
+    fn new(
+        inner: S,
+        closed: &'a Notify,
+        close_sent: &'a Notify,
+        upload_stall_timeout: Duration,
+    ) -> Self {
         Self {
             inner,
             closed,
             close_sent,
             close_delivered: false,
-            write_failed: None,
+            upload_stall_timeout,
+            upload_stall: None,
         }
     }
 
-    /// Stands in for a write once the client cannot be written to. It gives up on an
-    /// upload that no longer moves, which a target that keeps sending would otherwise
-    /// hold open for ever.
-    fn discard_write(&mut self, error: Option<io::Error>) -> io::Result<()> {
-        let progress = *self.write_failed.get_or_insert_with(Instant::now);
-        if progress.elapsed() < UPLOAD_STALL_TIMEOUT {
-            return Ok(());
+    /// Stands in for a write once the client cannot be written to. Arms and polls the
+    /// upload-stall timer so a stalled upload expires even if the target goes silent.
+    fn discard_write(
+        &mut self,
+        context: &mut Context<'_>,
+        error: Option<io::Error>,
+    ) -> io::Result<()> {
+        let timeout = self.upload_stall_timeout;
+        let stall = self
+            .upload_stall
+            .get_or_insert_with(|| Box::pin(sleep(timeout)));
+        if stall.as_mut().poll(context).is_ready() {
+            return Err(error.unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()));
         }
-        Err(error.unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()))
+        Ok(())
     }
 }
 
@@ -421,16 +438,33 @@ impl<S: AsyncRead + Unpin> AsyncRead for CloseWatch<'_, S> {
         let this = self.get_mut();
         let filled = buffer.filled().len();
         let had_room = buffer.remaining() > 0;
-        let result = Pin::new(&mut this.inner).poll_read(context, buffer);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            if let Some(progress) = &mut this.write_failed {
-                *progress = Instant::now();
+        match Pin::new(&mut this.inner).poll_read(context, buffer) {
+            Poll::Ready(Ok(())) => {
+                if buffer.filled().len() > filled
+                    && let Some(stall) = &mut this.upload_stall
+                {
+                    stall
+                        .as_mut()
+                        .reset(Instant::now() + this.upload_stall_timeout);
+                }
+                if had_room && buffer.filled().len() == filled {
+                    this.closed.notify_one();
+                }
+                Poll::Ready(Ok(()))
             }
-            if had_room && buffer.filled().len() == filled {
-                this.closed.notify_one();
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => {
+                if let Some(stall) = &mut this.upload_stall
+                    && stall.as_mut().poll(context).is_ready()
+                {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "client upload stalled after write failure",
+                    )));
+                }
+                Poll::Pending
             }
         }
-        result
     }
 }
 
@@ -441,31 +475,31 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CloseWatch<'_, S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let error = match this.write_failed {
+        let error = match this.upload_stall {
             Some(_) => None,
             None => match ready!(Pin::new(&mut this.inner).poll_write(context, data)) {
                 Ok(written) => return Poll::Ready(Ok(written)),
                 Err(error) => Some(error),
             },
         };
-        Poll::Ready(this.discard_write(error).map(|()| data.len()))
+        Poll::Ready(this.discard_write(context, error).map(|()| data.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let error = match this.write_failed {
+        let error = match this.upload_stall {
             Some(_) => None,
             None => match ready!(Pin::new(&mut this.inner).poll_flush(context)) {
                 Ok(()) => return Poll::Ready(Ok(())),
                 Err(error) => Some(error),
             },
         };
-        Poll::Ready(this.discard_write(error))
+        Poll::Ready(this.discard_write(context, error))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let error = match this.write_failed {
+        let error = match this.upload_stall {
             Some(_) => None,
             None => match ready!(Pin::new(&mut this.inner).poll_shutdown(context)) {
                 Ok(()) => {
@@ -482,6 +516,115 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CloseWatch<'_, S> {
                 }
             },
         };
-        Poll::Ready(this.discard_write(error))
+        Poll::Ready(this.discard_write(context, error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    /// A client stream whose writes always fail with BrokenPipe, while reads are driven
+    /// explicitly by a channel (so a stalled upload remains Pending).
+    struct WriteFailClient {
+        uploads: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    impl AsyncRead for WriteFailClient {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match ready!(self.uploads.poll_recv(cx)) {
+                Some(chunk) => {
+                    buf.put_slice(&chunk);
+                    Poll::Ready(Ok(()))
+                }
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl AsyncWrite for WriteFailClient {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_upload_after_write_failure_expires_with_silent_target() {
+        const STALL: Duration = Duration::from_secs(30);
+        const IDLE: Duration = Duration::from_secs(300);
+
+        // Phase 1: target writes once (triggering write failure), then goes completely
+        // silent while the upload stalls -> bridge must time out at STALL (30s), not IDLE.
+        {
+            let (_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (mut target_bridge, mut target_peer) = tokio::io::duplex(4096);
+            let bridge = tokio::spawn(async move {
+                let closed = Notify::new();
+                let close_sent = Notify::new();
+                let mut watch =
+                    CloseWatch::new(WriteFailClient { uploads: rx }, &closed, &close_sent, STALL);
+                bridge_with_idle_timeout(&mut watch, &mut target_bridge, IDLE).await
+            });
+
+            target_peer.write_all(b"down").await.unwrap();
+            tokio::time::advance(Duration::from_secs(29)).await;
+            tokio::task::yield_now().await;
+            assert!(!bridge.is_finished(), "timed out before upload stall limit");
+
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let err = bridge.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+
+        // Phase 2: real upload progress at 20s refreshes the 30s stall timer, and a
+        // subsequent silent stall expires 30s after the last upload byte.
+        {
+            let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (mut target_bridge, mut target_peer) = tokio::io::duplex(4096);
+            let bridge = tokio::spawn(async move {
+                let closed = Notify::new();
+                let close_sent = Notify::new();
+                let mut watch =
+                    CloseWatch::new(WriteFailClient { uploads: rx }, &closed, &close_sent, STALL);
+                bridge_with_idle_timeout(&mut watch, &mut target_bridge, IDLE).await
+            });
+
+            target_peer.write_all(b"down").await.unwrap();
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tx.send(b"progress".to_vec()).unwrap();
+            let mut buf = [0_u8; 8];
+            target_peer.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"progress");
+
+            // At t=45s (25s after progress, 45s after write failure), still alive.
+            tokio::time::advance(Duration::from_secs(25)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !bridge.is_finished(),
+                "stall deadline did not refresh on progress"
+            );
+
+            // At t=51s (31s after progress), expires cleanly.
+            tokio::time::advance(Duration::from_secs(6)).await;
+            let err = bridge.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
     }
 }

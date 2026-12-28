@@ -124,6 +124,9 @@ where
     Ok(Target::from_ip(ip, port))
 }
 
+/// Largest field number allowed by the protobuf wire format (`2^29 - 1`).
+const MAX_PROTOBUF_FIELD: u64 = (1 << 29) - 1;
+
 /// Walks the protobuf fields of the addons message.
 ///
 /// A requested flow (such as Vision) changes how the payload is framed, so ignoring it
@@ -132,7 +135,7 @@ fn check_addons(mut bytes: &[u8]) -> Result<(), VlessError> {
     while !bytes.is_empty() {
         let tag = take_varint(&mut bytes)?;
         let (field, wire_type) = (tag >> 3, tag & 7);
-        if field == 0 || (field == FLOW_FIELD && wire_type != 2) {
+        if field == 0 || field > MAX_PROTOBUF_FIELD || (field == FLOW_FIELD && wire_type != 2) {
             return Err(VlessError::InvalidAddons);
         }
         let skip = match wire_type {
@@ -379,6 +382,8 @@ mod tests {
             b"\x0a\x00\x10\x96\x01",
             b"\x19\x01\x02\x03\x04\x05\x06\x07\x08",
             b"\x25\x01\x02\x03\x04",
+            // Largest legal protobuf field number (2^29 - 1), wire type 0, value 0.
+            b"\xf8\xff\xff\xff\x0f\x00",
             &longest,
         ] {
             let (result, _) = decode(&with_addons(addons)).await;
@@ -397,8 +402,9 @@ mod tests {
             b"\x10",
             b"\x19\x01\x02",
             b"\x25\x01",
-            // Field zero, group wire types, and flow with the wrong wire type.
+            // Field zero, out-of-range field (2^29), group wire types, and wrong flow wire type.
             b"\x02\x00",
+            b"\x80\x80\x80\x80\x10\x00",
             b"\x13",
             b"\x16",
             b"\x08\x01",

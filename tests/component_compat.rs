@@ -532,6 +532,12 @@ async fn everything_but_the_upgrade_gets_one_404() {
         upgrade_request("/another/path"),
         upgrade_request(&format!("{PATH}?ed=2048")),
         upgrade_request(&format!("{PATH}x")),
+        good.replace("Host: relay.example.com\r\n", ""),
+        good.replacen(
+            "Host: relay.example.com\r\n",
+            "Host: relay.example.com\r\nHost: other.example.com\r\n",
+            1,
+        ),
         good.replace("Upgrade: websocket\r\n", ""),
         good.replace("GET ", "POST "),
         good.replace(KEY, "c2hvcnQ="),
@@ -546,6 +552,30 @@ async fn everything_but_the_upgrade_gets_one_404() {
     assert_eq!(head, format!("{headers}\r\n\r\n"));
     // The control: the unchanged request upgrades.
     Ws::open(relay.compat).await;
+}
+
+#[tokio::test]
+async fn out_of_range_protobuf_addon_field_never_dials_target() {
+    let (target, port) = untouched();
+    let relay = start(Setup {
+        handshake_timeout: Duration::from_millis(250),
+        ..setup(&[port])
+    })
+    .await;
+
+    // Valid UUID + addons containing field 2^29 (tag varint 0x80 0x80 0x80 0x80 0x10, value 0).
+    let mut bad_addons = vec![0];
+    bad_addons.extend_from_slice(&UUID);
+    bad_addons.push(6);
+    bad_addons.extend_from_slice(b"\x80\x80\x80\x80\x10\x00");
+    bad_addons.push(1);
+    bad_addons.extend_from_slice(&port.to_be_bytes());
+    bad_addons.push(1);
+    bad_addons.extend_from_slice(&[127, 0, 0, 1]);
+
+    let mut client = Ws::request(relay.compat, &bad_addons).await;
+    assert_eq!(client.closing().await, (Vec::new(), 1000));
+    assert_untouched(&target);
 }
 
 #[tokio::test]
