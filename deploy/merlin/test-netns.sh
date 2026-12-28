@@ -291,9 +291,9 @@ serve() {
 
 # in_background <script> <arguments...>: `finish` lets it end and prints its output.
 in_background() {
-    rm -f "$work/finish" "$work/finished"
     script=$1
     shift
+    rm -f "$work/finish" "$work/finished" "$work/$script.log"
     {
         ip netns exec "$client" python3 "$work/$script" "$@" "$work/finish" \
             >"$work/$script.log" 2>&1
@@ -819,12 +819,12 @@ CONF
     expect_success restart
     require_real_heartbeat "N3: the client runs with no rule files"
     expect_success reload
-    check "N3: a no-rule-files reload is acknowledged" 1 \
-        "$(grep -c 'client has no rule files to reload' "$work/output")"
+    check "N3: a no-rule-files reload is confirmed" 1 \
+        "$(grep -c 'client rules reloaded (generation 2)' "$work/output")"
     check "N3: a no-rule-files reload still updates the kernel set" "add qiankui_cn $LISTED" \
         "$(in_router ipset save qiankui_cn | sed -n '/^add /p')"
-    check "N3: no-rule-files reload keeps the generation" \
-        "$(printf 'rules_generation = 1\nrules_reload_attempts = 0')" "$(rule_counters)"
+    check "N3: no-rule-files reload advances the generation" \
+        "$(printf 'rules_generation = 2\nrules_reload_attempts = 1')" "$(rule_counters)"
     expect_success stop
     check_direct "N4: after stopping the real client"
     expect_success remove

@@ -517,8 +517,9 @@ check_tproxy_src_valid_mark() {
     [ "$QK_MODE" = tproxy ] || return 0
     for mark_scope in all "$QK_LAN_IF"; do
         mark_sysctl=/proc/sys/net/ipv4/conf/$mark_scope/src_valid_mark
-        [ -r "$mark_sysctl" ] && read -r mark_value <"$mark_sysctl" &&
-            [ "$mark_value" = 1 ] || continue
+        [ -r "$mark_sysctl" ] || continue
+        mark_value=$(cat "$mark_sysctl" 2>/dev/null) || continue
+        [ "$mark_value" = 1 ] || continue
         die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
             "$QK_TPROXY_TABLE; nothing was changed. Use QK_MODE=redirect or disable src_valid_mark."
     done
