@@ -714,6 +714,7 @@ dependencies = [
  "libc",
  "minisign-verify",
  "rcgen",
+ "ring",
  "rpassword",
  "semver",
  "serde",

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod bridge;
 pub mod check;
+pub mod compat;
 pub mod config;
 pub mod dns;
 pub mod error;
