@@ -512,6 +512,18 @@ check_lan_ipv6() {
         "QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
 }
 
+# Including our mark in reverse-path lookups sends the LAN source to the local route.
+check_tproxy_src_valid_mark() {
+    [ "$QK_MODE" = tproxy ] || return 0
+    for mark_scope in all "$QK_LAN_IF"; do
+        mark_sysctl=/proc/sys/net/ipv4/conf/$mark_scope/src_valid_mark
+        [ -r "$mark_sysctl" ] && read -r mark_value <"$mark_sysctl" &&
+            [ "$mark_value" = 1 ] || continue
+        die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
+            "$QK_TPROXY_TABLE; nothing was changed. Use QK_MODE=redirect or disable src_valid_mark."
+    done
+}
+
 # A set keeps the timeout it was created with, and one that rules refer to cannot be
 # destroyed. Swapping in an empty one works; the next heartbeat fills it.
 renew_alive_set() {
@@ -536,6 +548,7 @@ load_sets() {
 }
 
 cmd_apply() {
+    check_tproxy_src_valid_mark
     check_lan_ipv6
     check_strict_sources
     [ -n "$QK_RELAY_IPS" ] ||
@@ -748,22 +761,33 @@ cmd_start() {
     start_daemon
 }
 
-# Read the reload fields from one atomic snapshot for the running process.
+# Read the reload fields and latest no-file acknowledgement from one atomic snapshot
+# for the running process. No-file acknowledgements leave the generation unchanged.
 reload_status() {
     [ -r "$STATUS_FILE" ] || return 1
     awk -v pid="$1" '
-        /^\[/ { exit }
-        $1 == "pid" && $2 == "=" { snapshot_pid = $3 }
-        $1 == "running" && $2 == "=" { running = $3 }
-        $1 == "rules_generation" && $2 == "=" { generation = $3 }
-        $1 == "rules_reload_attempts" && $2 == "=" { attempts = $3 }
-        $1 == "rules_reload_ok" && $2 == "=" { ok = $3 }
+        /^\[/ { section = $0 }
+        !section && $1 == "pid" && $2 == "=" { snapshot_pid = $3 }
+        !section && $1 == "running" && $2 == "=" { running = $3 }
+        !section && $1 == "rules_generation" && $2 == "=" { generation = $3 }
+        !section && $1 == "rules_reload_attempts" && $2 == "=" { attempts = $3 }
+        !section && $1 == "rules_reload_ok" && $2 == "=" { ok = $3 }
+        section == "[[recent_events]]" && $1 == "at_unix" && $2 == "=" { event_time = $3 }
+        section == "[[recent_events]]" && $0 == "message = \"SIGHUP: no rule files to reload\"" {
+            if (event_time != no_files_time) no_files_count = 0
+            no_files_time = event_time
+            no_files_count++
+        }
         END {
             if (snapshot_pid != pid || running != "true" ||
                 generation !~ /^[1-9][0-9]*$/ || attempts !~ /^[0-9]+$/ ||
                 (ok != "true" && ok != "false")) exit 1
-            print generation, attempts, ok
+            printf "%s %s %s %.0f %d\n", generation, attempts, ok, no_files_time, no_files_count
         }' "$STATUS_FILE"
+}
+
+supports_offline_check() {
+    "$1" --help 2>/dev/null | grep -q '^[[:space:]]*check[[:space:]]'
 }
 
 cmd_reload() {
@@ -776,13 +800,13 @@ cmd_reload() {
     slot=$(current_slot) || die "could not find the installed client for reload"
     client=$QK_DIR/slot-$slot/qiankui
     # Older binaries may not offer an offline check.
-    if "$client" --help 2>/dev/null | grep -q '^[[:space:]]*check[[:space:]]'; then
+    if supports_offline_check "$client"; then
         "$client" --config "$QK_CONFIG" check >/dev/null 2>&1 ||
             die "client pre-check failed; run \"$0 check\" for details. The kernel set was left unchanged"
     fi
     before=$(reload_status "$reload_pid") ||
         die "the running client has no usable rule reload status at $STATUS_FILE; the kernel set was left unchanged"
-    read -r previous_generation previous_attempts _ <<EOF
+    read -r previous_generation previous_attempts _ previous_no_files_time previous_no_files_count <<EOF
 $before
 EOF
 
@@ -795,9 +819,15 @@ EOF
     for delay in 0 1 1 1 1 1; do
         [ "$delay" -eq 0 ] || sleep "$delay"
         after=$(reload_status "$reload_pid") || continue
-        read -r generation attempts ok <<EOF
+        read -r generation attempts ok no_files_time no_files_count <<EOF
 $after
 EOF
+        if [ "$attempts" -eq "$previous_attempts" ] && [ "$no_files_count" -gt 0 ] &&
+            { [ "$no_files_time" -ne "$previous_no_files_time" ] ||
+                [ "$no_files_count" -gt "$previous_no_files_count" ]; }; then
+            say "kernel set updated; client has no rule files to reload"
+            return 0
+        fi
         [ "$attempts" -gt "$previous_attempts" ] || continue
         [ "$ok" = true ] ||
             die "client rejected the rule reload and kept its previous routing table; the kernel set was updated. See \"$0 status\""
@@ -861,9 +891,13 @@ cmd_upgrade() {
         rm -f "$staged"
         die "$new_binary does not run on this device"
     }
-    if ! "$staged" --config "$QK_CONFIG" config show >/dev/null 2>"$QK_RUN/check.log"; then
+    set -- config show
+    if supports_offline_check "$staged"; then
+        set -- check
+    fi
+    if ! "$staged" --config "$QK_CONFIG" "$@" >"$QK_RUN/check.log" 2>&1; then
         rm -f "$staged"
-        die "the new binary rejects $QK_CONFIG: $(tail -n 1 "$QK_RUN/check.log")"
+        die "the new binary rejects $QK_CONFIG: $(cat "$QK_RUN/check.log")"
     fi
     mv "$staged" "$QK_DIR/slot-$target/qiankui" && sync || die "cannot write to $QK_DIR"
 

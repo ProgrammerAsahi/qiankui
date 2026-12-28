@@ -83,6 +83,31 @@ jobs:
           az bicep build --file deploy/azure/secret-access.bicep --outfile /tmp/qiankui-secret-access.json
           az bicep build --file deploy/azure/app.bicep --outfile /tmp/qiankui-app.json
 
+  netns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [redirect, tproxy]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Install kernel test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ipset iptables iproute2 conntrack openssl
+          if ! sudo modprobe -a ip_set_hash_net xt_set xt_TPROXY xt_socket; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a ip_set_hash_net xt_set xt_TPROXY xt_socket
+          fi
+          sudo update-alternatives --set iptables /usr/sbin/iptables-legacy
+      - name: Build router client and local test relay
+        run: |
+          cargo build --locked --no-default-features --features router --bin qiankui
+          cargo build --locked --no-default-features --bin qiankui-relay
+      - name: Test the kernel gateway
+        run: sudo env QK_TEST_REQUIRE_ALL=1 QK_TEST_BIN="$PWD/target/debug/qiankui" sh deploy/merlin/test-netns.sh ${{ matrix.mode }}
+
   macos:
     runs-on: macos-15
     steps:

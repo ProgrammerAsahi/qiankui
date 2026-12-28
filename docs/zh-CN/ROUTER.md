@@ -253,6 +253,10 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
 - 在路由器管理页面关闭局域网 IPv6（推荐）；
 - 在 `qiankui.conf` 中设置 `QK_ALLOW_IPV6=1`，表示接受 IPv6 流量永远不经过代理。
 
+如果全局 IPv6 地址在 `apply` 之后才出现，IPv6 流量会立即绕过透明代理和指定设备的防直连规则。下次 `apply` 会报告该地址并保留现有 IPv4 规则，除非已设置 `QK_ALLOW_IPV6=1`。
+
+在 `tproxy` 模式下，如果 `net.ipv4.conf.all.src_valid_mark` 或局域网接口的 `src_valid_mark` 为 `1`，`apply` 也会拒绝执行。反向路径查找可能使用 TPROXY 路由表 251，导致被拦截的 TCP 连接丢包。请使用 `QK_MODE=redirect`，或在两个作用域都禁用 `src_valid_mark`。
+
 `apply` 被拒绝时不会改动任何东西，因此之前 `apply` 过的规则仍然保留；要删除它们，请运行 `qiankui-merlin.sh remove`。
 
 ## 5. 运维、规则热重载与 A/B 双槽安全升级
@@ -287,6 +291,9 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
    ```
    防火墙与 `qiankui` 必须使用同一份网段列表，因此 `qiankui.conf` 中的 `QK_CN_FILE` 与 `config.toml` 中的 `direct_cidr_file` 必须指向同一个文件，如上文示例。首次安装之前，请单独运行该命令，不带 `reload`。`reload` 会同时更新两者；`--pid-file` 选项只通知 `qiankui`。加上 `--dry-run` 可先检查来源。如需定期更新，请在 `/jffs/scripts/services-start` 中用 `cru a` 添加该命令。
 6. **A/B 双槽升级与确认式提交**：
+
+   切换槽位前，`upgrade` 会用暂存的二进制执行离线 `check`，校验配置和规则文件。如果旧版二进制缺少 `check`，则用 `config show` 仅校验配置。
+
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # 验证连通后在回滚倒计时内确认：

@@ -70,7 +70,7 @@ check_files() {
     "$BINARY" --version >/dev/null 2>&1 || die "$BINARY does not run on this Mac"
     [ -f "$CONFIG" ] ||
         die "$CONFIG is missing; start from deploy/examples/mac-gateway.toml"
-    problem=$("$BINARY" --config "$CONFIG" config show 2>&1 >/dev/null) ||
+    problem=$("$BINARY" --config "$CONFIG" check 2>&1) ||
         die "$CONFIG was rejected: $problem"
 }
 

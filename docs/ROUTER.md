@@ -253,6 +253,10 @@ All rules are IPv4-only. If LAN devices have global IPv6 addresses, their IPv6 c
 - disable IPv6 for the LAN in the router's web interface (recommended), or
 - set `QK_ALLOW_IPV6=1` in `qiankui.conf` to accept that IPv6 traffic is never proxied.
 
+If a global IPv6 address appears after `apply`, IPv6 traffic can bypass interception and the strict-device guard immediately. The next `apply` reports the address and refuses to change the existing IPv4 rules unless `QK_ALLOW_IPV6=1` is set.
+
+In `tproxy` mode, `apply` also refuses to proceed if `net.ipv4.conf.all.src_valid_mark` or the LAN interface's `src_valid_mark` is `1`. Reverse-path lookups can use TPROXY routing table 251 and drop intercepted TCP connections. Use `QK_MODE=redirect` or disable `src_valid_mark` at both scopes.
+
 A refused `apply` changes nothing, so rules from an earlier `apply` stay in place; run `qiankui-merlin.sh remove` to delete them.
 
 ## 5. Lifecycle, Hot Reload & Safe A/B Upgrades
@@ -287,6 +291,8 @@ A refused `apply` changes nothing, so rules from an earlier `apply` stay in plac
    ```
    The firewall and `qiankui` have to use the same address list, so `QK_CN_FILE` in `qiankui.conf` and `direct_cidr_file` in `config.toml` must name the same file, as in the examples above. Before the first installation, run the command without `reload`. `reload` updates both; the option `--pid-file` only notifies `qiankui`. Add `--dry-run` to check the sources first. For regular updates, add the command with `cru a` in `/jffs/scripts/services-start`.
 6. **A/B binary upgrade with confirmed commit**:
+
+   Before switching slots, `upgrade` validates the configuration and rule files with the staged binary's offline `check`. For older binaries without `check`, it falls back to `config show`, which only validates the configuration.
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-new
    # Verify connectivity, then confirm within the rollback window:

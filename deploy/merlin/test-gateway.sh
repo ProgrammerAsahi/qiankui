@@ -231,12 +231,22 @@ write_status() {
         echo "rules_generation = \$generation"
         echo "rules_reload_attempts = \$attempts"
         echo "rules_reload_ok = \$1"
+        events=0
+        while [ "\$events" -lt "\$no_files" ]; do
+            printf '\n[[recent_events]]\nat_unix = 1\nmessage = "SIGHUP: no rule files to reload"\n'
+            events=\$((events + 1))
+        done
     } >"\$status.tmp"
     mv "\$status.tmp" "\$status"
 }
 reload() {
     echo hup >>"$work/calls"
     [ ! -e "$work/ignore-reload" ] || return 0
+    if [ -e "$work/no-rule-files" ]; then
+        no_files=\$((no_files + 1))
+        write_status true
+        return
+    fi
     attempts=\$((attempts + 1))
     if [ -e "$work/reject-reload" ]; then
         write_status false
@@ -251,14 +261,18 @@ case "\$*" in
         ;;
     *check)
         echo "check \$*" >>"$work/calls"
-        [ ! -e "$work/fail-check" ]
+        if [ -e "$work/fail-check" ]; then
+            echo "Error: corrupt rule file"
+            exit 1
+        fi
         ;;
+    --version) echo "qiankui candidate" ;;
     run)
         if command -v python3 >/dev/null 2>&1; then
             exec python3 -c '
 import os, signal, sys, time
 work, status = sys.argv[1], sys.argv[2]
-gen, attempts = [1], [0]
+gen, attempts, no_files = [1], [0], [0]
 def write_status(ok):
     tmp = status + ".tmp"
     with open(tmp, "w") as fh:
@@ -269,11 +283,19 @@ def write_status(ok):
             f"rules_reload_attempts = {attempts[0]}\n"
             f"rules_reload_ok = {str(ok).lower()}\n"
         )
+        fh.write(
+            ("\n[[recent_events]]\nat_unix = 1\n"
+             "message = \\"SIGHUP: no rule files to reload\\"\n") * no_files[0]
+        )
     os.replace(tmp, status)
 def on_hup(_signum, _frame):
     with open(os.path.join(work, "calls"), "a") as fh:
         fh.write("hup\n")
     if os.path.exists(os.path.join(work, "ignore-reload")):
+        return
+    if os.path.exists(os.path.join(work, "no-rule-files")):
+        no_files[0] += 1
+        write_status(True)
         return
     attempts[0] += 1
     if os.path.exists(os.path.join(work, "reject-reload")):
@@ -291,6 +313,7 @@ while time.monotonic() < deadline:
         fi
         trap reload HUP
         trap 'exit 0' TERM
+        no_files=0
         write_status true
         while :; do sleep 0.1; done
         ;;
@@ -309,6 +332,16 @@ expect_failure reload
 check "reload reports a failed pre-check" 1 "$(grep -c 'pre-check failed' "$work/output")"
 check "a failed pre-check never updates ipset or signals the client" "" \
     "$(grep -e '^ipset ' -e '^hup$' "$work/calls")"
+before=$(daemon_pid)
+expect_failure upgrade "$work/jffs/slot-a/qiankui"
+check "upgrade reports the corrupt rule file from offline check" 1 \
+    "$(grep -c 'rejects .*corrupt rule file' "$work/output")"
+check "upgrade uses offline check" "check --config $work/jffs/config.toml check" \
+    "$(grep '^check ' "$work/calls")"
+check "failed upgrade keeps the selected slot" a "$(cat "$work/jffs/current")"
+check "failed upgrade keeps the same PID" "$before" "$(daemon_pid)"
+check "failed upgrade leaves the client alive" 0 "$(kill -0 "$before" 2>/dev/null; echo "$?")"
+check "failed upgrade does not clear the heartbeat" "" "$(grep '^ipset flush' "$work/calls")"
 rm -f "$work/fail-check"
 expect_success reload
 check "reload checks the config, swaps ipset, then signals the client" \
@@ -334,8 +367,50 @@ expect_success reload
 check "reload can confirm recovery without the check subcommand" 1 \
     "$(grep -c 'lists reloaded (rules generation 3)' "$work/output")"
 check "reload skips an unsupported check subcommand" "" "$(grep '^check ' "$work/calls")"
+rm -f "$work/no-check"
+: >"$work/no-rule-files"
+for _ in 1 2; do
+    expect_success reload
+    check "reload acknowledges a fresh no-rule-files response" 1 \
+        "$(grep -c 'client has no rule files to reload' "$work/output")"
+    check "no-rule-files reload keeps the generation" "rules_generation = 3" \
+        "$(grep '^rules_generation' "$work/run/status.toml")"
+done
+: >"$work/ignore-reload"
+expect_failure reload
+check "a previous no-rule-files response cannot confirm reload" 1 \
+    "$(grep -c 'did not confirm a new rules generation' "$work/output")"
+rm -f "$work/no-rule-files" "$work/ignore-reload"
 expect_success stop
 rm -f "$work/jffs/current" "$work/run/stopped" "$work/run/status.toml"
+
+echo
+echo "== macOS restart preflight =="
+# Run an isolated copy with launchctl and platform identity stubbed out.
+touch "$work/macos.plist"
+sed -e "s|^BINARY=.*|BINARY='$work/jffs/slot-a/qiankui'|" \
+    -e "s|^CONFIG_DIR=.*|CONFIG_DIR='$work/jffs'|" \
+    -e "s|^PLIST=.*|PLIST='$work/macos.plist'|" \
+    -e '/^command=/,$d' "$here/../macos/qiankui-macos.sh" >"$work/macos.sh"
+cat >>"$work/macos.sh" <<SCRIPT
+launchctl() {
+    echo "\$*" >>"$work/launchctl"
+    case \$1 in
+        print) echo 'pid = 123' ;;
+    esac
+}
+cmd_restart
+SCRIPT
+: >"$work/fail-check"
+: >"$work/calls"
+rc=0
+sh "$work/macos.sh" >"$work/output" 2>&1 || rc=$?
+check "macOS restart rejects a corrupt rule file" 1 "$rc"
+check "macOS restart uses offline check" "check --config $work/jffs/config.toml check" \
+    "$(cat "$work/calls")"
+check "macOS restart reports the corrupt file" 1 "$(grep -c 'corrupt rule file' "$work/output")"
+check "macOS restart leaves the launchd service running" 0 "$(test ! -e "$work/launchctl"; echo "$?")"
+rm -f "$work/fail-check"
 
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>
@@ -343,7 +418,10 @@ fake_binary() { # <file> <version>
 #!/bin/sh
 case "\$*" in
     --version) echo "qiankui $2" ;;
+    --help) echo "  config  Manage configuration" ;;
+    *"config show") echo "legacy config show" >>"$work/calls" ;;
     *run) echo "output of $2"; trap "exit 0" TERM; while :; do sleep 0.2; done ;;
+    *) exit 1 ;;
 esac
 SCRIPT
     chmod +x "$1"
@@ -381,6 +459,8 @@ fake_binary "$work/v1" 1
 fake_binary "$work/v2" 2
 expect_quiet_watchdog "nothing installed" "not running"
 expect_success upgrade "$work/v1"
+check "upgrade falls back to config show for a legacy binary" "legacy config show" \
+    "$(grep '^legacy config show$' "$work/calls")"
 expect_quiet_watchdog "running" "qiankui 1"
 
 crash

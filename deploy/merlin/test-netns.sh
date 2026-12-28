@@ -3,13 +3,15 @@
 #
 #   test-netns.sh [redirect|tproxy ...]     Default: both modes
 #
-# Needs root, ip, iptables, ipset, and python3; exits with 77 if something is missing.
+# Needs root, ip, iptables, ipset, and python3. QK_TEST_REQUIRE_ALL=1 makes skips fail.
+# QK_TEST_BIN enables tests with openssl and the sibling qiankui-relay binary
+# (override the relay path with QK_TEST_RELAY_BIN).
 # Neither the network nor the firewall of the host is touched:
 #
 #   client 192.168.50.2 --- br0 [router] wan --- "internet" with a few public addresses
 #
 # The internet side and the router's own services answer every request with their name,
-# so each check sees which path a connection took. No real qiankui is involved.
+# so each check sees which path a connection took.
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,9 +21,13 @@ DOMESTIC=114.114.114.114
 OVERSEAS=93.184.216.34
 RELAY=20.40.60.80
 LISTED=114.114.0.0/16
+OVERSEAS6=2001:db8:64::80
+STRICT=192.168.50.2
+ORDINARY=192.168.50.3
 
 skip() {
     echo "SKIP: $*"
+    [ "${QK_TEST_REQUIRE_ALL:-0}" != 1 ] || exit 1
     exit 77
 }
 
@@ -48,6 +54,15 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 failures=0
+skip_feature() {
+    if [ "${QK_TEST_REQUIRE_ALL:-0}" = 1 ]; then
+        echo "FAIL  $1 (required)"
+        failures=$((failures + 1))
+    else
+        echo "skip  $1"
+    fi
+}
+
 check() { # <description> <expected> <actual>
     if [ "$2" = "$3" ]; then
         echo "ok    $1"
@@ -59,6 +74,37 @@ check() { # <description> <expected> <actual>
 
 in_router() {
     ip netns exec "$router" "$@"
+}
+
+router_sysctl() {
+    in_router sh -c 'printf "%s\n" "$2" >"/proc/sys/$1"' sh "$1" "$2"
+}
+
+wait_for() {
+    wait_tries=0
+    while [ "$wait_tries" -lt 100 ]; do
+        "$@" && return 0
+        wait_tries=$((wait_tries + 1))
+        sleep 0.1
+    done
+    return 1
+}
+
+alive() {
+    in_router ipset test qiankui_alive "$OVERSEAS" >/dev/null 2>&1
+}
+
+expired() {
+    ! alive
+}
+
+wait_expired() {
+    if wait_for expired; then
+        echo "ok    $1"
+    else
+        echo "FAIL  $1: heartbeat did not expire"
+        failures=$((failures + 1))
+    fi
 }
 
 # ----- Topology -----
@@ -87,12 +133,15 @@ ip -n "$internet" link set net0 up
 ip -n "$client" route add default via 192.168.50.1
 ip -n "$router" route add default via 100.64.0.1
 ip -n "$internet" route add 192.168.50.0/24 via 100.64.0.2
-in_router sh -c 'echo 1 >/proc/sys/net/ipv4/ip_forward' || exit 1
+router_sysctl net/ipv4/ip_forward 1 &&
+    router_sysctl net/ipv4/conf/all/src_valid_mark 0 &&
+    router_sysctl net/ipv4/conf/br0/src_valid_mark 0 &&
+    router_sysctl net/ipv4/icmp_ratelimit 0 || exit 1
 # Container software loads br_netfilter, which routers do not have. It would run bridged
 # packets through iptables before they are routed, where TPROXY cannot work.
 in_router sh -c 'echo 0 >/proc/sys/net/bridge/bridge-nf-call-iptables' 2>/dev/null
 # A second LAN device that has no special rules.
-ip -n "$client" addr add 192.168.50.3/24 dev lan0
+ip -n "$client" addr add "$ORDINARY/24" dev lan0 || exit 1
 
 # ----- Services -----
 
@@ -107,6 +156,10 @@ import threading
 
 def answer(connection, name):
     try:
+        if name == b"by-peer":
+            # The relay lives beside this destination. Direct LAN traffic is masqueraded.
+            peer = connection.getpeername()[0]
+            name = b"direct" if peer == "100.64.0.2" else b"relayed"
         connection.sendall(name)
         while connection.recv(64):
             connection.sendall(name)
@@ -130,10 +183,12 @@ def udp(listener, name):
 threads = []
 for argument in sys.argv[1:]:
     spec, name = argument.split("=")
-    kind, address, port = spec.split(":")
+    kind, endpoint = spec.split(":", 1)
+    address, port = endpoint.rsplit(":", 1)
     stream = kind != "udp"
     listener = socket.socket(
-        socket.AF_INET, socket.SOCK_STREAM if stream else socket.SOCK_DGRAM
+        socket.AF_INET6 if ":" in address else socket.AF_INET,
+        socket.SOCK_STREAM if stream else socket.SOCK_DGRAM,
     )
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if kind == "tproxy":
@@ -156,7 +211,8 @@ import sys
 
 kind, address, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 probe = socket.socket(
-    socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM
+    socket.AF_INET6 if ":" in address else socket.AF_INET,
+    socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM,
 )
 probe.settimeout(3)
 if len(sys.argv) > 4:
@@ -192,21 +248,28 @@ except OSError as error:
 PYTHON
 
 cat >"$work/hammer.py" <<'PYTHON'
-"""hammer.py address port file: connects until the file exists, and prints how many
-connections were made and how many got through to the internet."""
+"""hammer.py address port file: signals readiness after 20 attempts and prints how
+many connections bypassed the proxy once the file exists."""
 import os
 import socket
 import sys
+import time
 
 tried = passed = 0
+deadline = time.monotonic() + 30
 while not os.path.exists(sys.argv[3]):
+    if time.monotonic() >= deadline:
+        sys.exit("hammer timed out")
     tried += 1
     try:
         with socket.create_connection((sys.argv[1], int(sys.argv[2])), 1) as connection:
-            passed += connection.recv(64) != b"proxy"
+            passed += connection.recv(1) == b"d"  # "direct" from the internet service
     except OSError:
         pass
-print("enough" if tried > 100 else tried, passed)
+    if tried == 20:
+        print("ready", flush=True)
+    time.sleep(0.001)
+print(passed)
 PYTHON
 
 # serve <namespace> <log> <specs...>
@@ -236,15 +299,16 @@ in_background() {
             >"$work/$script.log" 2>&1
         : >"$work/finished"
     } &
-    sleep 0.5
+    if ! wait_for test -s "$work/$script.log"; then
+        echo "FAIL  $script did not become ready"
+        failures=$((failures + 1))
+    fi
 }
 
 finish() {
     : >"$work/finish"
-    until [ -e "$work/finished" ]; do
-        sleep 0.1
-    done
-    cat "$work/$script.log"
+    wait_for test -e "$work/finished" || { echo "probe did not finish"; return 1; }
+    sed '/^ready$/d' "$work/$script.log"
 }
 
 ask() {
@@ -252,7 +316,7 @@ ask() {
 }
 
 # UDP sockets need the exact address, or they would answer from another one.
-serve "$internet" internet tcp:0.0.0.0:80=direct tcp:0.0.0.0:22=direct \
+serve "$internet" internet tcp:0.0.0.0:80=by-peer tcp:0.0.0.0:22=direct \
     tcp:0.0.0.0:53=direct-dns \
     "udp:$DOMESTIC:443=direct-udp" "udp:$OVERSEAS:443=direct-udp" \
     "udp:$OVERSEAS:3478=direct-udp" "udp:$OVERSEAS:53=direct-dns"
@@ -263,19 +327,23 @@ serve "$router" router tcp:0.0.0.0:7892=proxy tproxy:0.0.0.0:7893=proxy \
 
 # ----- Things of the firmware that must survive -----
 
-in_router iptables -t nat -N FIRMWARE
-in_router iptables -t nat -A FIRMWARE -d 192.0.2.99 -j ACCEPT
-in_router iptables -t nat -A PREROUTING -i br0 -j FIRMWARE
-in_router iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE
-in_router iptables -A FORWARD -i br0 -m comment --comment 'firmware rule' -j ACCEPT
-in_router iptables -t mangle -A FORWARD -o wan0 -j MARK --set-xmark 0x1/0x7
-in_router ipset create firmware_set hash:ip
+firmware_rules() {
+    in_router iptables -t nat -N FIRMWARE &&
+        in_router iptables -t nat -A FIRMWARE -d 192.0.2.99 -j ACCEPT &&
+        in_router iptables -t nat -A PREROUTING -i br0 -j FIRMWARE &&
+        in_router iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE &&
+        in_router iptables -A FORWARD -i br0 -m comment --comment 'firmware rule' -j ACCEPT &&
+        in_router iptables -t mangle -A FORWARD -o wan0 -j MARK --set-xmark 0x1/0x7
+}
+
+firmware_rules && in_router ipset create firmware_set hash:ip || exit 1
 
 rules() {
     for table in nat mangle filter; do
         in_router iptables-save -t "$table"
     done | sed '/^#/d; s/\[[0-9]*:[0-9]*\]//'
     in_router ip rule show
+    in_router ip route show table 251 2>/dev/null
 }
 
 run() {
@@ -306,31 +374,64 @@ expect_failure() {
     fi
 }
 
+ask_alive() {
+    if run heartbeat; then
+        ask "$@"
+    else
+        cat "$work/output"
+        return 1
+    fi
+}
+
 check_direct() {
-    check "$1: overseas TCP is direct" direct "$(ask tcp "$OVERSEAS" 80)"
-    check "$1: overseas QUIC is direct" direct-udp "$(ask udp "$OVERSEAS" 443)"
-    check "$1: DNS reaches dnsmasq" dnsmasq "$(ask udp 192.168.50.1 53)"
-    check "$1: foreign DNS is direct" direct-dns "$(ask udp "$OVERSEAS" 53)"
+    check "$1: overseas TCP is direct" direct "$(ask tcp "$OVERSEAS" 80 "$ORDINARY")"
+    check "$1: overseas QUIC is direct" direct-udp "$(ask udp "$OVERSEAS" 443 "$ORDINARY")"
+    check "$1: DNS reaches dnsmasq" dnsmasq "$(ask udp 192.168.50.1 53 "$ORDINARY")"
+    check "$1: foreign DNS is direct" direct-dns "$(ask udp "$OVERSEAS" 53 "$ORDINARY")"
 }
 
 check_intercepted() {
-    check "$1: overseas TCP is intercepted" proxy "$(ask tcp "$OVERSEAS" 80)"
-    check "$1: overseas QUIC is rejected" refused "$(ask udp "$OVERSEAS" 443)"
-    check "$1: other overseas UDP is direct" direct-udp "$(ask udp "$OVERSEAS" 3478)"
-    check "$1: domestic TCP is direct" direct "$(ask tcp "$DOMESTIC" 80)"
-    check "$1: domestic QUIC is direct" direct-udp "$(ask udp "$DOMESTIC" 443)"
-    check "$1: relay TCP is direct" direct "$(ask tcp "$RELAY" 80)"
+    check "$1: overseas TCP is intercepted" proxy "$(ask_alive tcp "$OVERSEAS" 80)"
+    check "$1: overseas QUIC is rejected" refused "$(ask_alive udp "$OVERSEAS" 443)"
+    check "$1: other overseas UDP is direct" direct-udp "$(ask_alive udp "$OVERSEAS" 3478)"
+    check "$1: domestic TCP is direct" direct "$(ask_alive tcp "$DOMESTIC" 80)"
+    check "$1: domestic QUIC is direct" direct-udp "$(ask_alive udp "$DOMESTIC" 443)"
+    check "$1: relay TCP is direct" direct "$(ask_alive tcp "$RELAY" 80)"
     # The relays refuse other ports by default, so taking them over would break them.
-    check "$1: overseas SSH is direct" direct "$(ask tcp "$OVERSEAS" 22)"
+    check "$1: overseas SSH is direct" direct "$(ask_alive tcp "$OVERSEAS" 22)"
     for protocol in udp tcp; do
         check "$1: $protocol DNS to the router is split" split-dns \
-            "$(ask "$protocol" 192.168.50.1 53)"
-        check "$1: $protocol DNS to others is split" split-dns "$(ask "$protocol" "$OVERSEAS" 53)"
+            "$(ask_alive "$protocol" 192.168.50.1 53)"
+        check "$1: $protocol DNS to others is split" split-dns "$(ask_alive "$protocol" "$OVERSEAS" 53)"
     done
     check "$1: the router's own traffic is direct" direct \
         "$(in_router python3 "$work/ask.py" tcp "$OVERSEAS" 80)"
     check "$1: the router itself still uses dnsmasq" dnsmasq \
         "$(in_router python3 "$work/ask.py" udp 192.168.50.1 53)"
+}
+
+test_firewall_recovery() {
+    echo "== $mode: N5 firewall recovery =="
+    check "N5: the gateway intercepts before the firmware wipe" proxy "$(ask_alive tcp "$OVERSEAS" 80 "$ORDINARY")"
+    for table in nat mangle filter; do
+        in_router iptables -t "$table" -F && in_router iptables -t "$table" -X || exit 1
+    done
+    firmware_rules || exit 1
+    check "N5: the firmware wipe removes the strict guard" direct "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    expect_success apply
+    check "N5: reapply restores the interception and strict hooks" "$strict" "$(rules)"
+    check "N5: ordinary traffic is intercepted again" proxy "$(ask_alive tcp "$OVERSEAS" 80 "$ORDINARY")"
+    check "N5: strict devices still cannot forward overseas SSH" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+
+    # Model the exact states after a kill between deleting the old chain and renaming
+    # the hooked replacement. Keep sending strict traffic throughout each recovery.
+    for suffix in NEW TMP; do
+        in_router iptables -t filter -E QIANKUI_STRICT "QIANKUI_STRICT_$suffix" || exit 1
+        in_background hammer.py "$OVERSEAS" 22
+        expect_success apply
+        check "N5: strict devices never leak while recovering _$suffix" 0 "$(finish)"
+        check "N5: recovery of _$suffix leaves no extra hooks or chains" "$strict" "$(rules)"
+    done
 }
 
 # Devices in QK_STRICT_SRC have no direct connection to foreign addresses at any time.
@@ -363,7 +464,7 @@ test_strict() {
     for _ in 1 2 3; do
         expect_success apply
     done
-    check "strict devices do not slip through during apply" "enough 0" "$(finish)"
+    check "strict devices do not slip through during apply" 0 "$(finish)"
 
     # The client keeps the switch armed while the interception is replaced.
     for port_number in 80 22; do
@@ -374,22 +475,23 @@ test_strict() {
             expect_success apply
         done
         check "strict devices do not slip through on port $port_number while armed" \
-            "enough 0" "$(finish)"
+            0 "$(finish)"
     done
 
-    expect_success heartbeat
-    check "strict on: overseas TCP is intercepted" proxy "$(ask tcp "$OVERSEAS" 80)"
+    check "strict on: overseas TCP is intercepted" proxy "$(ask_alive tcp "$OVERSEAS" 80)"
     check "strict on: other overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 22)"
     for port_number in 443 3478; do
         check "strict on: overseas UDP $port_number is refused" refused \
             "$(ask udp "$OVERSEAS" "$port_number")"
     done
-    check "strict on: DNS is split" split-dns "$(ask udp "$OVERSEAS" 53)"
-    check "strict on: domestic TCP is direct" direct "$(ask tcp "$DOMESTIC" 80)"
+    check "strict on: DNS is split" split-dns "$(ask_alive udp "$OVERSEAS" 53)"
+    check "strict on: domestic TCP is direct" direct "$(ask_alive tcp "$DOMESTIC" 80)"
     check "strict on: other devices reach other ports" direct \
         "$(ask tcp "$OVERSEAS" 22 192.168.50.3)"
-    sleep 5
+    wait_expired "the strict test heartbeat expires in the kernel"
     check "strict expired: overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 80)"
+
+    test_firewall_recovery
 
     strict_src=
     expect_success apply
@@ -397,6 +499,47 @@ test_strict() {
     strict_src=192.168.50.2
     expect_success apply
     strict_src=
+}
+
+test_ipv6_late() {
+    echo "== $mode: N6 late IPv6 =="
+    strict_src=$STRICT
+    expect_success apply
+    v6_before=$(rules)
+    if ! in_router ip -6 addr add 2001:db8:50::1/64 dev br0 nodad 2>/dev/null; then
+        skip_feature "the router namespace has no IPv6"
+        strict_src=
+        expect_success apply
+        return
+    fi
+    router_sysctl net/ipv6/conf/all/forwarding 1 &&
+        ip -n "$router" -6 addr add 2001:db8:64::2/64 dev wan0 nodad &&
+        ip -n "$internet" -6 addr add "$OVERSEAS6/64" dev net0 nodad &&
+        ip -n "$client" -6 addr add 2001:db8:50::2/64 dev lan0 nodad &&
+        ip -n "$internet" -6 route add 2001:db8:50::/64 via 2001:db8:64::2 &&
+        ip -n "$client" -6 route add 2001:db8:64::/64 via 2001:db8:50::1 || exit 1
+    serve "$internet" ipv6 "tcp:$OVERSEAS6:80=direct-v6"
+    ipv6_pid=$!
+    check "N6: a late IPv6 address bypasses active IPv4 interception" direct-v6 \
+        "$(ask_alive tcp "$OVERSEAS6" 80)"
+    check "N6: IPv4 is still intercepted" proxy "$(ask_alive tcp "$OVERSEAS" 80)"
+    check "N6: IPv4 strict forwarding still blocks overseas SSH" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    expect_failure apply
+    check "N6: reapply explains the IPv6 bypass" 1 "$(grep -c 'global IPv6 address.*bypass' "$work/output")"
+    check "N6: refused reapply leaves IPv4 rules in place" "$v6_before" "$(rules)"
+    allow_ipv6=1
+    expect_success apply
+    allow_ipv6=
+    kill "$ipv6_pid" || exit 1
+    wait "$ipv6_pid" 2>/dev/null || :
+    ip -n "$client" -6 route del 2001:db8:64::/64 via 2001:db8:50::1 &&
+        ip -n "$internet" -6 route del 2001:db8:50::/64 via 2001:db8:64::2 &&
+        ip -n "$client" -6 addr del 2001:db8:50::2/64 dev lan0 &&
+        ip -n "$internet" -6 addr del "$OVERSEAS6/64" dev net0 &&
+        ip -n "$router" -6 addr del 2001:db8:64::2/64 dev wan0 &&
+        ip -n "$router" -6 addr del 2001:db8:50::1/64 dev br0 || exit 1
+    strict_src=
+    expect_success apply
 }
 
 test_firewall() {
@@ -411,11 +554,23 @@ test_firewall() {
         iptables -t mangle -A QKPROBE -p tcp -j TPROXY --on-port 1 --tproxy-mark 1/1" \
         >/dev/null 2>&1; then
         in_router iptables -t mangle -X QKPROBE
-        echo "skip  the kernel has no TPROXY"
-        return
+        skip_feature "the kernel has no TPROXY"
+        return 1
     fi
     in_router iptables -t mangle -F QKPROBE 2>/dev/null
     in_router iptables -t mangle -X QKPROBE 2>/dev/null
+
+    if [ "$mode" = tproxy ]; then
+        for scope in all br0; do
+            router_sysctl "net/ipv4/conf/$scope/src_valid_mark" 1 || exit 1
+            expect_failure apply
+            check "N1: $scope explains the conflict" 1 \
+                "$(grep -c "conf.$scope.src_valid_mark=1 conflicts with TPROXY routing table 251" "$work/output")"
+            check "N1: $scope leaves rules and policy routing untouched" "$baseline" "$(rules)"
+            check "N1: $scope leaves no Qiankui ipsets" firmware_set "$(in_router ipset list -n)"
+            router_sysctl "net/ipv4/conf/$scope/src_valid_mark" 0 || exit 1
+        done
+    fi
 
     # (a) Applying twice leaves the same rules, once each.
     expect_success apply
@@ -439,20 +594,22 @@ test_firewall() {
     check_direct "without listeners"
 
     # (b) The switch expires in the kernel; nothing runs to clean up.
-    expect_success heartbeat
     check_intercepted "alive"
+    alive_timeout=60
     expect_success heartbeat
-    sleep 2
+    remaining=$(in_router ipset save qiankui_alive |
+        awk '$3 == "0.0.0.0/1" && $4 == "timeout" { print $5 }')
+    check "renewing a live entry extends the kernel timeout" 1 \
+        "$(test "${remaining:-0}" -gt 4 && echo 1)"
+    alive_timeout=
     expect_success heartbeat
-    sleep 3
-    check "heartbeats extend the switch" proxy "$(ask tcp "$OVERSEAS" 80)"
-    sleep 3
+    wait_expired "the heartbeat expires in the kernel"
     check "the rules are still there" "$first" "$(rules)"
     check_direct "expired"
-    expect_success heartbeat
-    check "the next heartbeat intercepts again" proxy "$(ask tcp "$OVERSEAS" 80)"
+    check "the next heartbeat intercepts again" proxy "$(ask_alive tcp "$OVERSEAS" 80)"
 
     # Open connections survive when the switch goes off and on.
+    expect_success heartbeat
     in_background hold.py "$OVERSEAS" 80
     in_router ipset flush qiankui_alive
     check "an intercepted connection survives a gap" "proxy proxy" "$(finish)"
@@ -463,7 +620,7 @@ test_firewall() {
     # An explicit empty list means every port.
     tcp_dports=
     expect_success apply
-    check "every port can be intercepted" proxy "$(ask tcp "$OVERSEAS" 22)"
+    check "every port can be intercepted" proxy "$(ask_alive tcp "$OVERSEAS" 22)"
 
     # The kernel takes 15 ports, of which a range uses two; more must not break anything.
     for tcp_dports in 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
@@ -488,17 +645,7 @@ test_firewall() {
     expect_success apply
     check "the rules did not change" "$first" "$(rules)"
 
-    # LAN IPv6 would bypass the rules, so it has to be accepted explicitly.
-    if in_router ip -6 addr add 2001:db8:50::1/64 dev br0 nodad 2>/dev/null; then
-        expect_failure apply
-        check "a refused apply changes nothing" "$first" "$(rules)"
-        allow_ipv6=1
-        expect_success apply
-        allow_ipv6=
-        in_router ip -6 addr del 2001:db8:50::1/64 dev br0
-    else
-        echo "skip  the kernel has no IPv6"
-    fi
+    test_ipv6_late
 
     # A broken list never replaces a working one.
     for broken in '' '<html>' '0.0.0.0/0' '1.2.3.4/33'; do
@@ -506,10 +653,21 @@ test_firewall() {
         expect_success apply
         check "list \"$broken\" is ignored" 1 "$(grep -c 'keeping the 1 networks' "$work/output")"
     done
-    expect_success heartbeat
-    check "domestic TCP is still direct" direct "$(ask tcp "$DOMESTIC" 80)"
+    check "domestic TCP is still direct" direct "$(ask_alive tcp "$DOMESTIC" 80)"
 
     test_strict
+
+    echo "== $mode: N4 explicit stop =="
+    alive_timeout=60
+    strict_src=$STRICT
+    expect_success apply
+    check "N4: ordinary LAN traffic is intercepted before stop" proxy "$(ask_alive tcp "$OVERSEAS" 80 "$ORDINARY")"
+    expect_success stop
+    check "N4: stop clears the long-lived heartbeat immediately" 0 "$(expired; echo "$?")"
+    check_direct "N4: after stop"
+    check "N4: stop leaves strict devices blocked" refused "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
+    alive_timeout=
+    strict_src=
 
     # (c) Only our own objects disappear.
     expect_success remove
@@ -522,7 +680,158 @@ test_firewall() {
     # Without any list, domestic traffic would be intercepted, so nothing is installed.
     expect_failure apply
     check "a failed apply leaves no rules" "$baseline" "$(rules)"
-    run remove
+    expect_success remove
+    return 0
+}
+
+relay_ready() {
+    in_router timeout 2 openssl s_client -connect "$RELAY:8443" -CAfile "$work/ca.pem" \
+        -verify_ip "$RELAY" -verify_return_error </dev/null >/dev/null 2>&1
+}
+
+setup_real_relay() {
+    real_bin=${QK_TEST_BIN:-}
+    [ -n "$real_bin" ] || { skip_feature "N2 and N3 require QK_TEST_BIN"; return 1; }
+    relay_bin=${QK_TEST_RELAY_BIN:-$(dirname "$real_bin")/qiankui-relay}
+    if [ ! -x "$real_bin" ] || [ ! -x "$relay_bin" ] || ! command -v openssl >/dev/null 2>&1; then
+        echo "FAIL  N2 and N3 require executable client and relay binaries and openssl"
+        failures=$((failures + 1))
+        return 1
+    fi
+    token=netns-test-only-token-0123456789abcdef
+    printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$RELAY" >"$work/relay.ext"
+    {
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=netns-test-ca \
+            -keyout "$work/ca.key" -out "$work/ca.pem" &&
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$RELAY" \
+                -keyout "$work/relay.key" -out "$work/relay.csr" &&
+            openssl x509 -req -in "$work/relay.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
+                -CAcreateserial -days 1 -extfile "$work/relay.ext" -out "$work/relay.pem"
+    } >"$work/openssl.log" 2>&1 || { cat "$work/openssl.log"; exit 1; }
+    ip netns exec "$internet" "$relay_bin" --listen "$RELAY:8443" --cert "$work/relay.pem" \
+        --key "$work/relay.key" --token "$token" >"$work/relay.log" 2>&1 &
+    wait_for relay_ready || { cat "$work/relay.log"; exit 1; }
+}
+
+require_real_heartbeat() {
+    if wait_for alive; then
+        echo "ok    $1"
+    else
+        echo "FAIL  $1"
+        cat "$work/run/qiankui.log" "$work/run/status.toml" "$work/relay.log" 2>/dev/null
+        exit 1
+    fi
+}
+
+rule_counters() {
+    sed -n '/^rules_generation = /p; /^rules_reload_attempts = /p' "$work/run/status.toml"
+}
+
+test_real_client() {
+    echo "== $mode: N2 real heartbeat and watchdog =="
+    dummy_port=$port
+    port=7894
+    dns_port=5355
+    strict_src=$STRICT
+    mkdir -p "$work/jffs" || exit 1
+    printf '%s\n' "$LISTED" >"$work/domestic.txt"
+    printf '%s\n' "$LISTED" >"$work/client-cidrs.txt"
+    cat >"$work/no-rules.toml" <<CONF
+schema_version = 1
+
+[[relays]]
+name = "local"
+transport = "h2-stream"
+endpoint = "https://$RELAY:8443"
+ca = "$work/ca.pem"
+ca_mode = "custom_only"
+token = "$token"
+
+[[groups]]
+name = "local"
+members = ["local"]
+
+[[inbounds]]
+name = "transparent"
+kind = "$mode"
+listen = "0.0.0.0:$port"
+group = "local"
+sniff = false
+
+[dns]
+listen = "0.0.0.0:$dns_port"
+local_upstream = "192.168.50.1:53"
+domestic_upstreams = ["192.168.50.1:53"]
+
+[health]
+interval_ms = 500
+probe_timeout_ms = 1500
+recover_threshold = 1
+wan_check_addr = "$RELAY:8443"
+heartbeat_command = ["$gateway", "heartbeat"]
+CONF
+    cp "$work/no-rules.toml" "$work/jffs/config.toml" || exit 1
+    cat >>"$work/jffs/config.toml" <<CONF
+
+[routing]
+direct_cidr_file = "$work/client-cidrs.txt"
+CONF
+    expect_success apply
+    expect_success upgrade "$real_bin"
+    require_real_heartbeat "N2: the client itself arms the heartbeat"
+    check "N2: ordinary LAN traffic reaches the relay" relayed "$(ask tcp "$OVERSEAS" 80 "$ORDINARY")"
+    check "N2: strict LAN traffic reaches the relay" relayed "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
+    old_pid=$(cat "$work/run/qiankui.pid") || exit 1
+    kill -9 "$old_pid" || exit 1
+    wait_expired "N2: heartbeat entries expire after SIGKILL"
+    check "N2: ordinary LAN traffic goes direct on expiry" direct "$(ask tcp "$OVERSEAS" 80 "$ORDINARY")"
+    check "N2: strict LAN traffic is blocked on expiry" refused "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
+    expect_success watchdog
+    check "N2: watchdog starts a different process" 1 \
+        "$(test "$old_pid" != "$(cat "$work/run/qiankui.pid")" && echo 1)"
+    require_real_heartbeat "N2: watchdog restores the real heartbeat"
+    check "N2: the restarted client intercepts traffic again" relayed "$(ask tcp "$OVERSEAS" 80 "$ORDINARY")"
+    check "N2: the strict guard survives restart" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+
+    echo "== $mode: N3 real rule reloads =="
+    # Distinct lists let us observe both routing decisions. The kernel always sends the
+    # probe for OVERSEAS to the client while its heartbeat is alive.
+    printf '%s\n' "$DOMESTIC/32" >"$work/domestic.txt"
+    printf '%s\n' "$LISTED" "$OVERSEAS/32" >"$work/client-cidrs.txt"
+    expect_success reload
+    check "N3: valid reload advances the client's generation" \
+        "$(printf 'rules_generation = 2\nrules_reload_attempts = 1')" "$(rule_counters)"
+    check "N3: valid reload replaces the kernel set" "add qiankui_cn $DOMESTIC" \
+        "$(in_router ipset save qiankui_cn | sed -n '/^add /p' | sed 's|/32$||')"
+    check "N3: the new client table sends overseas TCP directly" direct "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
+
+    old_set=$(in_router ipset save qiankui_cn)
+    printf '%s\n' "$LISTED" >"$work/domestic.txt"
+    printf '%s\n' 'invalid-cidr' >"$work/client-cidrs.txt"
+    expect_failure reload
+    check "N3: a corrupt rule file fails offline validation" 1 "$(grep -c 'pre-check failed' "$work/output")"
+    check "N3: offline rejection preserves the kernel set" "$old_set" "$(in_router ipset save qiankui_cn)"
+    check "N3: offline rejection preserves the client's table and sends no SIGHUP" \
+        "$(printf 'rules_generation = 2\nrules_reload_attempts = 1')" "$(rule_counters)"
+    check "N3: the old client table still sends overseas TCP directly" direct "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
+
+    cp "$work/no-rules.toml" "$work/jffs/config.toml" || exit 1
+    expect_success restart
+    require_real_heartbeat "N3: the client runs with no rule files"
+    expect_success reload
+    check "N3: a no-rule-files reload is acknowledged" 1 \
+        "$(grep -c 'client has no rule files to reload' "$work/output")"
+    check "N3: a no-rule-files reload still updates the kernel set" "add qiankui_cn $LISTED" \
+        "$(in_router ipset save qiankui_cn | sed -n '/^add /p')"
+    check "N3: no-rule-files reload keeps the generation" \
+        "$(printf 'rules_generation = 1\nrules_reload_attempts = 0')" "$(rule_counters)"
+    expect_success stop
+    check_direct "N4: after stopping the real client"
+    expect_success remove
+    rm -rf "$work/jffs" "$work/run"
+    strict_src=
+    port=$dummy_port
+    dns_port=
 }
 
 # A stand-in for the client: it only has to stay alive and know its version.
@@ -547,6 +856,10 @@ running_version() {
     else
         echo "not running"
     fi
+}
+
+version_is() {
+    [ "$(running_version)" = "qiankui $1" ]
 }
 
 test_upgrades() {
@@ -579,10 +892,10 @@ test_upgrades() {
     expect_failure upgrade "$work/v3"
     check "failed upgrades change nothing" "qiankui 1" "$(running_version)"
 
-    commit_secs=2
+    commit_secs=7
     expect_success upgrade "$work/v2"
     check "the unconfirmed upgrade runs" "qiankui 2" "$(running_version)"
-    sleep 6
+    wait_for version_is 1
     check "it is rolled back in time" "qiankui 1" "$(running_version)"
     commit_secs=300
 
@@ -597,6 +910,8 @@ test_upgrades() {
 }
 
 [ $# -gt 0 ] || set -- redirect tproxy
+real_ready=0
+if setup_real_relay; then real_ready=1; fi
 for mode in "$@"; do
     case $mode in
         redirect) port=7892 ;;
@@ -606,7 +921,9 @@ for mode in "$@"; do
             exit 2
             ;;
     esac
-    test_firewall
+    if test_firewall && [ "$real_ready" = 1 ]; then
+        test_real_client
+    fi
 done
 mode=redirect
 port=7892
