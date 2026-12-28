@@ -15,13 +15,15 @@ pub use compat::{CompatRelayConfig, serve_compat, serve_compat_with_shutdown};
 use std::{
     collections::HashMap,
     future::Future,
-    io,
+    io::{self, IoSlice},
     net::SocketAddr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
@@ -33,7 +35,7 @@ use http::{
     header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
@@ -81,7 +83,7 @@ const H2_CONNECTION_WINDOW: u32 = H2_MAX_CONCURRENT_STREAMS * H2_STREAM_WINDOW;
 /// dropped outright.
 const H2_IDLE_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const H2_MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
-/// Most bytes kept from a client that sends before its target is connected.
+/// Most bytes kept from a native client that sends before its target is connected.
 const MAX_EARLY_BYTES: usize = 16 * 1024;
 /// Upper bound for one upstream DNS exchange, including a TCP retry.
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -383,12 +385,105 @@ async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+/// A TCP stream that, while armed, is closed with `RST` instead of `FIN` when dropped.
+///
+/// A bridge is armed for as long as its transfer is incomplete, so that no way of ending
+/// it early (an error, or the task being aborted at the drain timeout) lets the peer take
+/// a truncated stream for a complete one.
+struct AbortOnDropTcp {
+    stream: TcpStream,
+    armed: bool,
+}
+
+impl AbortOnDropTcp {
+    /// Starts disarmed: dropping it closes the stream normally.
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            armed: false,
+        }
+    }
+}
+
+impl Drop for AbortOnDropTcp {
+    fn drop(&mut self) {
+        if self.armed {
+            abort_on_close(&self.stream);
+        }
+    }
+}
+
+impl AsyncRead for AbortOnDropTcp {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for AbortOnDropTcp {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(context, data)
+    }
+
+    // TLS counts on vectored writes: its last attempt to send an alert is a single one.
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffers: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(context)
+    }
+}
+
+/// A client transport whose socket can be armed as an [`AbortOnDropTcp`].
+trait ArmAbort {
+    fn set_armed(&mut self, armed: bool);
+}
+
+impl ArmAbort for AbortOnDropTcp {
+    fn set_armed(&mut self, armed: bool) {
+        self.armed = armed;
+    }
+}
+
+impl ArmAbort for tokio_rustls::server::TlsStream<AbortOnDropTcp> {
+    fn set_armed(&mut self, armed: bool) {
+        self.get_mut().0.set_armed(armed);
+    }
+}
+
+/// An in-memory pipe has no reset.
+#[cfg(test)]
+impl ArmAbort for tokio::io::DuplexStream {
+    fn set_armed(&mut self, _armed: bool) {}
+}
+
 async fn handle_connection(
     stream: TcpStream,
     config: Arc<RelayConfig>,
     shutdown: watch::Receiver<bool>,
 ) {
     let _ = stream.set_nodelay(true);
+    let stream = AbortOnDropTcp::new(stream);
     let Ok(handshake) = config.admission.tls_handshakes.try_acquire() else {
         return;
     };
@@ -619,13 +714,14 @@ impl Abandonable for tokio::io::DuplexStream {}
 /// Runs `dial` for as long as the client waits for it, so that a dial nobody wants any
 /// more releases its permits at once. Returns `None` once the client has given up.
 ///
-/// The client can only be watched by reading from it until `MAX_EARLY_BYTES` or EOF;
+/// The client can only be watched by reading from it until `max_early_bytes` or EOF;
 /// for HTTP/2 streams, once reading stops it continues watching for stream resets.
 /// With `end_is_abandonment`, the end of the client's data means that it gave up;
 /// otherwise it is a half-close, and only an error or reset does.
 async fn dial_while_wanted<C, F>(
     client: &mut C,
     end_is_abandonment: bool,
+    max_early_bytes: usize,
     early: &mut Vec<u8>,
     dial: F,
 ) -> Option<F::Output>
@@ -635,8 +731,8 @@ where
 {
     let abandoned = async {
         let mut chunk = [0_u8; 1024];
-        while early.len() < MAX_EARLY_BYTES {
-            let room = chunk.len().min(MAX_EARLY_BYTES - early.len());
+        while early.len() < max_early_bytes {
+            let room = chunk.len().min(max_early_bytes - early.len());
             match client.read(&mut chunk[..room]).await {
                 Ok(0) if end_is_abandonment => return,
                 Ok(0) => break,
@@ -658,16 +754,19 @@ async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayCo
     let mut early = Vec::new();
     let dial = config.policy.dial_with_deadline(target, deadline);
     // An HTTP/2 client may half-close before the answer; giving up resets the stream.
-    let Some(dialed) = dial_while_wanted(&mut tunnel, false, &mut early, dial).await else {
+    let Some(dialed) =
+        dial_while_wanted(&mut tunnel, false, MAX_EARLY_BYTES, &mut early, dial).await
+    else {
         return;
     };
     let mut outbound = match dialed {
-        Ok(outbound) => outbound,
+        Ok(outbound) => AbortOnDropTcp::new(outbound),
         Err(error) => {
             finish_with_status(&mut tunnel, StreamStatus::from_policy_error(&error)).await;
             return;
         }
     };
+    outbound.set_armed(true);
     if write_status(&mut tunnel, StreamStatus::Ok).await.is_err() {
         return;
     }
@@ -678,8 +777,8 @@ async fn relay_tcp(mut tunnel: H2TunnelStream, target: &Target, config: &RelayCo
         config.limits.bridge_idle_timeout,
     )
     .await;
-    if bridged.is_err() {
-        abort_on_close(&outbound);
+    if bridged.is_ok() {
+        outbound.set_armed(false);
     }
 }
 
@@ -821,7 +920,7 @@ fn servfail(query: &[u8]) -> Vec<u8> {
 /// Serves one legacy HTTP/1.1 `CONNECT` request.
 async fn serve_h1<S>(tls: S, config: &RelayConfig)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + ArmAbort,
 {
     let mut stream = BufReader::new(tls);
 
@@ -865,11 +964,13 @@ where
     let mut early = Vec::new();
     let dial = config.policy.dial_with_deadline(&target, deadline);
     // A CONNECT client that closes before the answer has given up.
-    let Some(dialed) = dial_while_wanted(&mut stream, true, &mut early, dial).await else {
+    let Some(dialed) =
+        dial_while_wanted(&mut stream, true, MAX_EARLY_BYTES, &mut early, dial).await
+    else {
         return;
     };
     let mut outbound = match dialed {
-        Ok(outbound) => outbound,
+        Ok(outbound) => AbortOnDropTcp::new(outbound),
         Err(PolicyError::PortDenied | PolicyError::AddressDenied) => {
             respond_and_close(&mut stream, 403, "Forbidden").await;
             return;
@@ -892,6 +993,8 @@ where
         respond_and_close(&mut stream, 503, "Service Unavailable").await;
         return;
     };
+    outbound.set_armed(true);
+    stream.get_mut().set_armed(true);
     if stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
@@ -900,15 +1003,16 @@ where
     {
         return;
     }
-    let mut stream = PrefixedStream::new(early, stream);
+    let mut tunnel = PrefixedStream::new(early, &mut stream);
     let bridged = bridge_with_idle_timeout(
-        &mut stream,
+        &mut tunnel,
         &mut outbound,
         config.limits.bridge_idle_timeout,
     )
     .await;
-    if bridged.is_err() {
-        abort_on_close(&outbound);
+    if bridged.is_ok() {
+        outbound.set_armed(false);
+        stream.get_mut().set_armed(false);
     }
 }
 
@@ -1090,7 +1194,8 @@ mod tests {
         let (connect, connected) = tokio::sync::oneshot::channel::<()>();
         let dialing = tokio::spawn(async move {
             let mut early = Vec::new();
-            let dialed = dial_while_wanted(&mut relay, false, &mut early, connected).await;
+            let dialed =
+                dial_while_wanted(&mut relay, false, MAX_EARLY_BYTES, &mut early, connected).await;
             (dialed.is_some(), early)
         });
         // More than the pipe holds, so it is read while the dial is still running; the
@@ -1112,12 +1217,14 @@ mod tests {
         let (client, mut relay) = tokio::io::duplex(64);
         drop(client);
         let mut early = Vec::new();
-        let dialed = dial_while_wanted(&mut relay, true, &mut early, never()).await;
+        let dialed =
+            dial_while_wanted(&mut relay, true, MAX_EARLY_BYTES, &mut early, never()).await;
         assert!(dialed.is_none());
 
         // A reset stream or connection reports an error.
         let mut broken = reset_reader();
-        let dialed = dial_while_wanted(&mut broken, false, &mut early, never()).await;
+        let dialed =
+            dial_while_wanted(&mut broken, false, MAX_EARLY_BYTES, &mut early, never()).await;
         assert!(dialed.is_none());
     }
 
@@ -1126,8 +1233,14 @@ mod tests {
         let (mut client, mut relay) = tokio::io::duplex(4 * MAX_EARLY_BYTES);
         client.write_all(&[1; 2 * MAX_EARLY_BYTES]).await.unwrap();
         let mut early = Vec::new();
-        let dialed =
-            dial_while_wanted(&mut relay, false, &mut early, tokio::task::yield_now()).await;
+        let dialed = dial_while_wanted(
+            &mut relay,
+            false,
+            MAX_EARLY_BYTES,
+            &mut early,
+            tokio::task::yield_now(),
+        )
+        .await;
         assert!(dialed.is_some());
         assert_eq!(early.len(), MAX_EARLY_BYTES);
     }

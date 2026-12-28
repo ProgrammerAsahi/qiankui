@@ -164,7 +164,7 @@ sudo systemctl reload caddy
 
 The relay logs `Compat listener on 127.0.0.1:8444`, where the secrets came from, and the client ids, but never a path or a UUID. These secrets are read at startup only and SIGHUP does not reload them, so restart the relay after changing them.
 
-**Destination ports.** `--ports` applies to both listeners. Its default, `80,443`, suits browsing, but an app that sends all of a phone's traffic through the relay usually needs more, for example `587` and `993` for mail and `5223` and `5228` for push notifications.
+**Destination ports.** `--ports` applies to both listeners. Its default, `80,443`, suits browsing, but an app that sends all of a phone's traffic through the relay usually needs more, for example `587` and `993` for mail and `5223` and `5228` for push notifications. A stream that carries no data for 300 seconds is closed, and WebSocket Pings do not reset that timer, so a long-lived push channel whose heartbeats are more than 5 minutes apart reconnects periodically.
 
 **Import a client.** `export-vless` prints one `vless://` URI per client. It works offline and needs the public domain name of the relay (not an IP address):
 

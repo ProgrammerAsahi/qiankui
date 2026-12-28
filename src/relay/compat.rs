@@ -13,7 +13,7 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -27,8 +27,8 @@ use tokio::{
 };
 
 use super::{
-    Abandonable, HANDSHAKE_TIMEOUT, NOT_FOUND_BODY, RelayConfig, dial_while_wanted, relay_dns,
-    shutdown_requested,
+    Abandonable, AbortOnDropTcp, ArmAbort, HANDSHAKE_TIMEOUT, NOT_FOUND_BODY, RelayConfig,
+    dial_while_wanted, relay_dns, shutdown_requested,
 };
 use crate::{
     Target,
@@ -41,7 +41,6 @@ use crate::{
     http_head::read_header,
     limits::{AcceptBackoff, Admission, accept_resilient},
     sniff::PrefixedStream,
-    socket::abort_on_close,
 };
 
 /// Compatibility connections that have not authenticated yet.
@@ -50,6 +49,15 @@ const MAX_HANDSHAKES: usize = 128;
 const REJECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// After a Close: how long the other side has to finish.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// After the relay's own Close: how long a client has to answer it. Long enough for a
+/// slow client to read the end of its download first.
+const PEER_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Once writing to the client fails: how long its upload may make no progress.
+const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most bytes kept from a client that sends before its target is connected. A WebSocket
+/// client that gives up is only noticed while it is being read, so this covers the whole
+/// of an ordinary first burst.
+const MAX_EARLY_BYTES: usize = 256 * 1024;
 
 /// The compatibility side of a relay.
 pub struct CompatRelayConfig {
@@ -58,6 +66,7 @@ pub struct CompatRelayConfig {
     credentials: CompatCredentials,
     handshakes: Admission,
     handshake_timeout: Duration,
+    peer_close_timeout: Duration,
 }
 
 impl CompatRelayConfig {
@@ -80,12 +89,20 @@ impl CompatRelayConfig {
             credentials,
             handshakes: Admission::new("compatibility handshakes", MAX_HANDSHAKES),
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            peer_close_timeout: PEER_CLOSE_TIMEOUT,
         })
     }
 
     /// Sets the deadline shared by the upgrade request and the VLESS request header.
     pub fn with_handshake_timeout(mut self, handshake_timeout: Duration) -> Self {
         self.handshake_timeout = handshake_timeout;
+        self
+    }
+
+    /// Sets how long a client has to answer the Close that the relay sends when a target
+    /// ends first. After that the stream is dropped and the target reset.
+    pub fn with_peer_close_timeout(mut self, peer_close_timeout: Duration) -> Self {
+        self.peer_close_timeout = peer_close_timeout;
         self
     }
 }
@@ -135,7 +152,7 @@ pub async fn serve_compat_with_shutdown(
     Ok(())
 }
 
-type Client = WsStream<BufReader<TcpStream>>;
+type Client = WsStream<BufReader<AbortOnDropTcp>>;
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Abandonable for WsStream<S> {}
 
@@ -173,7 +190,9 @@ async fn handle_connection(
     };
 
     match command {
-        VlessCommand::Tcp(target) => relay_tcp(client, &target, relay).await,
+        VlessCommand::Tcp(target) => {
+            relay_tcp(client, &target, relay, config.peer_close_timeout).await;
+        }
         VlessCommand::Dns => {
             client.set_write_prefix(RESPONSE_HEADER);
             relay_dns(client, relay).await;
@@ -193,7 +212,7 @@ enum Rejection {
 /// served is answered and closed here.
 async fn open(stream: TcpStream, config: &CompatRelayConfig) -> Option<(Client, VlessCommand)> {
     let deadline = Instant::now() + config.handshake_timeout;
-    let mut stream = BufReader::new(stream);
+    let mut stream = BufReader::new(AbortOnDropTcp::new(stream));
     let head = timeout_at(deadline, read_header(&mut stream)).await;
     let head = head.ok().and_then(Result::ok);
     let Some(accept) = head
@@ -243,7 +262,7 @@ async fn read_request(
 }
 
 /// Answers like an ordinary web server that has nothing at this URL.
-async fn reject_http(stream: &mut BufReader<TcpStream>, head: bool) {
+async fn reject_http(stream: &mut BufReader<AbortOnDropTcp>, head: bool) {
     let mut response = format!(
         "HTTP/1.1 404 Not Found\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
@@ -283,60 +302,114 @@ async fn close(client: &mut Client) {
     .await;
 }
 
-async fn relay_tcp(mut client: Client, target: &Target, relay: &RelayConfig) {
+async fn relay_tcp(
+    mut client: Client,
+    target: &Target,
+    relay: &RelayConfig,
+    peer_close_timeout: Duration,
+) {
     let deadline = Instant::now() + relay.policy.connect_timeout();
     let mut early = Vec::new();
     let dial = relay.policy.dial_with_deadline(target, deadline);
     // WebSocket has no half-close: a client that closes before the answer has given up.
-    let Some(Ok(mut outbound)) = dial_while_wanted(&mut client, true, &mut early, dial).await
+    let Some(Ok(outbound)) =
+        dial_while_wanted(&mut client, true, MAX_EARLY_BYTES, &mut early, dial).await
     else {
         close(&mut client).await;
         return;
     };
     client.set_write_prefix(RESPONSE_HEADER);
+    // From here on, any way out that does not disarm a side resets it.
+    let mut outbound = AbortOnDropTcp::new(outbound);
+    outbound.set_armed(true);
+    client.get_mut().get_mut().set_armed(true);
 
     let closed = Notify::new();
-    let mut tunnel = CloseWatch {
-        inner: PrefixedStream::new(early, &mut client),
-        closed: &closed,
-    };
-    // Once the client has closed, the target has this long to finish.
+    let close_sent = Notify::new();
+    let mut tunnel = CloseWatch::new(
+        PrefixedStream::new(early, &mut client),
+        &closed,
+        &close_sent,
+    );
+    // Once the client has closed, the target has a short time to finish. Once the relay
+    // has closed, the client has a longer one to answer.
     let grace = async {
-        closed.notified().await;
-        sleep(CLOSE_GRACE).await;
+        tokio::select! {
+            () = sleep_after(&closed, CLOSE_GRACE) => {}
+            () = sleep_after(&close_sent, peer_close_timeout) => {}
+        }
     };
-    tokio::pin!(grace);
     let bridged = tokio::select! {
         result = bridge_with_idle_timeout(
             &mut tunnel,
             &mut outbound,
             relay.limits.bridge_idle_timeout,
         ) => Some(result),
-        () = &mut grace => None,
+        () = grace => None,
     };
+    let download_sent = tunnel.close_delivered;
 
     if client.peer_closed() {
-        // Writing to a closed WebSocket fails, but that truncates nothing the client
-        // still wants, and the target has every byte the client sent: no reset.
+        // The target has been handed every byte the client sent: no reset.
         if matches!(bridged, Some(Err(_))) {
             let _ = outbound.shutdown().await;
-            tokio::select! {
-                () = discard(&mut outbound) => {}
-                () = &mut grace => {}
-            }
         }
+        outbound.set_armed(false);
         // Flushes the Close echo and ends the TCP stream.
         let _ = client.shutdown().await;
-    } else {
-        abort_on_close(&outbound);
-        abort_on_close(client.get_ref().get_ref());
+        client.get_mut().get_mut().set_armed(false);
+    } else if bridged.is_none() && download_sent {
+        // The client never answered the Close. Its download is complete, but its upload
+        // may not be, so only the target is reset.
+        client.get_mut().get_mut().set_armed(false);
     }
 }
 
-/// Signals the end of the client's data while a bridge holds the stream.
+/// Resolves `delay` after `signal` is notified.
+async fn sleep_after(signal: &Notify, delay: Duration) {
+    signal.notified().await;
+    sleep(delay).await;
+}
+
+/// Watches both ends of the client's stream while a bridge holds it.
+///
+/// A failed write to the client does not fail the bridge: a client may hang up right
+/// after its Close, while that Close and the end of its upload still wait to be read.
+/// What the target sends is dropped from then on, and reading the client decides how the
+/// stream ended.
 struct CloseWatch<'a, S> {
     inner: S,
+    /// Notified once the client's data has ended.
     closed: &'a Notify,
+    /// Notified once the relay's Close is waiting for the client's answer.
+    close_sent: &'a Notify,
+    /// Whether that Close was handed to the transport, after all the data.
+    close_delivered: bool,
+    /// Set by the first failed write: when the upload last made progress since.
+    write_failed: Option<Instant>,
+}
+
+impl<'a, S> CloseWatch<'a, S> {
+    fn new(inner: S, closed: &'a Notify, close_sent: &'a Notify) -> Self {
+        Self {
+            inner,
+            closed,
+            close_sent,
+            close_delivered: false,
+            write_failed: None,
+        }
+    }
+
+    /// Stands in for a write once the client cannot be written to. It gives up on an
+    /// upload that no longer moves, which a target that keeps sending would otherwise
+    /// hold open for ever.
+    fn discard_write(&mut self, error: Option<io::Error>) -> io::Result<()> {
+        let progress = *self.write_failed.get_or_insert_with(Instant::now);
+        if progress.elapsed() < UPLOAD_STALL_TIMEOUT {
+            return Ok(());
+        }
+        Err(error.unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()))
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CloseWatch<'_, S> {
@@ -349,8 +422,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for CloseWatch<'_, S> {
         let filled = buffer.filled().len();
         let had_room = buffer.remaining() > 0;
         let result = Pin::new(&mut this.inner).poll_read(context, buffer);
-        if had_room && matches!(result, Poll::Ready(Ok(()))) && buffer.filled().len() == filled {
-            this.closed.notify_one();
+        if matches!(result, Poll::Ready(Ok(()))) {
+            if let Some(progress) = &mut this.write_failed {
+                *progress = Instant::now();
+            }
+            if had_room && buffer.filled().len() == filled {
+                this.closed.notify_one();
+            }
         }
         result
     }
@@ -362,14 +440,48 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CloseWatch<'_, S> {
         context: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(context, data)
+        let this = self.get_mut();
+        let error = match this.write_failed {
+            Some(_) => None,
+            None => match ready!(Pin::new(&mut this.inner).poll_write(context, data)) {
+                Ok(written) => return Poll::Ready(Ok(written)),
+                Err(error) => Some(error),
+            },
+        };
+        Poll::Ready(this.discard_write(error).map(|()| data.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(context)
+        let this = self.get_mut();
+        let error = match this.write_failed {
+            Some(_) => None,
+            None => match ready!(Pin::new(&mut this.inner).poll_flush(context)) {
+                Ok(()) => return Poll::Ready(Ok(())),
+                Err(error) => Some(error),
+            },
+        };
+        Poll::Ready(this.discard_write(error))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+        let this = self.get_mut();
+        let error = match this.write_failed {
+            Some(_) => None,
+            None => match ready!(Pin::new(&mut this.inner).poll_shutdown(context)) {
+                Ok(()) => {
+                    this.close_delivered = true;
+                    this.close_sent.notify_one();
+                    return Poll::Ready(Ok(()));
+                }
+                Err(error) => {
+                    // A client that is there but does not read: bound its stay too.
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        this.close_sent.notify_one();
+                    }
+                    Some(error)
+                }
+            },
+        };
+        Poll::Ready(this.discard_write(error))
     }
 }

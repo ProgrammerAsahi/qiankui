@@ -133,6 +133,7 @@ response: 00 00 | data
 - Every request that is not a valid upgrade of the configured path gets the same `404 Not Found`.
 - The upgrade and the VLESS request share one 10-second deadline. On a wrong version or UUID, or a malformed request, the relay reads and discards input until that deadline and then closes with `1000`, so the moment of the close does not reveal how much it checked.
 - An authenticated request that is refused (unsupported command or flow, policy, limits, or a failed dial) is closed with `1000` at once.
+- While the destination is being dialed, the relay keeps reading the client, so that a client that gives up frees the dial at once; what it reads is sent to the destination once connected. It holds at most 256 KiB this way. A client that has sent more than that is no longer read, and if it gives up, the dial runs until it succeeds or fails (at most the connect timeout).
 - Compatibility clients share the limits on connections, streams and dials with native clients. Their handshakes have separate slots (128), so they cannot starve native TLS handshakes.
 
 ### 6.4 Closing
@@ -141,9 +142,11 @@ WebSocket has no half-close. The relay maps the two as follows:
 
 | Event | Relay action |
 |---|---|
-| Target ends its data | Close `1000` |
-| Client sends Close `1000` (or without a code) | Delivers the upload, half-closes the target, and gives it up to 5 seconds to finish |
+| Target ends its data | Close `1000`. The client has 30 seconds to answer with its own Close; after that the stream is dropped and the target connection reset |
+| Client sends Close `1000` (or without a code) | Delivers the upload, half-closes the target, and gives it up to 5 seconds to finish. This also holds if the client closes its connection right after the Close |
 | Client disconnects without Close, sends another code, or breaks the protocol | Resets the target connection |
 | An established target connection fails or is reset | Resets the client connection; never Close `1000` |
 
-On shutdown, unauthenticated connections are dropped at once and established streams get the same drain period as native ones.
+If the client can no longer be written to, the relay discards what the target sends and goes on reading the client, which decides between the two rows above; an upload that makes no progress for 30 seconds is then given up and both connections are reset.
+
+On shutdown, unauthenticated connections are dropped at once and established streams get the same drain period as native ones. A stream still running when that period ends is reset, not closed, so that a cut-off transfer cannot pass for a complete one.

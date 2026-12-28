@@ -21,12 +21,15 @@ use qiankui::{
     limits::RelayLimits,
     policy::Policy,
     relay::{self, CompatRelayConfig, RelayConfig},
-    transport::{BoxedStream, CaMode, H2StreamOptions, H2StreamTransport, OpenContext},
+    transport::{
+        BoxedStream, CaMode, H2StreamOptions, H2StreamTransport, HttpConnectOptions,
+        HttpConnectTransport, OpenContext,
+    },
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -166,7 +169,11 @@ struct Ws {
 impl Ws {
     /// Upgrades a new connection.
     async fn open(address: SocketAddr) -> Self {
-        let mut stream = TcpStream::connect(address).await.unwrap();
+        Self::upgrade(TcpStream::connect(address).await.unwrap()).await
+    }
+
+    /// Upgrades an established connection.
+    async fn upgrade(mut stream: TcpStream) -> Self {
         stream
             .write_all(upgrade_request(PATH).as_bytes())
             .await
@@ -280,6 +287,11 @@ struct Setup {
     limits: RelayLimits,
     connect_timeout: Duration,
     handshake_timeout: Duration,
+    drain_timeout: Duration,
+    peer_close_timeout: Option<Duration>,
+    /// Kernel buffer sizes of the compat listener's connections.
+    compat_send_buffer: Option<u32>,
+    compat_receive_buffer: Option<u32>,
     dns_upstream: Option<SocketAddr>,
 }
 
@@ -290,6 +302,10 @@ fn setup(ports: &[u16]) -> Setup {
         limits: RelayLimits::default(),
         connect_timeout: Duration::from_secs(10),
         handshake_timeout: Duration::from_secs(10),
+        drain_timeout: relay::DEFAULT_DRAIN_TIMEOUT,
+        peer_close_timeout: None,
+        compat_send_buffer: None,
+        compat_receive_buffer: None,
         dns_upstream: None,
     }
 }
@@ -312,23 +328,34 @@ async fn start(setup: Setup) -> Relay {
     let mut config = RelayConfig::new(&certificate, &key, Token::parse(TOKEN).unwrap(), policy)
         .unwrap()
         .with_limits(setup.limits)
-        .unwrap();
+        .unwrap()
+        .with_drain_timeout(setup.drain_timeout);
     if let Some(upstream) = setup.dns_upstream {
         config = config.with_dns_upstream(upstream);
     }
     let config = Arc::new(config);
-    let compat = Arc::new(
-        CompatRelayConfig::new(
-            config.clone(),
-            PATH,
-            CompatCredentials::single(UUID_TEXT).unwrap(),
-        )
-        .unwrap()
-        .with_handshake_timeout(setup.handshake_timeout),
-    );
+    let mut compat = CompatRelayConfig::new(
+        config.clone(),
+        PATH,
+        CompatCredentials::single(UUID_TEXT).unwrap(),
+    )
+    .unwrap()
+    .with_handshake_timeout(setup.handshake_timeout);
+    if let Some(peer_close_timeout) = setup.peer_close_timeout {
+        compat = compat.with_peer_close_timeout(peer_close_timeout);
+    }
+    let compat = Arc::new(compat);
 
     let native_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let compat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    if let Some(bytes) = setup.compat_send_buffer {
+        socket.set_send_buffer_size(bytes).unwrap();
+    }
+    if let Some(bytes) = setup.compat_receive_buffer {
+        socket.set_recv_buffer_size(bytes).unwrap();
+    }
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let compat_listener = socket.listen(1024).unwrap();
     let (stop, stopped) = watch::channel(false);
     Relay {
         native: native_listener.local_addr().unwrap(),
@@ -371,6 +398,27 @@ impl Relay {
         .await
         .unwrap()
         .expect("a native stream")
+    }
+
+    /// A stream of the legacy HTTP/1.1 `CONNECT` protocol to a local port.
+    async fn connect_stream(&self, port: u16) -> BoxedStream {
+        let mut options = HttpConnectOptions::new(
+            format!("https://{}", self.native),
+            Token::parse(TOKEN).unwrap(),
+        );
+        options.ca_path = Some(self.certificate.clone());
+        options.ca_mode = Some(CaMode::CustomOnly);
+        let transport = HttpConnectTransport::from_options(options).unwrap();
+        timeout(
+            STEP,
+            transport.open_tcp(
+                Target::new("127.0.0.1", port).unwrap(),
+                &OpenContext::with_timeout(STEP),
+            ),
+        )
+        .await
+        .unwrap()
+        .expect("a CONNECT stream")
     }
 }
 
@@ -688,8 +736,12 @@ async fn giving_up_during_the_dial_frees_it_at_once() {
     })
     .await;
 
-    for clean in [true, false] {
+    // Without and with a first burst of data behind the request.
+    for (clean, early) in [(true, 0), (false, 0), (true, 100), (false, 100)] {
         let mut waiting = Ws::request(relay.compat, &tcp_to(stalled_port)).await;
+        for _ in 0..early {
+            waiting.send(&[1; 1024]).await;
+        }
         sleep(Duration::from_millis(300)).await;
         let before = accepted.load(Ordering::SeqCst);
         let mut refused = Ws::request(relay.compat, &tcp_to(port)).await;
@@ -795,6 +847,323 @@ async fn a_closed_client_gives_its_target_a_bounded_time_to_finish() {
     let held = closed.elapsed();
     assert!(held >= Duration::from_secs(4), "{held:?}");
     assert!(held < Duration::from_secs(9), "{held:?}");
+}
+
+/// Reads a target's upload until it ends: the bytes and how it ended.
+async fn drain_target<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> (Vec<u8>, Result<(), io::ErrorKind>) {
+    let mut received = Vec::new();
+    let mut chunk = vec![0_u8; 32 * 1024];
+    loop {
+        match timeout(STEP, reader.read(&mut chunk)).await.unwrap() {
+            Ok(0) => return (received, Ok(())),
+            Ok(read) => received.extend_from_slice(&chunk[..read]),
+            Err(error) => return (received, Err(error.kind())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn streams_cut_off_by_the_drain_timeout_are_reset_on_both_sides() {
+    let (listener, port) = listen().await;
+    let mut relay = start(Setup {
+        drain_timeout: Duration::from_millis(500),
+        ..setup(&[port])
+    })
+    .await;
+    let request = [tcp_to(port), b"up".to_vec()].concat();
+    let mut busy = Ws::request(relay.compat, &request).await;
+    let mut busy_target = accept(&listener).await;
+    let mut idle = Ws::request(relay.compat, &request).await;
+    let mut idle_target = accept(&listener).await;
+    for target in [&mut busy_target, &mut idle_target] {
+        timeout(STEP, target.read_exact(&mut [0; 2]))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    idle_target.write_all(b"down").await.unwrap();
+    assert_eq!(idle.data(6).await, b"\0\0down");
+
+    relay.stop.send(true).unwrap();
+    // The upload goes on until the relay gives up on it.
+    let (mut reader, mut writer) = busy.stream.split();
+    let upload = async {
+        let chunk = frame(FIN_BINARY, &[3; 1024]);
+        while writer.write_all(&chunk).await.is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let ((_, truncated), _, ()) = timeout(STEP, async {
+        tokio::join!(
+            drain_target(&mut busy_target),
+            read_to_close(&mut reader),
+            upload
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        truncated,
+        Err(io::ErrorKind::ConnectionReset),
+        "a truncated upload looked complete"
+    );
+    // A stream with nothing in flight: only the relay's choice makes this a reset.
+    let (_, end) = drain_target(&mut idle_target).await;
+    assert_eq!(end, Err(io::ErrorKind::ConnectionReset), "idle target");
+    let end = timeout(STEP, idle.stream.read(&mut [0; 1])).await.unwrap();
+    assert_eq!(
+        end.as_ref().map_err(io::Error::kind),
+        Err(io::ErrorKind::ConnectionReset),
+        "idle client: {end:?}"
+    );
+    for server in &mut relay.servers {
+        timeout(STEP, server).await.unwrap().unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_uploads_cut_off_by_the_drain_timeout_reset_the_target() {
+    for legacy in [false, true] {
+        let (listener, port) = listen().await;
+        let relay = start(Setup {
+            drain_timeout: Duration::from_millis(500),
+            ..setup(&[port])
+        })
+        .await;
+        let mut stream = if legacy {
+            relay.connect_stream(port).await
+        } else {
+            relay.native_stream(port).await
+        };
+        stream.write_all(b"up").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut target = accept(&listener).await;
+        timeout(STEP, target.read_exact(&mut [0; 2]))
+            .await
+            .unwrap()
+            .unwrap();
+
+        relay.stop.send(true).unwrap();
+        let upload = async {
+            while stream.write_all(&[3; 1024]).await.is_ok() && stream.flush().await.is_ok() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ((_, end), ()) = timeout(STEP, async {
+            tokio::join!(drain_target(&mut target), upload)
+        })
+        .await
+        .unwrap();
+        assert_eq!(end, Err(io::ErrorKind::ConnectionReset), "legacy: {legacy}");
+    }
+}
+
+#[tokio::test]
+async fn an_idle_connect_client_cut_off_by_the_drain_timeout_is_reset() {
+    let (listener, port) = listen().await;
+    let relay = start(Setup {
+        drain_timeout: Duration::from_millis(500),
+        ..setup(&[port])
+    })
+    .await;
+    let mut stream = relay.connect_stream(port).await;
+    let _target = accept(&listener).await;
+    relay.stop.send(true).unwrap();
+    let end = timeout(STEP, stream.read(&mut [0; 1])).await.unwrap();
+    assert_eq!(
+        end.as_ref().map_err(io::Error::kind),
+        Err(io::ErrorKind::ConnectionReset),
+        "{end:?}"
+    );
+}
+
+/// Waits until the peer's kernel has acknowledged every byte written so far, so that
+/// closing the socket cannot discard any of them on this side.
+#[cfg(target_os = "linux")]
+async fn acknowledged(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let started = Instant::now();
+    loop {
+        let mut unacknowledged: libc::c_int = 0;
+        // SAFETY: the descriptor is open, and `TIOCOUTQ` (`SIOCOUTQ`) writes one `int`.
+        let result =
+            unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &raw mut unacknowledged) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        if unacknowledged == 0 {
+            return;
+        }
+        assert!(
+            started.elapsed() < STEP,
+            "{unacknowledged} bytes never left"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A target that the relay can buffer only little for: what it does not read stays in the
+/// relay's sockets. Loopback's segment size would otherwise let megabytes through.
+#[cfg(target_os = "linux")]
+fn narrow_listen() -> (TcpListener, u16) {
+    use std::os::fd::AsRawFd;
+
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 * 1024).unwrap();
+    let segment: libc::c_int = 1000;
+    // SAFETY: the descriptor is open, and `segment` is an `int` of the size passed.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_MAXSEG,
+            (&raw const segment).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(16).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+/// Xray closes its socket right after its Close, without waiting for the answer. The
+/// control, without that Close, shows that the same hang-up otherwise resets the target.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_hangs_up_after_its_close_still_delivers_the_upload() {
+    const LENGTH: usize = 655_360;
+    /// What the target leaves unread until the client is gone: more than the relay can
+    /// pass on to it, and no more than the relay's kernel can hold.
+    const HELD: usize = 160 * 1024;
+    let (listener, port) = narrow_listen();
+    let relay = start(Setup {
+        // The default cap of `net.core.rmem_max`, so every Linux host behaves alike.
+        compat_receive_buffer: Some(212_992),
+        ..setup(&[port])
+    })
+    .await;
+    let upload = pattern(LENGTH);
+    for close in [true, true, true, false] {
+        let (hung_up, gone) = oneshot::channel::<()>();
+        let mut client = Ws::request(relay.compat, &tcp_to(port)).await;
+        let target = accept(&listener).await;
+        let (mut reader, mut writer) = target.into_split();
+        let sender = tokio::spawn(async move {
+            let chunk = [7_u8; 4096];
+            loop {
+                if let Err(error) = writer.write_all(&chunk).await {
+                    break error.kind();
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        // Stops reading near the end, so that the rest of the upload, and the Close
+        // behind it, wait in the relay.
+        let target = tokio::spawn(async move {
+            let mut received = vec![0; LENGTH - HELD];
+            // In the control round the reset may already arrive here.
+            let head = timeout(STEP, reader.read_exact(&mut received))
+                .await
+                .unwrap();
+            gone.await.unwrap();
+            sleep(Duration::from_millis(200)).await;
+            let end = match head {
+                Ok(_) => {
+                    let (rest, end) = drain_target(&mut reader).await;
+                    received.extend(rest);
+                    end
+                }
+                Err(error) => Err(error.kind()),
+            };
+            (received, end, reader)
+        });
+
+        assert_eq!(&client.frame().await.1[..2], [0, 0]);
+        for chunk in upload.chunks(64 * 1024) {
+            client.send(chunk).await;
+        }
+        if close {
+            client.close().await;
+        }
+        acknowledged(&client.stream).await;
+        drop(client);
+        hung_up.send(()).unwrap();
+
+        let (received, end, _reader) = timeout(STEP, target).await.unwrap().unwrap();
+        if close {
+            assert_eq!(end, Ok(()), "after {} bytes", received.len());
+            assert!(received == upload, "{} bytes arrived", received.len());
+            // Still writable, so no reset was hiding behind the end of the stream.
+            assert!(!sender.is_finished(), "the target was reset");
+            sender.abort();
+        } else {
+            // Whichever half of the target looks first takes the error.
+            let sent = timeout(STEP, sender).await.unwrap().unwrap();
+            assert!(
+                end == Err(io::ErrorKind::ConnectionReset)
+                    || sent == io::ErrorKind::ConnectionReset,
+                "no reset: {end:?}, {sent:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The relay's own Close
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_unanswered_close_holds_its_stream_for_a_bounded_time() {
+    const GRACE: Duration = Duration::from_secs(2);
+    let (listener, port) = listen().await;
+    let (echo_port, _) = echo().await;
+    let relay = start(Setup {
+        peer_close_timeout: Some(GRACE),
+        limits: RelayLimits {
+            max_active_streams: 1,
+            ..RelayLimits::default()
+        },
+        ..setup(&[port, echo_port])
+    })
+    .await;
+
+    // A client that stays silent, and one that goes on sending.
+    for keeps_sending in [false, true] {
+        let mut client = Ws::request(relay.compat, &tcp_to(port)).await;
+        let mut target = accept(&listener).await;
+        target.write_all(b"all").await.unwrap();
+        target.shutdown().await.unwrap();
+        assert_eq!(client.closing().await, (b"\0\0all".to_vec(), 1000));
+        let closed = Instant::now();
+        let mut early = Ws::request(relay.compat, &tcp_to(echo_port)).await;
+        assert_refused(&mut early).await;
+
+        let (mut reader, mut writer) = client.stream.split();
+        let sending = async {
+            while keeps_sending && writer.write_all(&frame(FIN_BINARY, b"more")).await.is_ok() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let ((_, end), ()) = timeout(STEP, async {
+            tokio::join!(drain_target(&mut target), sending)
+        })
+        .await
+        .unwrap();
+        // The client never said that its upload was complete.
+        assert_eq!(end, Err(io::ErrorKind::ConnectionReset), "{keeps_sending}");
+        let held = closed.elapsed();
+        assert!(held >= GRACE - Duration::from_millis(500), "{held:?}");
+        assert!(held < GRACE + Duration::from_secs(3), "{held:?}");
+        if !keeps_sending {
+            // Its download was complete, so it is not reset.
+            let end = timeout(STEP, reader.read(&mut [0; 1])).await.unwrap();
+            assert!(matches!(end, Ok(0)), "{end:?}");
+        }
+        wait_until_served(relay.compat, echo_port, Duration::from_secs(5)).await;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -978,6 +1347,93 @@ async fn udp_port_53_goes_to_the_relay_resolver() {
     // A Pong may still be on its way.
     let (data, code) = client.closing().await;
     assert_eq!((data.len(), code), (0, 1000));
+}
+
+/// Answers every query with `length` bytes: truncated over UDP, so that the relay fetches
+/// the whole answer over TCP. Not every loopback interface carries large datagrams.
+async fn large_dns(length: usize) -> SocketAddr {
+    let (udp, tcp) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            break (udp, tcp);
+        }
+    };
+    let address = udp.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 512];
+        while let Ok((received, peer)) = udp.recv_from(&mut buffer).await {
+            buffer[2] |= 0x82;
+            let _ = udp.send_to(&buffer[..received], peer).await;
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp.accept().await {
+            tokio::spawn(async move {
+                let mut query = vec![0; usize::from(stream.read_u16().await.unwrap())];
+                stream.read_exact(&mut query).await.unwrap();
+                query[2] |= 0x80;
+                query.resize(length, 0);
+                stream.write_all(&length_prefixed(&query)).await.unwrap();
+            });
+        }
+    });
+    address
+}
+
+/// The relay's writer blocks in a task of its own while its reader takes Pings. The
+/// reader must not take over the writer's wakeup.
+#[tokio::test]
+async fn pings_never_stall_dns_answers_that_wait_for_the_client() {
+    /// Below the relay's limit of queries in flight, so that it goes on reading.
+    const QUERIES: u16 = 12;
+    const PADDED: usize = 4000;
+    let address = large_dns(PADDED).await;
+    let relay = start(Setup {
+        dns_upstream: Some(address),
+        compat_send_buffer: Some(4096),
+        ..setup(&[443])
+    })
+    .await;
+
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut client = Ws::upgrade(socket.connect(relay.compat).await.unwrap()).await;
+    client.send(&vless(UUID, UDP, &LOOPBACK, 53)).await;
+    for id in 0..QUERIES {
+        client.send(&length_prefixed(&dns_query(id))).await;
+    }
+    // Far more than the kernel buffers hold: the writer is now waiting for the client.
+    sleep(Duration::from_millis(300)).await;
+    for ping in 0..20_u8 {
+        client.send_frame(FIN_PING, &[ping; 100]).await;
+        sleep(Duration::from_millis(5)).await;
+    }
+    sleep(Duration::from_millis(100)).await;
+
+    let expected = 2 + usize::from(QUERIES) * (2 + PADDED);
+    let mut data = Vec::new();
+    let mut last_pong = None;
+    // Well inside the relay's own write timeout, which would end the stream.
+    timeout(Duration::from_secs(5), async {
+        while data.len() < expected || last_pong != Some(19) {
+            match read_frame(&mut client.stream).await.unwrap() {
+                (FIN_BINARY, payload) => data.extend(payload),
+                (FIN_PONG, payload) => last_pong = Some(payload[0]),
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the answers stalled");
+    assert_eq!(&data[..2], [0, 0]);
+    let mut ids: Vec<_> = data[2..]
+        .chunks(2 + PADDED)
+        .map(|response| u16::from_be_bytes([response[2], response[3]]))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..QUERIES).collect::<Vec<_>>());
+    client.close().await;
+    assert_eq!(client.closing().await, (Vec::new(), 1000));
 }
 
 #[tokio::test]
