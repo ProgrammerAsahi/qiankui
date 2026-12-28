@@ -695,6 +695,106 @@ async fn c2_resets_stay_resets_and_release_the_only_stream_slot() {
     }
 }
 
+#[tokio::test]
+async fn c2_direct_routes_propagate_resets_both_ways() {
+    use std::collections::HashMap;
+
+    use qiankui::{
+        inbound::{DirectDialer, RoutedOpener, SelfListeners, TransparentHandler},
+        routing::{RouteAction, Router, RoutingTable, SourceRule},
+    };
+
+    let (listener, port) = listen().await;
+    let table = RoutingTable::new("unused").with_source_rules(vec![SourceRule {
+        cidr: "0.0.0.0/0".parse().unwrap(),
+        action: RouteAction::Direct,
+    }]);
+    let router = Router::new(table);
+    let direct = Arc::new(
+        DirectDialer::new(Duration::from_secs(5), SelfListeners::default()).with_loopback_allowed(),
+    );
+    let groups: Arc<HashMap<String, Arc<H2StreamTransport>>> = Arc::new(HashMap::new());
+
+    // Direct SOCKS5 route: both client->target and target->client resets propagate as RST.
+    let socks_opener = Arc::new(RoutedOpener::new(
+        "socks-direct",
+        router.clone(),
+        groups.clone(),
+        direct.clone(),
+    ));
+    let socks = start_socks(socks_opener).await;
+
+    let (mut client, mut server) = tunnel(socks, &listener).await;
+    send(&mut client, &mut server, b"socks-direct-req").await;
+    send(&mut server, &mut client, b"socks-direct-resp").await;
+    client.set_zero_linger().unwrap();
+    drop(client);
+    assert_reset(&mut server).await;
+
+    let (mut client, mut server) = tunnel(socks, &listener).await;
+    send(&mut client, &mut server, b"socks-direct-req-2").await;
+    server.set_zero_linger().unwrap();
+    drop(server);
+    assert_reset(&mut client).await;
+
+    // Direct transparent route: both client->target and target->client resets propagate as RST.
+    let transparent_opener = RoutedOpener::new("tproxy-direct", router, groups, direct);
+    let handler = Arc::new(TransparentHandler::new(
+        transparent_opener,
+        SelfListeners::default(),
+        None,
+        ClientLimits::default(),
+    ));
+    let (inbound_listener, inbound_port) = listen().await;
+    let dst = SocketAddr::from(([127, 0, 0, 1], port));
+    let handler_task = handler.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, source)) = inbound_listener.accept().await {
+            let h = handler_task.clone();
+            tokio::spawn(async move {
+                h.handle(stream, source.ip(), dst).await;
+            });
+        }
+    });
+
+    // Client reset reaches direct target as RST.
+    let mut client = TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: direct.test\r\n\r\n")
+        .await
+        .unwrap();
+    let (mut server, _) = timeout(STEP, listener.accept()).await.unwrap().unwrap();
+    let mut head = vec![0_u8; 37];
+    timeout(STEP, server.read_exact(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&head, b"GET / HTTP/1.1\r\nHost: direct.test\r\n\r\n");
+    send(&mut server, &mut client, b"HTTP/1.1 200 OK\r\n\r\n").await;
+    client.set_zero_linger().unwrap();
+    drop(client);
+    assert_reset(&mut server).await;
+
+    // Target reset reaches transparent client as RST.
+    let mut client = TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: direct.test\r\n\r\n")
+        .await
+        .unwrap();
+    let (mut server, _) = timeout(STEP, listener.accept()).await.unwrap().unwrap();
+    timeout(STEP, server.read_exact(&mut head))
+        .await
+        .unwrap()
+        .unwrap();
+    server.set_zero_linger().unwrap();
+    drop(server);
+    assert_reset(&mut client).await;
+}
+
 // ---------------------------------------------------------------------------
 // C3
 
@@ -1307,21 +1407,41 @@ async fn c10_half_closed_h2_stream_reset_mid_dial_frees_relay_permits() {
     .await
     .unwrap();
 
-    // Reset after half-close; relay must immediately abort the dial and free its permits.
+    // Reset after half-close; relay must immediately abort the dial and free BOTH
+    // its active-stream permit AND its pending-dial permit (verified by a real TCP dial).
     send.send_reset(h2::Reason::CANCEL);
 
-    let ok_ping = encode_preamble(&Command::Ping(*b"freed-ok"), 0).to_vec();
+    let tcp_preamble = encode_preamble(&Command::Tcp(target(port)), 0);
     timeout(STEP, async {
         loop {
-            if frame(&sender, ok_ping.clone()).await == Outcome::Body(b"\0freed-ok".to_vec()) {
-                break;
+            let mut ready = sender.clone().ready().await.unwrap();
+            let (resp, mut req_send) = ready.send_request(raw_request(SECRET_PATH), false).unwrap();
+            req_send.send_data(tcp_preamble.clone(), false).unwrap();
+            let resp = resp.await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = H2TunnelStream::new(req_send, resp.into_body());
+            let mut status = [0_u8; 1];
+            stream.read_exact(&mut status).await.unwrap();
+            if status[0] == StreamStatus::Overloaded.as_u8() {
+                drop(stream);
+                tokio::task::yield_now().await;
+                continue;
             }
-            tokio::task::yield_now().await;
+            assert_eq!(status[0], StreamStatus::Ok.as_u8());
+            let (mut target_conn, _) = listener.accept().await.unwrap();
+            stream.write_all(b"dial-freed").await.unwrap();
+            let mut received = [0_u8; 10];
+            target_conn.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"dial-freed");
+            target_conn.write_all(b"ack-ok").await.unwrap();
+            let mut reply = [0_u8; 6];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ack-ok");
+            break;
         }
     })
     .await
     .unwrap();
-    let _ = listener;
 }
 
 // ---------------------------------------------------------------------------

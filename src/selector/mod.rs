@@ -162,7 +162,7 @@ pub struct HealthTracker {
     openings: u32,
     open_until: Instant,
     probes_in_flight: u32,
-    last_failed_epoch: Option<u64>,
+    failed_epochs: Vec<u64>,
     jitter_seed: u64,
     identity_failed: bool,
 }
@@ -177,7 +177,7 @@ impl HealthTracker {
             openings: 0,
             open_until: now,
             probes_in_flight: 0,
-            last_failed_epoch: None,
+            failed_epochs: Vec::new(),
             jitter_seed,
             identity_failed: false,
         }
@@ -239,7 +239,7 @@ impl HealthTracker {
     pub fn record_success(&mut self, admission: Admission, policy: &SelectorPolicy, now: Instant) {
         self.release(admission);
         self.consecutive_failures = 0;
-        self.last_failed_epoch = None;
+        self.failed_epochs.clear();
         self.identity_failed = false;
         match self.state {
             HealthState::Healthy => {
@@ -301,12 +301,17 @@ impl HealthTracker {
             return false;
         }
         // Only session failures carry an epoch. Independent responses on a live
-        // session each contribute to the breaker.
+        // session each contribute to the breaker; distinct dead sessions arriving
+        // interleaved (e.g. A, B, A) still count only once per epoch.
         if let Some(epoch) = session_epoch {
-            if self.last_failed_epoch == Some(epoch) {
+            if self.failed_epochs.contains(&epoch) {
                 return false;
             }
-            self.last_failed_epoch = Some(epoch);
+            const MAX_TRACKED_EPOCHS: usize = 16;
+            if self.failed_epochs.len() >= MAX_TRACKED_EPOCHS {
+                self.failed_epochs.remove(0);
+            }
+            self.failed_epochs.push(epoch);
         }
         if matches!(error, TransportError::TlsIdentityFailed(_)) {
             self.identity_failed = true;
@@ -1360,5 +1365,35 @@ mod tests {
         // A target-scoped error (e.g. HTTP 403/502/504) proves the relay is alive and recovers it.
         assert!(!tracker.record_failure(probe, &TransportError::PolicyDenied, None, &p, t1));
         assert_eq!(tracker.state(), HealthState::Healthy);
+    }
+
+    #[test]
+    fn interleaved_two_session_failures_do_not_open_breaker() {
+        let p = SelectorPolicy {
+            suspect_threshold: 1,
+            open_threshold: 3,
+            min_state_hold: Duration::ZERO,
+            ..policy()
+        };
+        let now = Instant::now();
+        let mut tracker = HealthTracker::new(42, now);
+
+        // Interleaved failures from only two distinct epochs (A, B, A, B) must count as 2 faults.
+        assert!(tracker.record_failure(Admission::Normal, &relay_error(), Some(10), &p, now));
+        assert!(tracker.record_failure(Admission::Normal, &relay_error(), Some(20), &p, now));
+        assert!(!tracker.record_failure(Admission::Normal, &relay_error(), Some(10), &p, now));
+        assert!(!tracker.record_failure(Admission::Normal, &relay_error(), Some(20), &p, now));
+        assert_eq!(tracker.state(), HealthState::Suspect);
+        assert_eq!(tracker.consecutive_failures, 2);
+
+        // A third distinct failed session opens the breaker.
+        assert!(tracker.record_failure(Admission::Normal, &relay_error(), Some(30), &p, now));
+        assert_eq!(tracker.state(), HealthState::Open);
+
+        // A subsequent recovery clears the tracked failed epochs.
+        let later = now + Duration::from_secs(60);
+        let probe = tracker.try_admit(&p, later).unwrap();
+        tracker.record_success(probe, &p, later);
+        assert!(tracker.failed_epochs.is_empty());
     }
 }

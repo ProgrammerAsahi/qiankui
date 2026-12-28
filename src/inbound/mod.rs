@@ -472,6 +472,7 @@ impl<O: StreamOpener, D: DirectConnector> TransparentHandler<O, D> {
             .await;
             if bridged.is_err() {
                 stream.get_ref().abort_on_close();
+                upstream.abort_on_close();
             }
         }
     }

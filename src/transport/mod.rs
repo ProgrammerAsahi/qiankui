@@ -20,9 +20,39 @@ pub use h2_stream::{
 };
 pub use http_connect::{HttpConnectOptions, HttpConnectTransport};
 
-pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Signals an abnormal teardown (such as TCP zero-linger RST or HTTP/2 stream reset)
+    /// when a bridged transfer fails, so the peer does not mistake truncation for EOF.
+    fn abort_on_close(&mut self) {}
+}
 
-impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+impl AsyncStream for tokio::net::TcpStream {
+    fn abort_on_close(&mut self) {
+        crate::socket::abort_on_close(self);
+    }
+}
+
+impl AsyncStream for H2TunnelStream {
+    fn abort_on_close(&mut self) {
+        self.reset();
+    }
+}
+
+impl AsyncStream for tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    fn abort_on_close(&mut self) {
+        crate::socket::abort_on_close(self.get_ref().0);
+    }
+}
+
+impl<S: AsyncStream> AsyncStream for tokio::io::BufReader<S> {
+    fn abort_on_close(&mut self) {
+        self.get_mut().abort_on_close();
+    }
+}
+
+impl AsyncStream for tokio::io::DuplexStream {}
+
+impl AsyncStream for tokio::io::Empty {}
 
 pub type BoxedStream = Box<dyn AsyncStream>;
 

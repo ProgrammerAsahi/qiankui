@@ -160,6 +160,7 @@ async fn handle_client<T>(
         .is_err()
     {
         abort_on_close(&stream);
+        upstream.abort_on_close();
     }
 }
 
@@ -376,6 +377,8 @@ mod tests {
 
     /// An upstream whose read side fails with `ConnectionReset` once the test says so.
     struct ResetOnSignal(Option<oneshot::Receiver<()>>);
+
+    impl crate::transport::AsyncStream for ResetOnSignal {}
 
     impl AsyncRead for ResetOnSignal {
         fn poll_read(

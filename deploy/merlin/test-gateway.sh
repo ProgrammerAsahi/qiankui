@@ -273,6 +273,9 @@ case "\$*" in
             exit 1
         fi
         ;;
+    *"config show")
+        echo "config show \$*" >>"$work/calls"
+        ;;
     --version) echo "qiankui candidate" ;;
     run)
         if command -v python3 >/dev/null 2>&1; then
@@ -431,6 +434,21 @@ check "macOS restart uses offline check" "check --config $work/jffs/config.toml 
 check "macOS restart reports the corrupt file" 1 "$(grep -c 'corrupt rule file' "$work/output")"
 check "macOS restart leaves the launchd service running" 0 "$(test ! -e "$work/launchctl"; echo "$?")"
 rm -f "$work/fail-check"
+
+: >"$work/no-check"
+: >"$work/calls"
+cat >"$work/macos-legacy.sh" <<SCRIPT
+$(sed -e "s|^BINARY=.*|BINARY='$work/jffs/slot-a/qiankui'|" \
+    -e "s|^CONFIG_DIR=.*|CONFIG_DIR='$work/jffs'|" \
+    -e "s|^PLIST=.*|PLIST='$work/macos.plist'|" \
+    -e '/^command=/,$d' "$here/../macos/qiankui-macos.sh")
+check_files
+SCRIPT
+rc=0
+sh "$work/macos-legacy.sh" >"$work/output" 2>&1 || rc=$?
+check "macOS preflight falls back to config show for a legacy binary" 0 "$rc"
+check "macOS legacy preflight invokes config show" 1 "$(grep -c 'config show' "$work/calls")"
+rm -f "$work/no-check"
 
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>

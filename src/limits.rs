@@ -292,6 +292,8 @@ fn is_pending_network_error(code: i32) -> bool {
             | libc::ENONET
             | libc::EHOSTUNREACH
             | libc::ENETUNREACH
+            | libc::ENOPROTOOPT
+            | libc::EOPNOTSUPP
     )
 }
 
@@ -544,6 +546,8 @@ mod tests {
             ("ENONET", libc::ENONET),
             ("EHOSTUNREACH", libc::EHOSTUNREACH),
             ("ENETUNREACH", libc::ENETUNREACH),
+            ("ENOPROTOOPT", libc::ENOPROTOOPT),
+            ("EOPNOTSUPP", libc::EOPNOTSUPP),
         ] {
             assert!(
                 is_transient_accept_error(&io::Error::from_raw_os_error(code)),

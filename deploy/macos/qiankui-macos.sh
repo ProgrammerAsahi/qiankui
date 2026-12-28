@@ -62,6 +62,10 @@ service_pid() {
         awk '$1 == "pid" && $2 == "=" { print $3; exit }'
 }
 
+supports_offline_check() {
+    "$1" --help 2>/dev/null | grep -q '^[[:space:]]*check[[:space:]]'
+}
+
 # Everything that has to be right before launchd may start the client. The check runs the
 # same code as a start, so it also covers missing token, certificate, and rule files.
 check_files() {
@@ -70,8 +74,13 @@ check_files() {
     "$BINARY" --version >/dev/null 2>&1 || die "$BINARY does not run on this Mac"
     [ -f "$CONFIG" ] ||
         die "$CONFIG is missing; start from deploy/examples/mac-gateway.toml"
-    problem=$("$BINARY" --config "$CONFIG" check 2>&1) ||
-        die "$CONFIG was rejected: $problem"
+    if supports_offline_check "$BINARY"; then
+        problem=$("$BINARY" --config "$CONFIG" check 2>&1) ||
+            die "$CONFIG was rejected: $problem"
+    else
+        problem=$("$BINARY" --config "$CONFIG" config show 2>&1) ||
+            die "$CONFIG was rejected: $problem"
+    fi
 }
 
 # launchd keeps the job for a moment after bootout returns, and refuses to load it again

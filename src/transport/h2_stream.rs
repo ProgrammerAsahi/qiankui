@@ -1177,26 +1177,34 @@ mod tests {
             .inner
             .try_reserve(&session)
             .expect("slot 1 holds one stream");
-        let inner = transport.inner.clone();
-        let waiter = tokio::spawn(async move {
-            inner
-                .checkout(
-                    Instant::now() + Duration::from_secs(2),
-                    Some(Duration::ZERO),
-                    false,
-                )
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
+        let mut checkout = std::pin::pin!(transport.inner.checkout(
+            Instant::now() + Duration::from_secs(2),
+            Some(Duration::ZERO),
+            false,
+        ));
+        let woken = Arc::new(AtomicBool::new(false));
+        struct FlagWaker(Arc<AtomicBool>);
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(FlagWaker(woken.clone())));
+        let mut cx = Context::from_waker(&waker);
+        // Deterministically advance checkout until it is parked on the blocked wait.
+        assert!(checkout.as_mut().poll(&mut cx).is_pending());
+        assert!(!woken.load(Ordering::Acquire));
+
         drop(held);
-        let (permit, fresh) = timeout(Duration::from_millis(500), waiter)
+        assert!(woken.load(Ordering::Acquire));
+        let (permit, fresh) = timeout(Duration::from_millis(500), checkout)
             .await
             .expect("checkout did not wake on sibling release")
-            .unwrap()
             .unwrap();
         assert!(!fresh);
         assert!(Arc::ptr_eq(&permit.session, &session));
+        // Slot 0 stayed locked throughout; permit came from sibling slot 1.
+        drop(_reconnecting);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
