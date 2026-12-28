@@ -247,6 +247,13 @@ reload() {
         write_status true
         return
     fi
+    if [ -e "$work/no-rule-files-new" ]; then
+        attempts=\$((attempts + 1))
+        generation=\$((generation + 1))
+        no_files=\$((no_files + 1))
+        write_status true
+        return
+    fi
     attempts=\$((attempts + 1))
     if [ -e "$work/reject-reload" ]; then
         write_status false
@@ -294,6 +301,12 @@ def on_hup(_signum, _frame):
     if os.path.exists(os.path.join(work, "ignore-reload")):
         return
     if os.path.exists(os.path.join(work, "no-rule-files")):
+        no_files[0] += 1
+        write_status(True)
+        return
+    if os.path.exists(os.path.join(work, "no-rule-files-new")):
+        attempts[0] += 1
+        gen[0] += 1
         no_files[0] += 1
         write_status(True)
         return
@@ -381,6 +394,13 @@ expect_failure reload
 check "a previous no-rule-files response cannot confirm reload" 1 \
     "$(grep -c 'did not confirm a new rules generation' "$work/output")"
 rm -f "$work/no-rule-files" "$work/ignore-reload"
+: >"$work/no-rule-files-new"
+expect_success reload
+check "reload confirms a current client no-rule-files response" 1 \
+    "$(grep -c 'lists reloaded (rules generation 4)' "$work/output")"
+check "current client no-rule-files reload advances generation" "rules_generation = 4" \
+    "$(grep '^rules_generation' "$work/run/status.toml")"
+rm -f "$work/no-rule-files-new"
 expect_success stop
 rm -f "$work/jffs/current" "$work/run/stopped" "$work/run/status.toml"
 

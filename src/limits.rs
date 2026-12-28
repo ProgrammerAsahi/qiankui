@@ -563,6 +563,29 @@ mod tests {
         }
     }
 
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_network_errnos_are_transient_accept_errors() {
+        for (name, code) in [
+            ("ENETDOWN", 50),
+            ("ENETUNREACH", 51),
+            ("EHOSTDOWN", 64),
+            ("EHOSTUNREACH", 65),
+            ("EPROTO", 100),
+        ] {
+            assert!(
+                is_transient_accept_error(&io::Error::from_raw_os_error(code)),
+                "{name}"
+            );
+        }
+        for (name, code) in [("EBADF", 9), ("EINVAL", 22)] {
+            assert!(
+                !is_transient_accept_error(&io::Error::from_raw_os_error(code)),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn backoff_is_bounded_and_resets() {
         let mut backoff = AcceptBackoff::new();

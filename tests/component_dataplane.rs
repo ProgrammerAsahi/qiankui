@@ -1261,6 +1261,69 @@ async fn c10_closing_an_http1_connect_mid_dial_frees_the_relay_permits() {
     assert_new_client_is_admitted(transport.as_ref(), &listener).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn c10_half_closed_h2_stream_reset_mid_dial_frees_relay_permits() {
+    let (listener, port) = listen().await;
+    let stalled = stalled_target().await;
+    let one_at_a_time = RelayLimits {
+        max_active_streams: 1,
+        max_pending_dials: 1,
+        ..limits()
+    };
+    let policy = policy(&[port, stalled.port], true, ABANDONED_DIAL_TIMEOUT);
+    let relay = serve_relay(h2c_config(policy, one_at_a_time)).await;
+    let tcp = TcpStream::connect(("127.0.0.1", relay)).await.unwrap();
+    let (sender, _, _driver) = raw_h2(tcp).await;
+
+    let mut ready = sender.clone().ready().await.unwrap();
+    let (_response, mut send) = ready.send_request(raw_request(SECRET_PATH), false).unwrap();
+    let preamble = encode_preamble(&Command::Tcp(target(stalled.port)), 0);
+    // Half-close the request stream before the relay finishes dialing.
+    send.send_data(preamble, true).unwrap();
+
+    // Confirm the relay's single stream/dial permit is now held by the half-closed stream.
+    let ping = encode_preamble(&Command::Ping(*b"busy-chk"), 0).to_vec();
+    timeout(STEP, async {
+        loop {
+            let mut probe = sender.clone().ready().await.unwrap();
+            let (resp, mut probe_send) =
+                probe.send_request(raw_request(SECRET_PATH), false).unwrap();
+            probe_send
+                .send_data(Bytes::from(ping.clone()), true)
+                .unwrap();
+            let resp = resp.await.unwrap();
+            if resp.status() == StatusCode::OK {
+                let mut body = resp.into_body();
+                if let Some(Ok(chunk)) = body.data().await
+                    && chunk.first() == Some(&StreamStatus::Overloaded.as_u8())
+                {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Reset after half-close; relay must immediately abort the dial and free its permits.
+    send.send_reset(h2::Reason::CANCEL);
+
+    let ok_ping = encode_preamble(&Command::Ping(*b"freed-ok"), 0).to_vec();
+    timeout(STEP, async {
+        loop {
+            if frame(&sender, ok_ping.clone()).await == Outcome::Body(b"\0freed-ok".to_vec()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let _ = listener;
+}
+
 // ---------------------------------------------------------------------------
 // C8
 

@@ -592,13 +592,30 @@ async fn finish_with_status(tunnel: &mut H2TunnelStream, status: StreamStatus) {
     }
 }
 
+trait Abandonable: AsyncRead + Unpin {
+    fn wait_abandoned(&mut self) -> impl Future<Output = ()> {
+        std::future::pending()
+    }
+}
+
+impl Abandonable for H2TunnelStream {
+    async fn wait_abandoned(&mut self) {
+        self.wait_reset().await;
+    }
+}
+
+impl<S: AsyncRead + Unpin> Abandonable for BufReader<S> {}
+
+#[cfg(test)]
+impl Abandonable for tokio::io::DuplexStream {}
+
 /// Runs `dial` for as long as the client waits for it, so that a dial nobody wants any
 /// more releases its permits at once. Returns `None` once the client has given up.
 ///
-/// The client can only be watched by reading from it. Whatever it sends before it has
-/// been answered is kept in `early`; past [`MAX_EARLY_BYTES`] it is no longer watched.
+/// The client can only be watched by reading from it until `MAX_EARLY_BYTES` or EOF;
+/// for HTTP/2 streams, once reading stops it continues watching for stream resets.
 /// With `end_is_abandonment`, the end of the client's data means that it gave up;
-/// otherwise it is a half-close, and only an error does.
+/// otherwise it is a half-close, and only an error or reset does.
 async fn dial_while_wanted<C, F>(
     client: &mut C,
     end_is_abandonment: bool,
@@ -606,7 +623,7 @@ async fn dial_while_wanted<C, F>(
     dial: F,
 ) -> Option<F::Output>
 where
-    C: AsyncRead + Unpin,
+    C: Abandonable,
     F: Future,
 {
     let abandoned = async {
@@ -620,7 +637,7 @@ where
                 Err(_) => return,
             }
         }
-        std::future::pending::<()>().await;
+        client.wait_abandoned().await;
     };
     tokio::select! {
         biased;
@@ -1106,8 +1123,9 @@ mod tests {
     }
 
     /// A reader that fails like a reset stream.
-    fn reset_reader() -> impl AsyncRead + Unpin {
+    fn reset_reader() -> impl Abandonable {
         struct Reset;
+        impl Abandonable for Reset {}
         impl AsyncRead for Reset {
             fn poll_read(
                 self: std::pin::Pin<&mut Self>,

@@ -820,7 +820,7 @@ CONF
     require_real_heartbeat "N3: the client runs with no rule files"
     expect_success reload
     check "N3: a no-rule-files reload is confirmed" 1 \
-        "$(grep -c 'client rules reloaded (generation 2)' "$work/output")"
+        "$(grep -c 'lists reloaded (rules generation 2)' "$work/output")"
     check "N3: a no-rule-files reload still updates the kernel set" "add qiankui_cn $LISTED" \
         "$(in_router ipset save qiankui_cn | sed -n '/^add /p')"
     check "N3: no-rule-files reload advances the generation" \

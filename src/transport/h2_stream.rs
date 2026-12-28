@@ -526,11 +526,14 @@ impl H2StreamTransport {
                     ));
                 }
                 Ok(Err(error)) => {
+                    let reset = error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<h2::Error>())
+                        .is_some_and(h2::Error::is_reset);
                     let error = stream_read_error(&error);
-                    let failed_epoch = stream.permit.as_ref().and_then(|permit| {
-                        (error == TransportError::SessionClosed && permit.session.is_closed())
-                            .then_some(permit.session.epoch)
-                    });
+                    let failed_epoch = (error == TransportError::SessionClosed && !reset)
+                        .then(|| stream.permit.as_ref().map(|permit| permit.session.epoch))
+                        .flatten();
                     return Err(OpenError::new(error, failed_epoch));
                 }
                 Ok(Ok(_)) => {}
@@ -593,14 +596,16 @@ impl Inner {
         mut prefer_fresh: bool,
     ) -> Result<(StreamPermit, bool), TransportError> {
         let mut full_until = None;
-        loop {
+        'outer: loop {
             let released = self.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
 
+            let mut locked = false;
             for slot in &self.slots {
                 // A connector may hold this lock while another session has capacity.
                 let Ok(mut guard) = slot.try_lock() else {
+                    locked = true;
                     continue;
                 };
                 if let Some(session) = guard.as_ref() {
@@ -613,7 +618,9 @@ impl Inner {
                 }
             }
             for slot in &self.slots {
-                let mut guard = lock_slot(slot, deadline).await?;
+                let Ok(mut guard) = slot.try_lock() else {
+                    continue;
+                };
                 if let Some(session) = guard.as_ref()
                     && !session.is_closed()
                 {
@@ -626,6 +633,27 @@ impl Inner {
                 *guard = Some(session.clone());
                 if let Some(permit) = self.try_reserve(&session) {
                     return Ok((permit, true));
+                }
+            }
+            if locked {
+                for slot in &self.slots {
+                    let mut guard = tokio::select! {
+                        () = released.as_mut() => continue 'outer,
+                        guard = lock_slot(slot, deadline) => guard?,
+                    };
+                    if let Some(session) = guard.as_ref()
+                        && !session.is_closed()
+                    {
+                        if !prefer_fresh && let Some(permit) = self.try_reserve(session) {
+                            return Ok((permit, false));
+                        }
+                        continue;
+                    }
+                    let session = self.connect(deadline).await?;
+                    *guard = Some(session.clone());
+                    if let Some(permit) = self.try_reserve(&session) {
+                        return Ok((permit, true));
+                    }
                 }
             }
             if prefer_fresh {
@@ -880,6 +908,11 @@ impl H2TunnelStream {
         self.write_closed = true;
         self.buffered.clear();
     }
+
+    /// Waits until the peer resets the stream (including after half-closing its send side).
+    pub async fn wait_reset(&mut self) {
+        let _ = std::future::poll_fn(|cx| self.send.poll_reset(cx)).await;
+    }
 }
 
 fn h2_to_io(error: h2::Error) -> io::Error {
@@ -1130,6 +1163,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_wakes_on_sibling_release_while_another_slot_connects() {
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 2,
+            max_concurrent_streams: 1,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let (session, _server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let _reconnecting = transport.inner.slots[0].lock().await;
+        *transport.inner.slots[1].lock().await = Some(session.clone());
+        let held = transport
+            .inner
+            .try_reserve(&session)
+            .expect("slot 1 holds one stream");
+        let inner = transport.inner.clone();
+        let waiter = tokio::spawn(async move {
+            inner
+                .checkout(
+                    Instant::now() + Duration::from_secs(2),
+                    Some(Duration::ZERO),
+                    false,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(held);
+        let (permit, fresh) = timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("checkout did not wake on sibling release")
+            .unwrap()
+            .unwrap();
+        assert!(!fresh);
+        assert!(Arc::ptr_eq(&permit.session, &session));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn session_drop_deduplicates_concurrent_opens_under_multithread() {
+        use crate::selector::{GroupFailurePolicy, HealthState, RelayGroup, SelectorPolicy};
+
+        for _ in 0..40 {
+            let transport = H2StreamTransport::from_options(H2StreamOptions {
+                max_connections: 1,
+                max_concurrent_streams: 64,
+                ..options("https://127.0.0.1:1")
+            })
+            .unwrap();
+            let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+            let expected_epoch = session.epoch;
+            *transport.inner.slots[0].lock().await = Some(session);
+
+            let (all_accepted_tx, all_accepted_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(async move {
+                let mut ping = server.ping_pong().unwrap();
+                let mut streams = Vec::with_capacity(32);
+                for _ in 0..32 {
+                    let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+                    let send = respond
+                        .send_response(http::Response::new(()), false)
+                        .unwrap();
+                    streams.push(send);
+                }
+                // Wait for the client to process all 32 response header frames before dropping.
+                tokio::select! {
+                    result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                    result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+                }
+                let _ = all_accepted_tx.send(());
+                drop(streams);
+                drop(server);
+            });
+
+            let group = Arc::new(
+                RelayGroup::new(
+                    "mt-drop",
+                    vec![("primary".into(), transport.clone())],
+                    SelectorPolicy::default(),
+                    GroupFailurePolicy::Reject,
+                )
+                .unwrap(),
+            );
+            let mut handles = Vec::with_capacity(32);
+            for _ in 0..32 {
+                let transport = transport.clone();
+                handles.push(tokio::spawn(async move {
+                    let ctx = OpenContext::with_timeout(Duration::from_secs(3));
+                    transport.open_dns_detailed(&ctx).await.err().unwrap()
+                }));
+            }
+            all_accepted_rx.await.unwrap();
+            server_task.await.unwrap();
+
+            for handle in handles {
+                let err = handle.await.unwrap();
+                assert_eq!(err.error, TransportError::SessionClosed);
+                assert_eq!(err.session_epoch, Some(expected_epoch));
+                group.report_failure("primary", &err.error, err.session_epoch);
+            }
+            assert_ne!(group.health("primary"), Some(HealthState::Open));
+        }
+    }
+
+    #[tokio::test]
     async fn u27_only_a_dead_h2_session_has_an_epoch_on_stream_failure() {
         use tokio::sync::mpsc;
 
@@ -1159,7 +1295,7 @@ mod tests {
                     .send_response(http::Response::new(()), false)
                     .unwrap();
                 tokio::select! {
-                    result = ping.ping(Ping::opaque()) => result.unwrap(),
+                    result = ping.ping(Ping::opaque()) => { result.unwrap(); }
                     result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
                 };
                 headers_sent.send(()).await.unwrap();
