@@ -180,6 +180,7 @@ class RotationTests(unittest.TestCase):
             env={
                 "HOME": str(self.work),
                 "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                "TMPDIR": str(self.work),
                 "QK_AZ_LOG": str(self.log),
                 "QK_AZ_SCENARIO": scenario,
                 "QK_AZ_DOUBLE": str(Path(__file__).resolve()),
