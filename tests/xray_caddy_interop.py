@@ -240,13 +240,21 @@ def test_interop(relay, xray, caddy):
             [relay, "export-vless", "--host", PUBLIC_NAME, "--port", str(https_port)],
             cwd=work, env=relay_env, check=True, capture_output=True, text=True, timeout=10,
         )
+        lines = exported.stdout.splitlines()
+        if len(lines) != 1 or any(character.isspace() for character in lines[0]):
+            raise RuntimeError("export-vless must emit exactly one URI with no whitespace")
         try:
-            share = urlsplit(exported.stdout.strip())
+            share = urlsplit(lines[0])
             endpoint = (share.scheme, share.hostname, share.port)
             query = parse_qs(share.query, keep_blank_values=True, strict_parsing=True)
         except ValueError:
             raise RuntimeError("export-vless emitted an invalid URI") from None
-        if endpoint != ("vless", PUBLIC_NAME, https_port) or share.username != client_id:
+        if (
+            endpoint != ("vless", PUBLIC_NAME, https_port)
+            or share.username != client_id
+            or share.password is not None
+            or share.path
+        ):
             raise RuntimeError("export-vless did not emit the test endpoint and client")
         expected = {
             "encryption": "none", "security": "tls", "type": "ws",
