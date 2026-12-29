@@ -37,14 +37,6 @@ def available_port():
         return sock.getsockname()[1]
 
 
-def tcp_ready(port):
-    try:
-        with socket.create_connection((LOOPBACK, port), timeout=0.2):
-            return True
-    except OSError:
-        return False
-
-
 @contextmanager
 def process(args, log, env, redact):
     with log.open("wb") as stream:
@@ -66,8 +58,8 @@ def process(args, log, env, redact):
             child.wait(timeout=3)
 
 
-def wait_ready(child, name, check):
-    deadline = time.monotonic() + 10
+def wait_ready(child, name, check, timeout=10):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = child.poll()
         if status is not None:
@@ -77,6 +69,22 @@ def wait_ready(child, name, check):
             return ready
         time.sleep(0.05)
     raise RuntimeError(f"{name} did not become ready")
+
+
+@contextmanager
+def listening_process(command, log, env, redact, ready_message):
+    # These daemons require a concrete port. Retry only an actual bind collision.
+    for attempt in range(3):
+        port = available_port()
+        with process(command(port), log, env, redact) as child:
+            try:
+                wait_ready(child, log.stem, lambda: ready_message(port) in log.read_text())
+            except RuntimeError:
+                if attempt < 2 and "address already in use" in log.read_text():
+                    continue
+                raise
+            yield child, port
+            return
 
 
 def relay_ports(log):
@@ -123,7 +131,6 @@ def caddyfile(https_port, native_port, compat_port):
 
 
 def check_path(xray, work, env, redact, share, options, target, payload, mode, compat_port):
-    socks_port = available_port()
     use_tls = mode != "ws"
     stream = {
         "network": options["type"],
@@ -141,11 +148,10 @@ def check_path(xray, work, env, redact, share, options, target, payload, mode, c
         stream["tlsSettings"] = tls
     config = {
         "log": {"loglevel": "info"},
-        "inbounds": [{"listen": LOOPBACK, "port": socks_port, "protocol": "socks"}],
         "outbounds": [{
             "protocol": "vless",
             "settings": {
-                "address": share.hostname if use_tls else LOOPBACK,
+                "address": LOOPBACK,
                 "port": share.port if use_tls else compat_port,
                 "id": share.username,
                 "encryption": options["encryption"],
@@ -154,18 +160,28 @@ def check_path(xray, work, env, redact, share, options, target, payload, mode, c
         }],
     }
     config_file = work / f"{mode}.json"
-    config_file.write_text(json.dumps(config))
     log = work / f"xray-{mode}.log"
-    with process([xray, "run", "-c", config_file], log, env, redact) as child:
-        wait_ready(child, f"Xray ({mode})", lambda: tcp_ready(socks_port))
+
+    def command(port):
+        config["inbounds"] = [{"listen": LOOPBACK, "port": port, "protocol": "socks"}]
+        config_file.write_text(json.dumps(config))
+        return [xray, "run", "-c", config_file]
+
+    with listening_process(
+        command, log, env, redact, lambda port: f"listening tcp on {LOOPBACK}:{port}",
+    ) as (child, socks_port):
         result = subprocess.run(
             ["curl", "--disable", "--noproxy", "", "--fail", "--silent", "--show-error",
              "--max-time", "8", "--proxy", f"socks5h://{LOOPBACK}:{socks_port}", target],
             env=env, capture_output=True, timeout=10,
         )
         if mode == "untrusted-wss":
-            if result.returncode == 0 or "certificate signed by unknown authority" not in log.read_text():
-                raise RuntimeError("WSS without the test CA did not fail certificate verification")
+            if result.returncode == 0:
+                raise RuntimeError("WSS accepted the certificate without the test CA")
+            wait_ready(
+                child, "Xray certificate rejection",
+                lambda: "certificate signed by unknown authority" in log.read_text(), timeout=2,
+            )
             print("ok    Xray rejects the untrusted Caddy TLS certificate")
         else:
             if result.returncode != 0:
@@ -211,21 +227,35 @@ def test_interop(relay, xray, caddy):
         ))
         native_port, compat_port = wait_ready(relay_child, "qiankui-relay", lambda: relay_ports(log))
 
-        https_port = available_port()
         config = work / "Caddyfile"
-        config.write_text(caddyfile(https_port, native_port, compat_port))
-        caddy_child = stack.enter_context(process(
-            [caddy, "run", "--adapter", "caddyfile", "--config", config], work / "caddy.log", env, redact,
+
+        def caddy_command(port):
+            config.write_text(caddyfile(port, native_port, compat_port))
+            return [caddy, "run", "--adapter", "caddyfile", "--config", config]
+
+        _, https_port = stack.enter_context(listening_process(
+            caddy_command, work / "caddy.log", env, redact, lambda _port: "serving initial configuration",
         ))
-        wait_ready(caddy_child, "Caddy", lambda: tcp_ready(https_port))
         exported = subprocess.run(
             [relay, "export-vless", "--host", PUBLIC_NAME, "--port", str(https_port)],
             cwd=work, env=relay_env, check=True, capture_output=True, text=True, timeout=10,
         )
-        share = urlsplit(exported.stdout.strip())
-        options = {name: values[0] for name, values in parse_qs(share.query, strict_parsing=True).items()}
-        if (share.scheme, share.hostname, share.port) != ("vless", PUBLIC_NAME, https_port):
-            raise RuntimeError("export-vless did not emit the loopback TLS endpoint")
+        try:
+            share = urlsplit(exported.stdout.strip())
+            endpoint = (share.scheme, share.hostname, share.port)
+            query = parse_qs(share.query, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            raise RuntimeError("export-vless emitted an invalid URI") from None
+        if endpoint != ("vless", PUBLIC_NAME, https_port) or share.username != client_id:
+            raise RuntimeError("export-vless did not emit the test endpoint and client")
+        expected = {
+            "encryption": "none", "security": "tls", "type": "ws",
+            "host": PUBLIC_NAME, "sni": PUBLIC_NAME, "path": WS_PATH, "fp": "chrome",
+        }
+        # Reject unexpected and duplicate options, including ones this Xray config does not map.
+        if query != {name: [value] for name, value in expected.items()}:
+            raise RuntimeError("export-vless emitted unexpected connection options")
+        options = {name: values[0] for name, values in query.items()}
         for mode in ("ws", "wss", "untrusted-wss"):
             check_path(xray, work, env, redact, share, options, target, payload, mode, compat_port)
 
