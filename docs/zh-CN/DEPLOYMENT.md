@@ -92,7 +92,7 @@ sudo install -m 0640 -o root -g caddy deploy/caddy/Caddyfile.example /etc/caddy/
 sudo install -m 0644 deploy/caddy/qiankui-relay-h2c.service /etc/systemd/system/qiankui-relay.service
 ```
 
-`/etc/caddy/Caddyfile` 写入了秘密路径，请只让 `root` 和 Caddy 的服务所属组可读（如发行版使用其他运行组，请相应调整 `-g caddy`）。编辑 `/etc/caddy/Caddyfile`：将 `relay.example.com` 换成你的域名，将 `/replace-with-random-path` 换成生成的路径。如果中继使用了 `--auth-header`，请在 `@tunnel` 匹配器中用该请求头代替 `Authorization`。单元文件无需修改。Caddyfile 以 `flush_interval -1` 和 `transport http { versions h2c 2 }` 代理到 `127.0.0.1:8443`，因此隧道字节会被立即转发，并通过 h2c 传输。
+`/etc/caddy/Caddyfile` 写入了秘密路径，请只让 `root` 和 Caddy 的服务所属组可读（如发行版使用其他运行组，请相应调整 `-g caddy`）。在多用户主机上还需注意，Caddy 默认监听 `localhost:2019` 的管理 API 不带认证，本机用户可经 `/config/` 读取配置；可将 `admin` 改到受权限保护的 Unix 套接字（不要直接写 `admin off`，否则 `systemctl reload caddy` 会失效）。编辑 `/etc/caddy/Caddyfile`：将 `relay.example.com` 换成你的域名，将 `/replace-with-random-path` 换成生成的路径。如果中继使用了 `--auth-header`，请在 `@tunnel` 匹配器中用该请求头代替 `Authorization`。单元文件无需修改。Caddyfile 以 `flush_interval -1` 和 `transport http { versions h2c 2 }` 代理到 `127.0.0.1:8443`，因此隧道字节会被立即转发，并通过 h2c 传输。
 
 然后启动两个服务：
 
@@ -117,7 +117,7 @@ sudo systemctl status qiankui-relay caddy
 
 中继可以另开一个监听，经同一个 Caddy 和域名，服务使用 VLESS over WebSocket 的手机与桌面应用。不传 `--compat-ws-listen` 时该功能完全关闭。这个监听使用明文 HTTP/1.1，因此中继只接受回环地址。
 
-本机用 Xray-core v26.12.22 和 `export-vless` 导出的参数做了 TCP 测试：直连回环 WebSocket 和经 Caddy v2.11.9 的 WSS 两条路径均通过。实际使用前，请在自己的应用里验证链接导入和日常连接。
+本机用 Xray-core v26.12.22 和 `export-vless` 导出的参数做了 TCP 冒烟测试：直连回环 WebSocket 和经 Caddy v2.11.9 的 WSS 两条路径均通过。实际使用前，请在自己的应用里验证链接导入和日常连接。
 
 它需要一个秘密路径和一个客户端 UUID。两者只能从文件或环境变量读取，不能从命令行传入：
 

@@ -92,7 +92,7 @@ sudo install -m 0640 -o root -g caddy deploy/caddy/Caddyfile.example /etc/caddy/
 sudo install -m 0644 deploy/caddy/qiankui-relay-h2c.service /etc/systemd/system/qiankui-relay.service
 ```
 
-Keep `/etc/caddy/Caddyfile` readable only by `root` and Caddy's service group (adjust `-g caddy` if your package uses another account), because it contains the secret path. Edit `/etc/caddy/Caddyfile`: replace `relay.example.com` with your domain and `/replace-with-random-path` with your generated path. If the relay runs with `--auth-header`, use that header in the `@tunnel` matcher instead of `Authorization`. The unit file needs no changes. The Caddyfile proxies to `127.0.0.1:8443` with `flush_interval -1` and `transport http { versions h2c 2 }`, so tunnel bytes are forwarded immediately and spoken over h2c.
+Keep `/etc/caddy/Caddyfile` readable only by `root` and Caddy's service group (adjust `-g caddy` if your package uses another account), because it contains the secret path. On a multi-user host, also note that Caddy's default local admin API (`localhost:2019`) serves `/config/` without authentication; move `admin` to a permission-restricted Unix socket instead of disabling it (`admin off` breaks `systemctl reload caddy`). Edit `/etc/caddy/Caddyfile`: replace `relay.example.com` with your domain and `/replace-with-random-path` with your generated path. If the relay runs with `--auth-header`, use that header in the `@tunnel` matcher instead of `Authorization`. The unit file needs no changes. The Caddyfile proxies to `127.0.0.1:8443` with `flush_interval -1` and `transport http { versions h2c 2 }`, so tunnel bytes are forwarded immediately and spoken over h2c.
 
 Then start both services:
 
@@ -155,7 +155,7 @@ ExecStart=
 ExecStart=/usr/local/bin/qiankui-relay --h2c --listen 127.0.0.1:8443 --credentials-file /etc/qiankui/credentials.toml --ports 80,443,587,993,5223,5228 --compat-ws-listen 127.0.0.1:8444 --compat-ws-path-file /etc/qiankui/compat-path --compat-ws-uuid-file /etc/qiankui/compat-uuid
 ```
 
-Then uncomment both the `@compat` matcher and the `handle @compat` block in `/etc/caddy/Caddyfile` (which includes `stream_close_delay 5m` so a Caddy reload does not drop active WebSocket sessions immediately), replace `/replace-with-compat-path` with the content of `/etc/qiankui/compat-path`, and restart both:
+Then uncomment both the `@compat` matcher and the `handle @compat` block in `/etc/caddy/Caddyfile` (which includes `stream_close_delay 5m` so a Caddy reload does not drop active WebSocket sessions immediately), replace `/replace-with-compat-path` with the content of `/etc/qiankui/compat-path`, then restart the relay and reload Caddy:
 
 ```sh
 sudo systemctl daemon-reload
