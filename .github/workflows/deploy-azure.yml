@@ -184,9 +184,21 @@ jobs:
           echo "APP_NAME=$app_name" >>"$GITHUB_ENV"
 
       - name: Deploy immutable image to ${{ matrix.slug }}
+        id: deploy_update
         if: steps.deploy_freshness.outputs.should_deploy == 'true'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
+            main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+            if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
+              printf 'Skipping stale update for %s in ${{ matrix.slug }} because main moved to %s before update\n' "$DEPLOY_SHA" "$main_sha"
+              echo "deployed=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           resource_group="$BASE_NAME-${{ matrix.slug }}"
           REV_SUFFIX="${DEPLOY_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           az containerapp update \
@@ -196,9 +208,10 @@ jobs:
             --revision-suffix "$REV_SUFFIX" \
             --output none
           echo "REV_SUFFIX=$REV_SUFFIX" >>"$GITHUB_ENV"
+          echo "deployed=true" >>"$GITHUB_OUTPUT"
 
       - name: Verify active revision in ${{ matrix.slug }}
-        if: steps.deploy_freshness.outputs.should_deploy == 'true'
+        if: steps.deploy_update.outputs.deployed == 'true'
         shell: bash
         env:
           EXPECTED_IMAGE: ${{ needs.publish.outputs.image }}

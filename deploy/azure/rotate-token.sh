@@ -130,15 +130,36 @@ region_slugs="$(jq -r --arg selected "$SELECTED_REGION" \
 
 regions=()
 app_names=()
+revisions=()
 while IFS= read -r region_slug; do
   [[ -n "$region_slug" ]] || continue
-  app_name="$(relay_app_name "$BASE_NAME" "$BASE_NAME-$region_slug" "$region_slug" </dev/null)"
+  resource_group="${BASE_NAME}-${region_slug}"
+  app_name="$(relay_app_name "$BASE_NAME" "$resource_group" "$region_slug" </dev/null)"
   if [[ -z "$app_name" ]]; then
-    printf 'No relay Container App found in %s\n' "$BASE_NAME-$region_slug" >&2
+    printf 'No relay Container App found in %s\n' "$resource_group" >&2
     exit 1
+  fi
+  revision="$(az containerapp show \
+    --resource-group "$resource_group" \
+    --name "$app_name" \
+    --query properties.latestReadyRevisionName \
+    --output tsv)"
+  if [[ -z "$revision" ]]; then
+    printf 'No ready revision found for %s in %s\n' "$app_name" "$resource_group" >&2
+    exit 1
+  fi
+  latest_revision="$(az containerapp show \
+    --resource-group "$resource_group" \
+    --name "$app_name" \
+    --query properties.latestRevisionName \
+    --output tsv)"
+  if [[ -n "$latest_revision" && "$latest_revision" != "$revision" ]]; then
+    printf 'Warning: latest revision %s is not ready; will restart active ready revision %s (%s)\n' \
+      "$latest_revision" "$revision" "$region_slug" >&2
   fi
   regions+=("$region_slug")
   app_names+=("$app_name")
+  revisions+=("$revision")
 done <<<"$region_slugs"
 if (( ${#regions[@]} == 0 )); then
   printf 'Region not found in %s: %s\n' "$REGIONS_FILE" "$SELECTED_REGION" >&2
@@ -172,6 +193,7 @@ fi
 for index in "${!regions[@]}"; do
   region_slug="${regions[$index]}"
   app_name="${app_names[$index]}"
+  revision="${revisions[$index]}"
   resource_group="${BASE_NAME}-${region_slug}"
   printf 'Updating token secret and restarting relay (%s)\n' "$region_slug"
   az containerapp secret set \
@@ -179,24 +201,6 @@ for index in "${!regions[@]}"; do
     --name "$app_name" \
     --secrets "relay-token=keyvaultref:$TOKEN_SECRET_ID,identityref:$RUNTIME_IDENTITY_ID" \
     --output none
-  revision="$(az containerapp show \
-    --resource-group "$resource_group" \
-    --name "$app_name" \
-    --query properties.latestReadyRevisionName \
-    --output tsv)"
-  if [[ -z "$revision" ]]; then
-    printf 'No ready revision found for %s in %s\n' "$app_name" "$resource_group" >&2
-    exit 1
-  fi
-  latest_revision="$(az containerapp show \
-    --resource-group "$resource_group" \
-    --name "$app_name" \
-    --query properties.latestRevisionName \
-    --output tsv)"
-  if [[ -n "$latest_revision" && "$latest_revision" != "$revision" ]]; then
-    printf 'Warning: latest revision %s is not ready; restarting active ready revision %s (%s)\n' \
-      "$latest_revision" "$revision" "$region_slug" >&2
-  fi
   az containerapp revision restart \
     --resource-group "$resource_group" \
     --name "$app_name" \
