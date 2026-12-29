@@ -78,6 +78,8 @@ jobs:
         run: |
           sh deploy/merlin/test-update-rules.sh
           sh deploy/merlin/test-gateway.sh
+      - name: Test Azure token rotation without Azure access
+        run: python3 deploy/azure/test_rotate_token.py
       - name: Validate Azure region manifest
         run: |
           jq -e '
