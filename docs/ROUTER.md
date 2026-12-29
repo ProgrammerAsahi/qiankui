@@ -24,7 +24,7 @@ sh deploy/merlin/probe-m0.sh --active /tmp/qiankui-router-aarch64-unknown-linux-
 
 Verify:
 - Static binary execution (`aarch64-unknown-linux-musl` runs on 64-bit kernels even with a 32-bit userland; routers with a 32-bit kernel require building `armv7` from source, as Releases do not ship `armv7` binaries).
-- `iptables` `REDIRECT` / `TPROXY` / `multiport` / `ipset` `timeout` and `swap` support.
+- `iptables` `REDIRECT` / `TPROXY` / `multiport` (required when `QK_TCP_DPORTS` lists ports, including the default `80,443`; only omitted when `QK_TCP_DPORTS=""` intercepts all TCP ports) / `ipset` `timeout` and `swap` support.
 - With `--active`, which creates and deletes a temporary set: `ipset -exist add ... timeout` renews the timeout of an existing entry. The heartbeat depends on it.
 - `awk` handles 32-bit integers correctly; `update-rules.sh` depends on it.
 - Broadcom Flow Cache / Runner (`fc` / `fcctl`) impact on native WAN throughput.

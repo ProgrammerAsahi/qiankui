@@ -536,6 +536,13 @@ test_ipv6_late() {
         "$(grep -c 'QIANKUI_STRICT was restored for QK_STRICT_SRC' "$work/output")"
     check "N6: refused apply after flush still blocks strict IPv4 overseas SSH" refused \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    # Also cover flushing QIANKUI_STRICT rules while keeping the FORWARD jump intact.
+    in_router iptables -t filter -F QIANKUI_STRICT || exit 1
+    expect_failure apply
+    check "N6: refused apply after emptying strict chain restores QIANKUI_STRICT" 1 \
+        "$(grep -c 'QIANKUI_STRICT was restored for QK_STRICT_SRC' "$work/output")"
+    check "N6: refused apply after emptying strict chain still blocks strict IPv4 overseas SSH" refused \
+        "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
     allow_ipv6=1
     expect_success apply
     allow_ipv6=

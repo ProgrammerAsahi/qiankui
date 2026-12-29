@@ -503,22 +503,43 @@ add_jumps() {
         ipt -t filter -I FORWARD -i "$QK_LAN_IF" -p udp --dport 443 -j QIANKUI_UDP
 }
 
-# Restores QIANKUI_STRICT if QK_STRICT_SRC is set and FORWARD currently has no strict jump
+# Ensures only the sets referenced by QIANKUI_STRICT exist, without touching SET_ALIVE or
+# replacing already-loaded sets of an active interception setup.
+ensure_strict_sets() {
+    set_exists "$SET_BYPASS" || load_bypass_set
+    set_exists "$SET_CN" || load_domestic_set
+}
+
+# Succeeds only when FORWARD jumps to a strict chain that still holds at least one REJECT rule.
+strict_guard_intact() {
+    strict_hooks=$(ipt -t filter -S FORWARD 2>/dev/null) || return 1
+    strict_hooked=$(printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" '
+        $1 == "-A" && $2 == "FORWARD" && $(NF - 1) == "-j" &&
+            ($NF == c || $NF == c "_NEW" || $NF == c "_TMP") { print $NF; exit }
+    ')
+    [ -n "$strict_hooked" ] || return 1
+    strict_rules=$(ipt -t filter -S "$strict_hooked" 2>/dev/null) || return 1
+    printf '%s\n' "$strict_rules" | awk -v c="$strict_hooked" '
+        $1 == "-A" && $2 == c {
+            for (i = 3; i < NF; i++) {
+                if ($i == "-j" && $(i + 1) == "REJECT") { found = 1; exit }
+            }
+        }
+        END { exit !found }
+    '
+}
+
+# Restores QIANKUI_STRICT if QK_STRICT_SRC is set and the strict guard is missing or emptied
 # (for example after the firmware flushed iptables before firewall-start ran apply).
 # Sets STRICT_GUARD_RESTORED=1 when it had to install the guard, 0 otherwise.
 restore_strict_guard_if_missing() {
     STRICT_GUARD_RESTORED=0
     [ -n "$QK_STRICT_SRC" ] || return 0
-    strict_hooks=$(ipt -t filter -S FORWARD 2>/dev/null) || return 1
-    if printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" '
-        $1 == "-A" && $2 == "FORWARD" && $(NF - 1) == "-j" &&
-            ($NF == c || $NF == c "_NEW" || $NF == c "_TMP") { found = 1 }
-        END { exit !found }
-    '; then
+    if strict_guard_intact; then
         return 0
     fi
     check_strict_sources
-    load_sets
+    ensure_strict_sets
     apply_strict_rules || return 1
     flush_flow_cache
     STRICT_GUARD_RESTORED=1

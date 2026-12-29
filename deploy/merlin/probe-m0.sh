@@ -99,15 +99,15 @@ kernel_has() {
     fi
 }
 
-# check_extension <OK if found, else this level> <label> <arguments of kernel_has...>
+# check_extension <OK if found, else this level> <label> <4 kernel_has args> [missing message]
 check_extension() {
     level=$1
     label=$2
-    shift 2
-    if state=$(kernel_has "$@"); then
+    missing_msg=${7:-not found}
+    if state=$(kernel_has "$3" "$4" "$5" "$6"); then
         row OK "$label" "$state"
     else
-        row "$level" "$label" "not found"
+        row "$level" "$label" "$missing_msg"
     fi
 }
 
@@ -207,7 +207,8 @@ check_extension WARN "match socket" socket ip_tables_matches 'xt_socket.ko*' \
     CONFIG_NETFILTER_XT_MATCH_SOCKET
 check_extension FAIL "match set" set ip_tables_matches 'xt_set.ko*' CONFIG_NETFILTER_XT_SET
 check_extension FAIL "match multiport" multiport ip_tables_matches 'xt_multiport.ko*' \
-    CONFIG_NETFILTER_XT_MATCH_MULTIPORT
+    CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
+    'not found (required for QK_TCP_DPORTS; set QK_TCP_DPORTS="" to intercept all TCP ports)'
 
 if have ipset; then
     help=$(ipset help 2>/dev/null)

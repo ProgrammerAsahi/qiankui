@@ -161,12 +161,13 @@ stage_binary() {
         say "error: cannot create $(dirname "$BINARY")" >&2
         return 1
     fi
-    if ! { cp "$1" "$BINARY.new" && chown root:wheel "$BINARY.new" && chmod 755 "$BINARY.new"; }; then
-        rm -f "$BINARY.new"
+    rm -f "$BINARY_NEW"
+    if ! { cp "$1" "$BINARY_NEW" && chown root:wheel "$BINARY_NEW" && chmod 755 "$BINARY_NEW"; }; then
+        rm -f "$BINARY_NEW"
         say "error: could not stage $BINARY" >&2
         return 1
     fi
-    candidate_binary=$BINARY.new
+    candidate_binary=$BINARY_NEW
     staged_binary=1
     return 0
 }
@@ -186,34 +187,41 @@ stage_config() {
         return 1
     fi
     # Created without access for others, since it may contain tokens.
-    if ! (umask 077 && cp "$1" "$CONFIG.new"); then
-        rm -f "$CONFIG.new"
+    rm -f "$CONFIG_NEW"
+    if ! { (umask 077 && cp "$1" "$CONFIG_NEW") && chmod 600 "$CONFIG_NEW"; }; then
+        rm -f "$CONFIG_NEW"
         say "error: could not stage $CONFIG" >&2
         return 1
     fi
-    candidate_config=$CONFIG.new
+    candidate_config=$CONFIG_NEW
     staged_config=1
     return 0
 }
 
 cleanup_staged() {
-    [ "${staged_binary:-0}" = 1 ] && rm -f "$BINARY.new"
-    [ "${staged_config:-0}" = 1 ] && rm -f "$CONFIG.new"
+    [ "${staged_binary:-0}" = 1 ] && rm -f "$BINARY_NEW"
+    [ "${staged_config:-0}" = 1 ] && rm -f "$CONFIG_NEW"
+    [ "${staged_plist:-0}" = 1 ] && rm -f "$PLIST_NEW"
 }
 
 rollback_install() {
-    if [ "${have_old_binary:-0}" = 1 ] && [ -f "$BINARY.old" ]; then
-        mv -f "$BINARY.old" "$BINARY" || say "warning: could not restore $BINARY from $BINARY.old" >&2
+    cleanup_staged
+    if [ "${have_old_binary:-0}" = 1 ] && [ -f "$BINARY_OLD" ]; then
+        mv -f "$BINARY_OLD" "$BINARY" || say "warning: could not restore $BINARY from $BINARY_OLD" >&2
     elif [ "${installed_new_binary:-0}" = 1 ]; then
         rm -f "$BINARY"
     fi
     if [ "${installed_new_config:-0}" = 1 ]; then
         rm -f "$CONFIG"
     fi
-    if [ "${have_old_plist:-0}" = 1 ] && [ -f "$PLIST.old" ]; then
-        mv -f "$PLIST.old" "$PLIST" || say "warning: could not restore $PLIST from $PLIST.old" >&2
-        unload_service 2>/dev/null || :
-        load_service >/dev/null 2>&1 || say "warning: previous service did not restart after rollback" >&2
+    if [ "${have_old_plist:-0}" = 1 ] && [ -f "$PLIST_OLD" ]; then
+        if [ "${unloaded_service:-0}" = 1 ] || [ "${installed_new_plist:-0}" = 1 ]; then
+            mv -f "$PLIST_OLD" "$PLIST" || say "warning: could not restore $PLIST from $PLIST_OLD" >&2
+            unload_service 2>/dev/null || :
+            load_service >/dev/null 2>&1 || say "warning: previous service did not restart after rollback" >&2
+        else
+            rm -f "$PLIST_OLD"
+        fi
     elif [ "${installed_new_plist:-0}" = 1 ]; then
         unload_service 2>/dev/null || :
         rm -f "$PLIST"
@@ -240,10 +248,17 @@ cmd_install() {
     fi
     mkdir -p "$STATUS_DIR" "$LOG_DIR" || die "cannot create $STATUS_DIR and $LOG_DIR"
 
+    BINARY_NEW=$BINARY.new.$$
+    CONFIG_NEW=$CONFIG.new.$$
+    BINARY_OLD=$BINARY.old.$$
+    PLIST_NEW=$PLIST.new.$$
+    PLIST_OLD=$PLIST.old.$$
+
     candidate_binary=$BINARY
     candidate_config=$CONFIG
     staged_binary=0
     staged_config=0
+    staged_plist=0
     # Validate staged files before replacing active ones so a refused config changes nothing.
     if [ -n "$new_config" ]; then
         stage_config "$new_config" || {
@@ -262,14 +277,36 @@ cmd_install() {
         exit 1
     fi
 
+    # Stage the plist before touching active files so cp/chown/chmod failures cannot leave a
+    # half-installed plist or stop a running service.
+    rm -f "$PLIST_NEW"
+    if ! { cp "$TEMPLATE" "$PLIST_NEW" && chown root:wheel "$PLIST_NEW" && chmod 644 "$PLIST_NEW"; }; then
+        rm -f "$PLIST_NEW"
+        cleanup_staged
+        die "could not stage $PLIST"
+    fi
+    staged_plist=1
+
     installed_new_config=0
     installed_new_binary=0
     have_old_binary=0
     installed_new_plist=0
     have_old_plist=0
-    if [ "$staged_config" = 1 ]; then
-        mv -f "$CONFIG.new" "$CONFIG" || {
+    unloaded_service=0
+
+    # Back up existing plist before unloading so a backup failure keeps the old service running.
+    if [ -f "$PLIST" ]; then
+        rm -f "$PLIST_OLD"
+        if ! cp -p "$PLIST" "$PLIST_OLD"; then
+            rm -f "$PLIST_OLD"
             cleanup_staged
+            die "could not back up $PLIST"
+        fi
+        have_old_plist=1
+    fi
+    if [ "$staged_config" = 1 ]; then
+        mv -f "$CONFIG_NEW" "$CONFIG" || {
+            rollback_install
             die "could not install $CONFIG"
         }
         staged_config=0
@@ -278,18 +315,17 @@ cmd_install() {
     fi
     if [ "$staged_binary" = 1 ]; then
         if [ -f "$BINARY" ]; then
-            cp -p "$BINARY" "$BINARY.old" || {
-                cleanup_staged
-                [ "$installed_new_config" = 1 ] && rm -f "$CONFIG"
+            rm -f "$BINARY_OLD"
+            cp -p "$BINARY" "$BINARY_OLD" || {
+                rm -f "$BINARY_OLD"
+                rollback_install
                 die "could not back up $BINARY"
             }
             have_old_binary=1
         fi
         # Renamed into place, because macOS kills programs whose file changes while they run.
-        mv -f "$BINARY.new" "$BINARY" || {
-            cleanup_staged
-            rm -f "$BINARY.old"
-            [ "$installed_new_config" = 1 ] && rm -f "$CONFIG"
+        mv -f "$BINARY_NEW" "$BINARY" || {
+            rollback_install
             die "could not install $BINARY"
         }
         staged_binary=0
@@ -301,24 +337,19 @@ cmd_install() {
         rollback_install
         exit 1
     fi
-    if [ -f "$PLIST" ]; then
-        cp -p "$PLIST" "$PLIST.old" || {
-            rollback_install
-            die "could not back up $PLIST"
-        }
-        have_old_plist=1
-    fi
+    unloaded_service=1
     # launchd ignores property lists that other users could change.
-    if ! { cp "$TEMPLATE" "$PLIST" && chown root:wheel "$PLIST" && chmod 644 "$PLIST"; }; then
+    if ! mv -f "$PLIST_NEW" "$PLIST"; then
         rollback_install
         die "could not install $PLIST"
     fi
+    staged_plist=0
     installed_new_plist=1
     if ! load_service; then
         rollback_install
         exit 1
     fi
-    rm -f "$BINARY.old" "$PLIST.old"
+    rm -f "$BINARY_OLD" "$PLIST_OLD"
 }
 
 cmd_uninstall() {

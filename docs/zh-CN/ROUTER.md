@@ -24,7 +24,7 @@ sh deploy/merlin/probe-m0.sh --active /tmp/qiankui-router-aarch64-unknown-linux-
 
 重点核对以下能力矩阵：
 - 静态二进制能否执行（`aarch64-unknown-linux-musl` 适用于 64 位内核机型，即使固件用户态为 32 位也可运行；32 位内核的机型需自行源码编译 `armv7`，GitHub Release 不包含 `armv7` 二进制）。
-- `iptables` `REDIRECT` / `TPROXY` / `multiport` 及 `ipset` `timeout`、`swap` 支持情况。
+- `iptables` `REDIRECT` / `TPROXY` / `multiport`（只要 `QK_TCP_DPORTS` 配置了端口列表即必需，含默认的 `80,443`；仅在显式设为 `QK_TCP_DPORTS=""` 拦截全部 TCP 端口时无需）及 `ipset` `timeout`、`swap` 支持情况。
 - 加上 `--active` 时（会创建并删除一个临时集合）：`ipset -exist add ... timeout` 能否为已有条目续期。心跳依赖这一点。
 - `awk` 能否正确处理 32 位整数，`update-rules.sh` 依赖这一点。
 - 博通 Flow Cache / Runner（`fc` / `fcctl`）硬件加速对原生宽带吞吐的影响。

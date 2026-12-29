@@ -488,7 +488,17 @@ sed -e "s|^BINARY=.*|BINARY='$work/mac-root/bin/qiankui'|" \
     -e "s|^TEMPLATE=.*|TEMPLATE='$here/../macos/com.qiankui.client.plist'|" \
     -e '/^command=/,$d' "$here/../macos/qiankui-macos.sh" >"$work/macos-install.sh"
 cat >>"$work/macos-install.sh" <<SCRIPT
-chown() { :; }
+chown() {
+    if [ -f "$work/mac-fail-plist-chown" ]; then
+        case "\$2" in
+            *.plist.new.*)
+                rm -f "$work/mac-fail-plist-chown"
+                return 1
+                ;;
+        esac
+    fi
+    return 0
+}
 plutil() { :; }
 sleep() { :; }
 launchctl() {
@@ -515,34 +525,45 @@ rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-bad" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
 check "macOS rejected first install fails" 1 "$rc"
 check "macOS rejected first install leaves no config.toml" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
-check "macOS rejected first install cleans config.toml.new" 1 "$(test -e "$work/mac-root/etc/config.toml.new"; echo "$?")"
+check "macOS rejected first install cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
 check "macOS rejected first install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
-check "macOS rejected first install cleans binary.new" 1 "$(test -e "$work/mac-root/bin/qiankui.new"; echo "$?")"
+check "macOS rejected first install cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+
+: >"$work/mac-fail-plist-chown"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
+check "macOS first install fails if plist chown fails" 1 "$rc"
+check "macOS failed plist staging leaves no plist" 1 "$(test -e "$work/mac-root/ld/com.qiankui.client.plist"; echo "$?")"
+check "macOS failed plist staging cleans plist.new" "" "$(find "$work/mac-root/ld" -name '*.plist.new*')"
+check "macOS failed plist staging leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
+check "macOS failed plist staging leaves no config" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
 
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
 check "macOS clean first install succeeds" 0 "$rc"
 check "macOS first install puts v1 in place" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
+cfg_mode=$(stat -c '%a' "$work/mac-root/etc/config.toml" 2>/dev/null || stat -f '%Lp' "$work/mac-root/etc/config.toml")
+check "macOS first install writes config with 0600" 600 "$cfg_mode"
 
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-bad" >"$work/output" 2>&1 || rc=$?
 check "macOS upgrade with rejected config fails" 1 "$rc"
 check "macOS rejected upgrade preserves v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
-check "macOS rejected upgrade cleans binary.new" 1 "$(test -e "$work/mac-root/bin/qiankui.new"; echo "$?")"
+check "macOS rejected upgrade cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
 
 : >"$work/mac-fail-bootstrap"
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
 check "macOS upgrade fails when launchd bootstrap fails" 1 "$rc"
 check "macOS failed launchd load restores v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
-check "macOS failed launchd load removes binary.old" 1 "$(test -e "$work/mac-root/bin/qiankui.old"; echo "$?")"
+check "macOS failed launchd load removes binary backups" "" "$(find "$work/mac-root/bin" -name 'qiankui.old*')"
 check "macOS failed launchd load restarts previous service" 4242 "$(cat "$work/mac-loaded" 2>/dev/null)"
 
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
 check "macOS clean upgrade succeeds" 0 "$rc"
 check "macOS clean upgrade puts v2 in place" "qiankui mac-v2-good" "$("$work/mac-root/bin/qiankui" --version)"
-check "macOS clean upgrade removes backups" 1 "$(test -e "$work/mac-root/bin/qiankui.old"; echo "$?")"
+check "macOS clean upgrade removes backups" "" "$(find "$work/mac-root/bin" "$work/mac-root/ld" -name '*.old*')"
 
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>
