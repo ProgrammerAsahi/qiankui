@@ -778,7 +778,7 @@ impl Inner {
         // The preamble is small and bounded, so buffering it ahead of capacity is safe.
         body.reserve_capacity(preamble.len());
         if body.send_data(preamble, end_of_request).is_err() {
-            return Err(classify_aborted_preamble_send(response, deadline).await);
+            return Err(classify_aborted_preamble_send(session, response, deadline).await);
         }
 
         let response = match timeout_at(deadline, response).await {
@@ -824,6 +824,7 @@ fn open_failure(error: h2::Error) -> OpenFailure {
 /// Inspects the paired response future when sending the request preamble fails because the
 /// stream or session closed between `send_request` and `send_data`.
 async fn classify_aborted_preamble_send(
+    session: &Session,
     response: h2::client::ResponseFuture,
     deadline: Instant,
 ) -> OpenFailure {
@@ -833,7 +834,38 @@ async fn classify_aborted_preamble_send(
                 status: response.status().as_u16(),
             })
         }
-        Ok(Ok(_)) => OpenFailure::Retry(TransportError::SessionClosed),
+        Ok(Ok(response)) => {
+            // 200 OK headers arrived before send_data failed. Inspect the response body so a
+            // single-stream RST_STREAM does not evict a healthy session, while a dead session
+            // still retries and attributes its epoch.
+            let mut recv = response.into_body();
+            loop {
+                match timeout_at(deadline, recv.data()).await {
+                    Ok(Some(Ok(_))) => continue,
+                    Ok(Some(Err(error))) => {
+                        return if error.is_io() || error.is_go_away() || session.is_closed() {
+                            OpenFailure::Retry(TransportError::SessionClosed)
+                        } else if error.is_reset() {
+                            OpenFailure::Fatal(TransportError::SessionClosed)
+                        } else {
+                            open_failure(error)
+                        };
+                    }
+                    Ok(None) => {
+                        return if session.is_closed() {
+                            OpenFailure::Retry(TransportError::SessionClosed)
+                        } else {
+                            OpenFailure::Fatal(TransportError::SessionClosed)
+                        };
+                    }
+                    Err(_) => {
+                        return OpenFailure::Timeout(TransportError::DeadlineExceeded {
+                            stage: "relay_response",
+                        });
+                    }
+                }
+            }
+        }
         Ok(Err(error)) => open_failure(error),
         Err(_) => OpenFailure::Timeout(TransportError::DeadlineExceeded {
             stage: "relay_response",
@@ -1341,23 +1373,26 @@ mod tests {
         .expect("session did not mark itself closed after peer drop");
         assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
         assert!(matches!(
-            classify_aborted_preamble_send(response, deadline).await,
+            classify_aborted_preamble_send(&session, response, deadline).await,
             OpenFailure::Retry(TransportError::SessionClosed)
         ));
 
-        // 2. Server answers 502 and closes the stream before send_data: preserve UnexpectedResponse.
+        // 2. Server answers 502 and resets the half-open request stream before send_data:
+        //    preserve UnexpectedResponse without closing the live session.
         let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
         let mut sender = session.sender.clone().ready().await.unwrap();
         let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
         let server_task = tokio::spawn(async move {
             let mut ping = server.ping_pong().unwrap();
             let (req, mut respond) = server.accept().await.unwrap().unwrap();
-            respond
+            let send = respond
                 .send_response(
                     http::Response::builder().status(502).body(()).unwrap(),
                     true,
                 )
                 .unwrap();
+            drop(send);
+            drop(respond);
             drop(req);
             tokio::select! {
                 result = ping.ping(Ping::opaque()) => { result.unwrap(); }
@@ -1368,9 +1403,15 @@ mod tests {
         let _server = server_task.await.unwrap();
         assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
         assert!(matches!(
-            classify_aborted_preamble_send(response, Instant::now() + Duration::from_secs(2)).await,
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
             OpenFailure::Fatal(TransportError::UnexpectedResponse { status: 502 })
         ));
+        assert!(!session.is_closed());
 
         // 3. Server drops the connection before answering at all: response carries the IO error.
         let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
@@ -1390,9 +1431,82 @@ mod tests {
         .expect("session did not mark itself closed after abrupt peer drop");
         assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
         assert!(matches!(
-            classify_aborted_preamble_send(response, Instant::now() + Duration::from_secs(2)).await,
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
             OpenFailure::Retry(TransportError::SessionClosed)
         ));
+
+        // 4. Server flushes 200 OK then resets only this stream while keeping the session alive:
+        //    must return Fatal(SessionClosed) so open() does not close a healthy session.
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut ping = server.ping_pong().unwrap();
+            let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            send.send_reset(Reason::CANCEL);
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            server
+        });
+        let _server = server_task.await.unwrap();
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            OpenFailure::Fatal(TransportError::SessionClosed)
+        ));
+        assert!(!session.is_closed());
+
+        // 5. Server sends 200 OK with END_STREAM and drops the half-open request stream while
+        //    keeping the session alive: must also return Fatal(SessionClosed), not Retry.
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut ping = server.ping_pong().unwrap();
+            let (req, mut respond) = server.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+            drop(send);
+            drop(respond);
+            drop(req);
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            server
+        });
+        let _server = server_task.await.unwrap();
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            OpenFailure::Fatal(TransportError::SessionClosed)
+        ));
+        assert!(!session.is_closed());
     }
 
     #[tokio::test]
