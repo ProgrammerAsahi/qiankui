@@ -551,9 +551,12 @@ check "macOS concurrent install is rejected while lock is active" 1 "$rc"
 check "macOS concurrent install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
 rm -rf "$work/mac-root/run/install.lock"
 
+# Stale lock (dead PID) is recovered cleanly during install.
+mkdir -p "$work/mac-root/run/install.lock"
+echo "999999" >"$work/mac-root/run/install.lock/pid"
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
-check "macOS clean first install succeeds" 0 "$rc"
+check "macOS clean first install recovers stale lock and succeeds" 0 "$rc"
 check "macOS first install puts v1 in place" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
 cfg_mode=$(stat -c '%a' "$work/mac-root/etc/config.toml" 2>/dev/null || stat -f '%Lp' "$work/mac-root/etc/config.toml")
 check "macOS first install writes config with 0600" 600 "$cfg_mode"

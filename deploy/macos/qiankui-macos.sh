@@ -211,31 +211,47 @@ release_install_lock() {
     lock_held=0
 }
 
+on_install_exit() {
+    cleanup_staged
+    release_install_lock
+}
+
 acquire_install_lock() {
     LOCK_DIR=$STATUS_DIR/install.lock
+    REAP_DIR=$STATUS_DIR/install.lock.reap
     lock_held=0
     if mkdir "$LOCK_DIR" 2>/dev/null; then
         printf '%s\n' "$$" >"$LOCK_DIR/pid"
         lock_held=1
-        trap 'release_install_lock' EXIT INT TERM
+        trap 'on_install_exit' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         return 0
     fi
-    lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || :)
-    case $lock_pid in
-        '' | *[!0-9]*) ;;
-        *)
-            if ! kill -0 "$lock_pid" 2>/dev/null; then
-                rm -f "$LOCK_DIR/pid"
-                rmdir "$LOCK_DIR" 2>/dev/null || :
-                if mkdir "$LOCK_DIR" 2>/dev/null; then
-                    printf '%s\n' "$$" >"$LOCK_DIR/pid"
-                    lock_held=1
-                    trap 'release_install_lock' EXIT INT TERM
-                    return 0
+    # Serialize stale-lock recovery so two installers cannot reap each other's fresh lock.
+    if mkdir "$REAP_DIR" 2>/dev/null; then
+        lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || :)
+        case $lock_pid in
+            '' | *[!0-9]*) ;;
+            *)
+                if ! kill -0 "$lock_pid" 2>/dev/null; then
+                    rm -f "$LOCK_DIR/pid"
+                    rmdir "$LOCK_DIR" 2>/dev/null || :
                 fi
-            fi
-            ;;
-    esac
+                ;;
+        esac
+        rmdir "$REAP_DIR" 2>/dev/null || :
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" >"$LOCK_DIR/pid"
+            lock_held=1
+            trap 'on_install_exit' EXIT
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            return 0
+        fi
+    fi
     die "another install is already running ($LOCK_DIR)"
 }
 
