@@ -527,10 +527,12 @@ test_ipv6_late() {
     expect_failure apply
     check "N6: reapply explains the IPv6 bypass" 1 "$(grep -c 'global IPv6 address.*bypass' "$work/output")"
     check "N6: refused reapply leaves IPv4 rules in place" "$v6_before" "$(rules)"
-    # Simulate a firmware firewall restart flushing FORWARD while LAN IPv6 is present.
+    # Simulate a firmware firewall restart flushing filter/FORWARD and recreating its own rule
+    # while LAN IPv6 is present.
     in_router iptables -t filter -F FORWARD &&
         in_router iptables -t filter -F QIANKUI_STRICT &&
-        in_router iptables -t filter -X QIANKUI_STRICT || exit 1
+        in_router iptables -t filter -X QIANKUI_STRICT &&
+        in_router iptables -A FORWARD -i br0 -m comment --comment 'firmware rule' -j ACCEPT || exit 1
     expect_failure apply
     check "N6: refused apply after flush reports QIANKUI_STRICT restored" 1 \
         "$(grep -c 'QIANKUI_STRICT was restored for QK_STRICT_SRC' "$work/output")"
