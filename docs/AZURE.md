@@ -188,7 +188,7 @@ Regional server certificates issued by `deploy/azure/bootstrap.sh` are valid for
 deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY --region japaneast
 ```
 
-Re-running `bootstrap.sh` reuses the existing shared CA and relay token, issues a fresh 365-day certificate for that region, and rolls a new Container App revision. Clients that already trust the shared CA need no reconfiguration.
+Re-running `bootstrap.sh` reuses the existing shared CA and relay token, issues a fresh 365-day certificate for that region, rebuilds and deploys a new relay image from your current checkout, and resets the app's `relay-token` reference back to the unversioned Key Vault secret URL (still resolving to the current active token, rather than the version-pinned reference written by `rotate-token.sh`). Clients that already trust the shared CA need no reconfiguration.
 
 ## Inspection
 

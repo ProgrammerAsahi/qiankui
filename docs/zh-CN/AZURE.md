@@ -188,7 +188,7 @@ deploy/azure/rotate-token.sh --region japaneast
 deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY --region japaneast
 ```
 
-重跑 `bootstrap.sh` 会复用现有共享 CA 与中继 Token，仅重新签发该区域的 365 天服务端证书并滚动发布新 revision；已信任该共享 CA 的客户端无需重新配置。
+重跑 `bootstrap.sh` 会复用现有共享 CA 与中继 Token、重新签发该区域的 365 天服务端证书、按当前本地代码重新构建并部署新中继镜像，同时将 `relay-token` 秘钥引用改回无版本 Key Vault URL（仍指向当前最新 Token，但不再固定为 `rotate-token.sh` 写入的特定版本号）；已信任该共享 CA 的客户端无需重新配置。
 
 ## 状态查看
 

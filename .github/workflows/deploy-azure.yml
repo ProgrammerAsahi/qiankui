@@ -10,28 +10,23 @@ permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: qiankui-azure-production
-  cancel-in-progress: false
-
 env:
   BASE_NAME: qiankui
   IMAGE_REPOSITORY: qiankui-relay
   DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
-  publish:
+  # Run freshness checks outside the deployment concurrency group so a late-finishing
+  # CI run for an older commit cannot evict a queued deployment of the latest main HEAD.
+  gate:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
-    environment: production
     outputs:
       should_deploy: ${{ steps.freshness.outputs.should_deploy }}
-      image: ${{ steps.registry.outputs.image }}
-      matrix: ${{ steps.regions.outputs.matrix }}
     steps:
       - name: Check that DEPLOY_SHA is still main HEAD
         id: freshness
@@ -52,15 +47,23 @@ jobs:
           fi
           echo "should_deploy=true" >>"$GITHUB_OUTPUT"
 
+  publish:
+    needs: gate
+    if: success() && needs.gate.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      should_deploy: ${{ steps.post_freshness.outputs.should_deploy }}
+      image: ${{ steps.registry.outputs.image }}
+      matrix: ${{ steps.regions.outputs.matrix }}
+    steps:
       - name: Check out verified revision
-        if: steps.freshness.outputs.should_deploy == 'true'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ env.DEPLOY_SHA }}
 
       - name: Resolve regional deployment matrix
         id: regions
-        if: steps.freshness.outputs.should_deploy == 'true'
         shell: bash
         run: |
           matrix="$(jq -c '{include: [.regions[] | {slug: .slug, location: .location}]}' deploy/azure/regions.json)"
@@ -71,7 +74,6 @@ jobs:
           echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
 
       - name: Sign in to Azure with OIDC
-        if: steps.freshness.outputs.should_deploy == 'true'
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -80,7 +82,6 @@ jobs:
 
       - name: Resolve registry
         id: registry
-        if: steps.freshness.outputs.should_deploy == 'true'
         shell: bash
         run: |
           registry_name="${{ vars.AZURE_ACR_NAME }}"
@@ -94,11 +95,9 @@ jobs:
           az acr login --name "$registry_name"
 
       - name: Set up Docker Buildx
-        if: steps.freshness.outputs.should_deploy == 'true'
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Build and push relay image once
-        if: steps.freshness.outputs.should_deploy == 'true'
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -110,6 +109,25 @@ jobs:
           provenance: mode=max
           sbom: true
 
+      - name: Re-check main HEAD before queueing regional rollout
+        id: post_freshness
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
+            echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
+            printf 'Skipping stale rollout for %s because main moved to %s during image build\n' "$DEPLOY_SHA" "$main_sha"
+            echo "should_deploy=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+
   deploy:
     needs: publish
     if: success() && needs.publish.outputs.should_deploy == 'true'
@@ -118,8 +136,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.publish.outputs.matrix || '{"include":[]}') }}
+    concurrency:
+      group: qiankui-azure-production-${{ matrix.slug }}
+      cancel-in-progress: false
     steps:
+      - name: Re-verify DEPLOY_SHA is still main HEAD
+        id: deploy_freshness
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
+            echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
+            printf 'Skipping stale rollout for %s in ${{ matrix.slug }} because main is now at %s\n' "$DEPLOY_SHA" "$main_sha"
+            echo "should_deploy=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+
       - name: Sign in to Azure with OIDC
+        if: steps.deploy_freshness.outputs.should_deploy == 'true'
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -129,6 +170,7 @@ jobs:
       # The app name is configurable at bootstrap, so look it up. Keep the query
       # in step with deploy/azure/app-name.sh.
       - name: Find the relay app in ${{ matrix.slug }}
+        if: steps.deploy_freshness.outputs.should_deploy == 'true'
         shell: bash
         run: |
           app_name="$(az containerapp list \
@@ -142,6 +184,7 @@ jobs:
           echo "APP_NAME=$app_name" >>"$GITHUB_ENV"
 
       - name: Deploy immutable image to ${{ matrix.slug }}
+        if: steps.deploy_freshness.outputs.should_deploy == 'true'
         shell: bash
         run: |
           resource_group="$BASE_NAME-${{ matrix.slug }}"
@@ -155,6 +198,7 @@ jobs:
           echo "REV_SUFFIX=$REV_SUFFIX" >>"$GITHUB_ENV"
 
       - name: Verify active revision in ${{ matrix.slug }}
+        if: steps.deploy_freshness.outputs.should_deploy == 'true'
         shell: bash
         env:
           EXPECTED_IMAGE: ${{ needs.publish.outputs.image }}
