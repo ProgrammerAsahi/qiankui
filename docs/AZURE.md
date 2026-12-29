@@ -176,11 +176,19 @@ deploy/azure/rotate-token.sh
 deploy/azure/configure-client.sh --region japaneast
 ```
 
-To restart only one region after rotation:
+To re-sync and restart only one region using the current Key Vault token (without rotating the global token, for example to recover a region after a partial rotation):
 
 ```sh
 deploy/azure/rotate-token.sh --region japaneast
 ```
+
+Regional server certificates issued by `deploy/azure/bootstrap.sh` are valid for **365 days** (while the shared private CA is valid for 10 years). `Deploy Azure` only replaces the container image and does not renew certificates. Before a regional certificate expires, re-run `bootstrap.sh` from an up-to-date `main` checkout:
+
+```sh
+deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY --region japaneast
+```
+
+Re-running `bootstrap.sh` reuses the existing shared CA and relay token, issues a fresh 365-day certificate for that region, and rolls a new Container App revision. Clients that already trust the shared CA need no reconfiguration.
 
 ## Inspection
 

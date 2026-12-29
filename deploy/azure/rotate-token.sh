@@ -11,7 +11,7 @@ usage() {
     "Usage: deploy/azure/rotate-token.sh [options]" \
     "" \
     "Options:" \
-    "  --region SLUG           Restart only one configured region" \
+    "  --region SLUG           Re-sync and restart only one configured region using the current token" \
     "  --shared-resource-group Shared resource group (default: <name>-shared)" \
     "  --name                  Common project name (default: qiankui)"
 }
@@ -99,11 +99,11 @@ wait_for_revision() {
     fi
     sleep 10
   done
-  printf 'Revision %s did not become healthy after token rotation\n' "$revision" >&2
+  printf 'Revision %s did not become healthy after token update\n' "$revision" >&2
   return 1
 }
 
-# Find every relay first, so that nothing is rotated if one cannot be found.
+# Find every target relay first, so that nothing is changed if one cannot be found.
 regions=()
 app_names=()
 while IFS= read -r region_slug; do
@@ -125,14 +125,26 @@ fi
 KEY_VAULT_NAME="$(shared_output keyVaultName)"
 RUNTIME_IDENTITY_ID="$(shared_output runtimeIdentityId)"
 
-openssl rand -hex 32 | tr -d '\r\n' >"$TEMPORARY/relay-token"
-TOKEN_SECRET_ID="$(az keyvault secret set \
-  --vault-name "$KEY_VAULT_NAME" \
-  --name relay-token \
-  --file "$TEMPORARY/relay-token" \
-  --content-type text/plain \
-  --query id \
-  --output tsv)"
+if [[ -z "$SELECTED_REGION" ]]; then
+  openssl rand -hex 32 | tr -d '\r\n' >"$TEMPORARY/relay-token"
+  TOKEN_SECRET_ID="$(az keyvault secret set \
+    --vault-name "$KEY_VAULT_NAME" \
+    --name relay-token \
+    --file "$TEMPORARY/relay-token" \
+    --content-type text/plain \
+    --query id \
+    --output tsv)"
+else
+  TOKEN_SECRET_ID="$(az keyvault secret show \
+    --vault-name "$KEY_VAULT_NAME" \
+    --name relay-token \
+    --query id \
+    --output tsv)"
+  if [[ -z "$TOKEN_SECRET_ID" ]]; then
+    printf 'Could not read current relay-token secret version from %s\n' "$KEY_VAULT_NAME" >&2
+    exit 1
+  fi
+fi
 
 for index in "${!regions[@]}"; do
   region_slug="${regions[$index]}"
@@ -157,4 +169,8 @@ for index in "${!regions[@]}"; do
   wait_for_revision "$resource_group" "$app_name" "$revision"
 done
 
-printf 'Relay token rotated and selected revisions are healthy. Run configure-client.sh to update local clients.\n'
+if [[ -z "$SELECTED_REGION" ]]; then
+  printf 'Relay token rotated and all regions are healthy. Run configure-client.sh to update local clients.\n'
+else
+  printf 'Region %s re-synced to the current relay token and healthy.\n' "$SELECTED_REGION"
+fi

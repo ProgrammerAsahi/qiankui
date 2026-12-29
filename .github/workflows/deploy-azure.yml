@@ -29,16 +29,38 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     outputs:
+      should_deploy: ${{ steps.freshness.outputs.should_deploy }}
       image: ${{ steps.registry.outputs.image }}
       matrix: ${{ steps.regions.outputs.matrix }}
     steps:
+      - name: Check that DEPLOY_SHA is still main HEAD
+        id: freshness
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
+            echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
+            printf 'Skipping stale CI run for %s because main is now at %s\n' "$DEPLOY_SHA" "$main_sha"
+            echo "should_deploy=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+
       - name: Check out verified revision
+        if: steps.freshness.outputs.should_deploy == 'true'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ env.DEPLOY_SHA }}
 
       - name: Resolve regional deployment matrix
         id: regions
+        if: steps.freshness.outputs.should_deploy == 'true'
         shell: bash
         run: |
           matrix="$(jq -c '{include: [.regions[] | {slug: .slug, location: .location}]}' deploy/azure/regions.json)"
@@ -49,6 +71,7 @@ jobs:
           echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
 
       - name: Sign in to Azure with OIDC
+        if: steps.freshness.outputs.should_deploy == 'true'
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -57,6 +80,7 @@ jobs:
 
       - name: Resolve registry
         id: registry
+        if: steps.freshness.outputs.should_deploy == 'true'
         shell: bash
         run: |
           registry_name="${{ vars.AZURE_ACR_NAME }}"
@@ -70,9 +94,11 @@ jobs:
           az acr login --name "$registry_name"
 
       - name: Set up Docker Buildx
+        if: steps.freshness.outputs.should_deploy == 'true'
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Build and push relay image once
+        if: steps.freshness.outputs.should_deploy == 'true'
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -86,11 +112,12 @@ jobs:
 
   deploy:
     needs: publish
+    if: success() && needs.publish.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
     environment: production
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.publish.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.publish.outputs.matrix || '{"include":[]}') }}
     steps:
       - name: Sign in to Azure with OIDC
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
