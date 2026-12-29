@@ -521,13 +521,16 @@ launchctl() {
 cmd_install "\$@"
 SCRIPT
 
+: >"$work/mac-root/bin/qiankui.new.999999"
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-bad" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
 check "macOS rejected first install fails" 1 "$rc"
 check "macOS rejected first install leaves no config.toml" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
 check "macOS rejected first install cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
 check "macOS rejected first install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
-check "macOS rejected first install cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+check "macOS rejected first install preserves other PID staged file" 0 "$(test -e "$work/mac-root/bin/qiankui.new.999999"; echo "$?")"
+check "macOS rejected first install cleans only its own staged binary" "$work/mac-root/bin/qiankui.new.999999" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+rm -f "$work/mac-root/bin/qiankui.new.999999"
 
 : >"$work/mac-fail-plist-chown"
 rc=0
@@ -535,8 +538,18 @@ sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml
 check "macOS first install fails if plist chown fails" 1 "$rc"
 check "macOS failed plist staging leaves no plist" 1 "$(test -e "$work/mac-root/ld/com.qiankui.client.plist"; echo "$?")"
 check "macOS failed plist staging cleans plist.new" "" "$(find "$work/mac-root/ld" -name '*.plist.new*')"
+check "macOS failed plist staging cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+check "macOS failed plist staging cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
 check "macOS failed plist staging leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
 check "macOS failed plist staging leaves no config" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
+
+mkdir -p "$work/mac-root/run/install.lock"
+echo "$$" >"$work/mac-root/run/install.lock/pid"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
+check "macOS concurrent install is rejected while lock is active" 1 "$rc"
+check "macOS concurrent install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
+rm -rf "$work/mac-root/run/install.lock"
 
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
@@ -559,11 +572,20 @@ check "macOS failed launchd load restores v1 binary" "qiankui mac-v1" "$("$work/
 check "macOS failed launchd load removes binary backups" "" "$(find "$work/mac-root/bin" -name 'qiankui.old*')"
 check "macOS failed launchd load restarts previous service" 4242 "$(cat "$work/mac-loaded" 2>/dev/null)"
 
+rm -f "$work/mac-loaded"
+: >"$work/mac-fail-bootstrap"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
+check "macOS upgrade while stopped fails when launchd bootstrap fails" 1 "$rc"
+check "macOS failed upgrade while stopped restores v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
+check "macOS failed upgrade while stopped keeps service stopped" 1 "$(test -e "$work/mac-loaded"; echo "$?")"
+
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
 check "macOS clean upgrade succeeds" 0 "$rc"
 check "macOS clean upgrade puts v2 in place" "qiankui mac-v2-good" "$("$work/mac-root/bin/qiankui" --version)"
 check "macOS clean upgrade removes backups" "" "$(find "$work/mac-root/bin" "$work/mac-root/ld" -name '*.old*')"
+check "macOS clean upgrade releases install lock" 1 "$(test -e "$work/mac-root/run/install.lock"; echo "$?")"
 
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>

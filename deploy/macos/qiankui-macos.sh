@@ -204,6 +204,41 @@ cleanup_staged() {
     [ "${staged_plist:-0}" = 1 ] && rm -f "$PLIST_NEW"
 }
 
+release_install_lock() {
+    [ "${lock_held:-0}" = 1 ] || return 0
+    rm -f "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || :
+    lock_held=0
+}
+
+acquire_install_lock() {
+    LOCK_DIR=$STATUS_DIR/install.lock
+    lock_held=0
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" >"$LOCK_DIR/pid"
+        lock_held=1
+        trap 'release_install_lock' EXIT INT TERM
+        return 0
+    fi
+    lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || :)
+    case $lock_pid in
+        '' | *[!0-9]*) ;;
+        *)
+            if ! kill -0 "$lock_pid" 2>/dev/null; then
+                rm -f "$LOCK_DIR/pid"
+                rmdir "$LOCK_DIR" 2>/dev/null || :
+                if mkdir "$LOCK_DIR" 2>/dev/null; then
+                    printf '%s\n' "$$" >"$LOCK_DIR/pid"
+                    lock_held=1
+                    trap 'release_install_lock' EXIT INT TERM
+                    return 0
+                fi
+            fi
+            ;;
+    esac
+    die "another install is already running ($LOCK_DIR)"
+}
+
 rollback_install() {
     cleanup_staged
     if [ "${have_old_binary:-0}" = 1 ] && [ -f "$BINARY_OLD" ]; then
@@ -215,12 +250,14 @@ rollback_install() {
         rm -f "$CONFIG"
     fi
     if [ "${have_old_plist:-0}" = 1 ] && [ -f "$PLIST_OLD" ]; then
-        if [ "${unloaded_service:-0}" = 1 ] || [ "${installed_new_plist:-0}" = 1 ]; then
-            mv -f "$PLIST_OLD" "$PLIST" || say "warning: could not restore $PLIST from $PLIST_OLD" >&2
+        if [ "${installed_new_plist:-0}" = 1 ]; then
             unload_service 2>/dev/null || :
-            load_service >/dev/null 2>&1 || say "warning: previous service did not restart after rollback" >&2
+            mv -f "$PLIST_OLD" "$PLIST" || say "warning: could not restore $PLIST from $PLIST_OLD" >&2
         else
             rm -f "$PLIST_OLD"
+        fi
+        if [ "${was_loaded:-0}" = 1 ]; then
+            load_service >/dev/null 2>&1 || say "warning: previous service did not restart after rollback" >&2
         fi
     elif [ "${installed_new_plist:-0}" = 1 ]; then
         unload_service 2>/dev/null || :
@@ -247,6 +284,7 @@ cmd_install() {
         mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
     fi
     mkdir -p "$STATUS_DIR" "$LOG_DIR" || die "cannot create $STATUS_DIR and $LOG_DIR"
+    acquire_install_lock
 
     BINARY_NEW=$BINARY.new.$$
     CONFIG_NEW=$CONFIG.new.$$
@@ -292,7 +330,7 @@ cmd_install() {
     have_old_binary=0
     installed_new_plist=0
     have_old_plist=0
-    unloaded_service=0
+    was_loaded=0
 
     # Back up existing plist before unloading so a backup failure keeps the old service running.
     if [ -f "$PLIST" ]; then
@@ -333,11 +371,13 @@ cmd_install() {
         say "installed $BINARY"
     fi
 
-    if ! unload_service; then
-        rollback_install
-        exit 1
+    if is_loaded; then
+        was_loaded=1
+        if ! unload_service; then
+            rollback_install
+            exit 1
+        fi
     fi
-    unloaded_service=1
     # launchd ignores property lists that other users could change.
     if ! mv -f "$PLIST_NEW" "$PLIST"; then
         rollback_install
@@ -350,6 +390,7 @@ cmd_install() {
         exit 1
     fi
     rm -f "$BINARY_OLD" "$PLIST_OLD"
+    release_install_lock
 }
 
 cmd_uninstall() {
