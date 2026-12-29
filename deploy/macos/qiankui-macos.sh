@@ -68,66 +68,156 @@ supports_offline_check() {
 
 # Everything that has to be right before launchd may start the client. The check runs the
 # same code as a start, so it also covers missing token, certificate, and rule files.
-check_files() {
-    [ -f "$BINARY" ] && [ -x "$BINARY" ] ||
-        die "$BINARY is missing; run: $0 install --binary <path>"
-    "$BINARY" --version >/dev/null 2>&1 || die "$BINARY does not run on this Mac"
-    [ -f "$CONFIG" ] ||
-        die "$CONFIG is missing; start from deploy/examples/mac-gateway.toml"
-    if supports_offline_check "$BINARY"; then
-        problem=$("$BINARY" --config "$CONFIG" check 2>&1) ||
-            die "$CONFIG was rejected: $problem"
-    else
-        problem=$("$BINARY" --config "$CONFIG" config show 2>&1) ||
-            die "$CONFIG was rejected: $problem"
+# Optional arguments let install validate staged files before replacing active ones.
+validate_files() {
+    check_bin=${1:-$BINARY}
+    check_cfg=${2:-$CONFIG}
+    if [ ! -f "$check_bin" ] || [ ! -x "$check_bin" ]; then
+        say "error: $check_bin is missing; run: $0 install --binary <path>" >&2
+        return 1
     fi
+    if ! "$check_bin" --version >/dev/null 2>&1; then
+        say "error: $check_bin does not run on this Mac" >&2
+        return 1
+    fi
+    if [ ! -f "$check_cfg" ]; then
+        say "error: $check_cfg is missing; start from deploy/examples/mac-gateway.toml" >&2
+        return 1
+    fi
+    if supports_offline_check "$check_bin"; then
+        if ! problem=$("$check_bin" --config "$check_cfg" check 2>&1); then
+            say "error: $check_cfg was rejected: $problem" >&2
+            return 1
+        fi
+    else
+        if ! problem=$("$check_bin" --config "$check_cfg" config show 2>&1); then
+            say "error: $check_cfg was rejected: $problem" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+check_files() {
+    validate_files "${1:-$BINARY}" "${2:-$CONFIG}" || exit 1
 }
 
 # launchd keeps the job for a moment after bootout returns, and refuses to load it again
 # until it is gone.
-unload() {
+unload_service() {
     is_loaded || return 0
     launchctl bootout "$SERVICE" 2>/dev/null
     unload_tries=0
     while is_loaded; do
         unload_tries=$((unload_tries + 1))
-        [ "$unload_tries" -lt 30 ] || die "$SERVICE does not stop"
+        if [ "$unload_tries" -ge 30 ]; then
+            say "error: $SERVICE does not stop" >&2
+            return 1
+        fi
         sleep 1
     done
+    return 0
+}
+
+unload() {
+    unload_service || exit 1
+}
+
+load_service() {
+    launchctl enable "$SERVICE"
+    if ! launchctl bootstrap system "$PLIST"; then
+        say "error: launchd could not load $PLIST" >&2
+        return 1
+    fi
+    sleep 2
+    pid=$(service_pid)
+    if [ -z "$pid" ]; then
+        say "error: the client did not keep running; see $LOG_DIR/stderr.log" >&2
+        return 1
+    fi
+    say "running with PID $pid"
+    return 0
 }
 
 load() {
-    launchctl enable "$SERVICE"
-    launchctl bootstrap system "$PLIST" || die "launchd could not load $PLIST"
-    sleep 2
-    pid=$(service_pid)
-    [ -n "$pid" ] || die "the client did not keep running; see $LOG_DIR/stderr.log"
-    say "running with PID $pid"
+    load_service || exit 1
 }
 
-install_binary() {
-    [ -f "$1" ] || die "$1 is not a file"
-    "$1" --version >/dev/null 2>&1 || die "$1 does not run on this Mac"
-    ! cmp -s "$1" "$BINARY" || return 0
-    mkdir -p "$(dirname "$BINARY")" || die "cannot create $(dirname "$BINARY")"
-    # Renamed into place, because macOS kills programs whose file changes while they run.
-    cp "$1" "$BINARY.new" && chown root:wheel "$BINARY.new" && chmod 755 "$BINARY.new" &&
-        mv -f "$BINARY.new" "$BINARY" || {
+stage_binary() {
+    if [ ! -f "$1" ]; then
+        say "error: $1 is not a file" >&2
+        return 1
+    fi
+    if ! "$1" --version >/dev/null 2>&1; then
+        say "error: $1 does not run on this Mac" >&2
+        return 1
+    fi
+    if [ -e "$BINARY" ] && cmp -s "$1" "$BINARY"; then
+        candidate_binary=$BINARY
+        staged_binary=0
+        return 0
+    fi
+    if ! mkdir -p "$(dirname "$BINARY")"; then
+        say "error: cannot create $(dirname "$BINARY")" >&2
+        return 1
+    fi
+    if ! { cp "$1" "$BINARY.new" && chown root:wheel "$BINARY.new" && chmod 755 "$BINARY.new"; }; then
         rm -f "$BINARY.new"
-        die "could not install $BINARY"
-    }
-    say "installed $BINARY"
+        say "error: could not stage $BINARY" >&2
+        return 1
+    fi
+    candidate_binary=$BINARY.new
+    staged_binary=1
+    return 0
 }
 
-install_config() {
-    [ -f "$1" ] || die "$1 is not a file"
+stage_config() {
+    if [ ! -f "$1" ]; then
+        say "error: $1 is not a file" >&2
+        return 1
+    fi
     if [ -e "$CONFIG" ]; then
-        ! cmp -s "$1" "$CONFIG" || return 0
-        die "$CONFIG already exists and differs from $1; edit it, or move it away first"
+        if cmp -s "$1" "$CONFIG"; then
+            candidate_config=$CONFIG
+            staged_config=0
+            return 0
+        fi
+        say "error: $CONFIG already exists and differs from $1; edit it, or move it away first" >&2
+        return 1
     fi
     # Created without access for others, since it may contain tokens.
-    (umask 077 && cp "$1" "$CONFIG") || die "could not install $CONFIG"
-    say "installed $CONFIG"
+    if ! (umask 077 && cp "$1" "$CONFIG.new"); then
+        rm -f "$CONFIG.new"
+        say "error: could not stage $CONFIG" >&2
+        return 1
+    fi
+    candidate_config=$CONFIG.new
+    staged_config=1
+    return 0
+}
+
+cleanup_staged() {
+    [ "${staged_binary:-0}" = 1 ] && rm -f "$BINARY.new"
+    [ "${staged_config:-0}" = 1 ] && rm -f "$CONFIG.new"
+}
+
+rollback_install() {
+    if [ "${have_old_binary:-0}" = 1 ] && [ -f "$BINARY.old" ]; then
+        mv -f "$BINARY.old" "$BINARY" || say "warning: could not restore $BINARY from $BINARY.old" >&2
+    elif [ "${installed_new_binary:-0}" = 1 ]; then
+        rm -f "$BINARY"
+    fi
+    if [ "${installed_new_config:-0}" = 1 ]; then
+        rm -f "$CONFIG"
+    fi
+    if [ "${have_old_plist:-0}" = 1 ] && [ -f "$PLIST.old" ]; then
+        mv -f "$PLIST.old" "$PLIST" || say "warning: could not restore $PLIST from $PLIST.old" >&2
+        unload_service 2>/dev/null || :
+        load_service >/dev/null 2>&1 || say "warning: previous service did not restart after rollback" >&2
+    elif [ "${installed_new_plist:-0}" = 1 ]; then
+        unload_service 2>/dev/null || :
+        rm -f "$PLIST"
+    fi
 }
 
 cmd_install() {
@@ -149,16 +239,86 @@ cmd_install() {
         mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
     fi
     mkdir -p "$STATUS_DIR" "$LOG_DIR" || die "cannot create $STATUS_DIR and $LOG_DIR"
-    # Before the binary, so that a refused configuration changes nothing.
-    [ -z "$new_config" ] || install_config "$new_config"
-    [ -z "$new_binary" ] || install_binary "$new_binary"
-    check_files
 
-    unload
+    candidate_binary=$BINARY
+    candidate_config=$CONFIG
+    staged_binary=0
+    staged_config=0
+    # Validate staged files before replacing active ones so a refused config changes nothing.
+    if [ -n "$new_config" ]; then
+        stage_config "$new_config" || {
+            cleanup_staged
+            exit 1
+        }
+    fi
+    if [ -n "$new_binary" ]; then
+        stage_binary "$new_binary" || {
+            cleanup_staged
+            exit 1
+        }
+    fi
+    if ! validate_files "$candidate_binary" "$candidate_config"; then
+        cleanup_staged
+        exit 1
+    fi
+
+    installed_new_config=0
+    installed_new_binary=0
+    have_old_binary=0
+    installed_new_plist=0
+    have_old_plist=0
+    if [ "$staged_config" = 1 ]; then
+        mv -f "$CONFIG.new" "$CONFIG" || {
+            cleanup_staged
+            die "could not install $CONFIG"
+        }
+        staged_config=0
+        installed_new_config=1
+        say "installed $CONFIG"
+    fi
+    if [ "$staged_binary" = 1 ]; then
+        if [ -f "$BINARY" ]; then
+            cp -p "$BINARY" "$BINARY.old" || {
+                cleanup_staged
+                [ "$installed_new_config" = 1 ] && rm -f "$CONFIG"
+                die "could not back up $BINARY"
+            }
+            have_old_binary=1
+        fi
+        # Renamed into place, because macOS kills programs whose file changes while they run.
+        mv -f "$BINARY.new" "$BINARY" || {
+            cleanup_staged
+            rm -f "$BINARY.old"
+            [ "$installed_new_config" = 1 ] && rm -f "$CONFIG"
+            die "could not install $BINARY"
+        }
+        staged_binary=0
+        installed_new_binary=1
+        say "installed $BINARY"
+    fi
+
+    if ! unload_service; then
+        rollback_install
+        exit 1
+    fi
+    if [ -f "$PLIST" ]; then
+        cp -p "$PLIST" "$PLIST.old" || {
+            rollback_install
+            die "could not back up $PLIST"
+        }
+        have_old_plist=1
+    fi
     # launchd ignores property lists that other users could change.
-    cp "$TEMPLATE" "$PLIST" && chown root:wheel "$PLIST" && chmod 644 "$PLIST" ||
+    if ! { cp "$TEMPLATE" "$PLIST" && chown root:wheel "$PLIST" && chmod 644 "$PLIST"; }; then
+        rollback_install
         die "could not install $PLIST"
-    load
+    fi
+    installed_new_plist=1
+    if ! load_service; then
+        rollback_install
+        exit 1
+    fi
+    rm -f "$BINARY.old" "$PLIST.old"
 }
 
 cmd_uninstall() {

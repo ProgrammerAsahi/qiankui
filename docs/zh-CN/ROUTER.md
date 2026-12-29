@@ -16,15 +16,15 @@
 
 ## 2. 第零步：上机硬件摸底（部署前必做）
 
-首次部署到嵌入式路由器（如博通 HND / Linux 4.1 梅林固件）前，请先在路由器上运行只读摸底脚本：
+首次部署到嵌入式路由器（如博通 HND / Linux 4.1 梅林固件）前，请先在路由器上运行硬件摸底脚本（`--active` 会创建并立即删除临时 `ipset`，用于实测超时续期）：
 
 ```sh
-sh deploy/merlin/probe-m0.sh /tmp/qiankui-router-aarch64-unknown-linux-musl
+sh deploy/merlin/probe-m0.sh --active /tmp/qiankui-router-aarch64-unknown-linux-musl
 ```
 
 重点核对以下能力矩阵：
-- 静态二进制能否执行（`aarch64-unknown-linux-musl`，以及只有 32 位用户态的机型所需的 `armv7`）。
-- `iptables` `REDIRECT` / `TPROXY` 及 `ipset` `timeout`、`swap` 支持情况。
+- 静态二进制能否执行（`aarch64-unknown-linux-musl` 适用于 64 位内核机型，即使固件用户态为 32 位也可运行；32 位内核的机型需自行源码编译 `armv7`，GitHub Release 不包含 `armv7` 二进制）。
+- `iptables` `REDIRECT` / `TPROXY` / `multiport` 及 `ipset` `timeout`、`swap` 支持情况。
 - 加上 `--active` 时（会创建并删除一个临时集合）：`ipset -exist add ... timeout` 能否为已有条目续期。心跳依赖这一点。
 - `awk` 能否正确处理 32 位整数，`update-rules.sh` 依赖这一点。
 - 博通 Flow Cache / Runner（`fc` / `fcctl`）硬件加速对原生宽带吞吐的影响。
@@ -257,18 +257,20 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
 
 在 `tproxy` 模式下，如果 `net.ipv4.conf.all.src_valid_mark` 或局域网接口的 `src_valid_mark` 为 `1`，`apply` 也会拒绝执行。反向路径查找可能使用 TPROXY 路由表 251，导致被拦截的 TCP 连接丢包。请使用 `QK_MODE=redirect`，或在两个作用域都禁用 `src_valid_mark`。
 
-`apply` 被拒绝时不会改动任何东西，因此之前 `apply` 过的规则仍然保留；要删除它们，请运行 `qiankui-merlin.sh remove`。
+`apply` 被拒绝时会保留之前已安装的拦截规则；若固件重启防火墙已经清空了 `FORWARD` 且配置了 `QK_STRICT_SRC`，`apply` 在拒绝前仍会先恢复 `QIANKUI_STRICT`，确保严格设备继续禁止直连境外 IPv4。要删除规则，请运行 `qiankui-merlin.sh remove`。
 
 ## 5. 运维、规则热重载与 A/B 双槽安全升级
 
-1. **挂载梅林防火墙钩子**：在 `/jffs/scripts/nat-start`、`/jffs/scripts/firewall-start` 与 `/jffs/scripts/wan-event` 中调用 `/jffs/addons/qiankui/qiankui-merlin.sh apply`。重复执行是安全的：脚本先加锁，然后只清空并重建自己的专用链（`QIANKUI_*`）以及指向它们的跳转规则；固件自带的链与规则不会被清空或修改，重建的瞬间流量保持直连，但 `QK_STRICT_SRC` 的境外流量始终被拒绝。
+1. **脚本权限与梅林防火墙钩子**：经 U 盘复制文件常会丢失可执行位，而客户端心跳会直接执行 `qiankui-merlin.sh`。请确保 `/jffs/addons/qiankui/*.sh`、二进制及全部 `/jffs/scripts/*` 钩子均已 `chmod 755`，且每个钩子脚本首行写明 `#!/bin/sh`。在 `/jffs/scripts/nat-start`、`/jffs/scripts/firewall-start` 与 `/jffs/scripts/wan-event` 中调用 `/jffs/addons/qiankui/qiankui-merlin.sh apply`。重复执行是安全的：脚本先加锁，然后只清空并重建自己的专用链（`QIANKUI_*`）以及指向它们的跳转规则；固件自带的链与规则不会被清空或修改，重建的瞬间流量保持直连，但 `QK_STRICT_SRC` 的境外流量始终被拒绝。
 2. **安装并启动**：首次执行 `upgrade` 会安装二进制并启动服务。在 `/jffs/scripts/services-start` 中调用 `start` 即可开机自启，并请在同一处加上看门狗：
    ```sh
+   chmod 755 /jffs/addons/qiankui/qiankui-merlin.sh /jffs/addons/qiankui/update-rules.sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-router-aarch64-unknown-linux-musl
    /jffs/addons/qiankui/qiankui-merlin.sh start
    ```
    ```sh
-   # /jffs/scripts/services-start
+   #!/bin/sh
+   # /jffs/scripts/services-start（需 chmod 755）
    /jffs/addons/qiankui/qiankui-merlin.sh start
    cru a qiankui_wd "* * * * * /jffs/addons/qiankui/qiankui-merlin.sh watchdog"
    ```

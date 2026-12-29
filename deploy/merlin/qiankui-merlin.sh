@@ -503,10 +503,43 @@ add_jumps() {
         ipt -t filter -I FORWARD -i "$QK_LAN_IF" -p udp --dport 443 -j QIANKUI_UDP
 }
 
+# Restores QIANKUI_STRICT if QK_STRICT_SRC is set and FORWARD currently has no strict jump
+# (for example after the firmware flushed iptables before firewall-start ran apply).
+# Sets STRICT_GUARD_RESTORED=1 when it had to install the guard, 0 otherwise.
+restore_strict_guard_if_missing() {
+    STRICT_GUARD_RESTORED=0
+    [ -n "$QK_STRICT_SRC" ] || return 0
+    strict_hooks=$(ipt -t filter -S FORWARD 2>/dev/null) || return 1
+    if printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" '
+        $1 == "-A" && $2 == "FORWARD" && $(NF - 1) == "-j" &&
+            ($NF == c || $NF == c "_NEW" || $NF == c "_TMP") { found = 1 }
+        END { exit !found }
+    '; then
+        return 0
+    fi
+    check_strict_sources
+    load_sets
+    apply_strict_rules || return 1
+    flush_flow_cache
+    STRICT_GUARD_RESTORED=1
+    return 0
+}
+
 # The rules are IPv4-only: with IPv6 on the LAN, devices would silently go around them.
 check_lan_ipv6() {
     [ "$QK_ALLOW_IPV6" != 1 ] || return 0
     [ -n "$(ip -6 addr show dev "$QK_LAN_IF" scope global 2>/dev/null)" ] || return 0
+    if ! restore_strict_guard_if_missing; then
+        die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
+            "IPv4-only rules; failed to restore $STRICT_CHAIN for QK_STRICT_SRC. Disable IPv6 on" \
+            "the LAN, or set QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
+    fi
+    if [ "$STRICT_GUARD_RESTORED" = 1 ]; then
+        die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
+            "IPv4-only rules; interception was not changed, but $STRICT_CHAIN was restored for" \
+            "QK_STRICT_SRC. Disable IPv6 on the LAN, or set QK_ALLOW_IPV6=1 in $QK_CONF to" \
+            "accept the bypass"
+    fi
     die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
         "IPv4-only rules; nothing was changed. Disable IPv6 on the LAN, or set" \
         "QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
@@ -520,6 +553,16 @@ check_tproxy_src_valid_mark() {
         [ -r "$mark_sysctl" ] || continue
         mark_value=$(cat "$mark_sysctl" 2>/dev/null) || continue
         [ "$mark_value" = 1 ] || continue
+        if ! restore_strict_guard_if_missing; then
+            die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
+                "$QK_TPROXY_TABLE; failed to restore $STRICT_CHAIN for QK_STRICT_SRC. Use" \
+                "QK_MODE=redirect or disable src_valid_mark."
+        fi
+        if [ "$STRICT_GUARD_RESTORED" = 1 ]; then
+            die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
+                "$QK_TPROXY_TABLE; interception was not changed, but $STRICT_CHAIN was restored" \
+                "for QK_STRICT_SRC. Use QK_MODE=redirect or disable src_valid_mark."
+        fi
         die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
             "$QK_TPROXY_TABLE; nothing was changed. Use QK_MODE=redirect or disable src_valid_mark."
     done
@@ -855,7 +898,7 @@ start_timer() {
         sleep "$QK_COMMIT_SECS" &
         sleeper=$!
         wait "$sleeper"
-        exec "$SELF" auto-rollback "$1"
+        exec sh "$SELF" auto-rollback "$1"
     ) </dev/null >/dev/null 2>&1 9>&- &
     echo $! >"$TIMER_FILE"
 }
