@@ -103,7 +103,7 @@ Use `socks5h://` when possible so destination DNS resolution happens through the
 
 ### Any self-hosted relay
 
-Initialize the client once. If `--token` is omitted, Qiankui prompts for it without echoing it:
+Initialize the client once. When `--token` is omitted, Qiankui reads `--token-stdin` if given, otherwise `QIANKUI_TOKEN`, and prompts without echoing if neither is set (`--token` and `--token-stdin` cannot be used together):
 
 ```sh
 qiankui config init \
@@ -147,15 +147,17 @@ The default configuration file is `~/.config/qiankui/config.toml`. Qiankui creat
 ```text
 run                    Start the configured listeners; also the default command
 config init            Create the local configuration
-  --token-stdin        Read the token from standard input
+  --token-stdin        Read the token from standard input (cannot be combined with --token)
   --force              Replace an existing configuration
 config show            Show configuration with the token redacted
 config path            Print the configuration path
 check                  Validate the configuration and its rule files
   --probe-relays       Also connect to every relay and verify the token
-  --timeout-secs <n>   Time limit for each probe, 1 to 60; default 5
+  --timeout-secs <n>   Time limit for each probe (used with --probe-relays),
+                       clamped to 1 to 60; default 5
   --json               Print the report as JSON
 status                 Show the status of a running client from its status file
+                       (fails if unconfigured, missing, or unreadable)
 update                 Verify and install a newer signed client release
 update --check         Check for an update without installing it
 -c, --config <toml>    Use a different configuration file; or QIANKUI_CONFIG
@@ -236,7 +238,8 @@ Relay options:
 --h2c                  Plaintext HTTP/2 for a local TLS reverse proxy such as Caddy;
                        cannot be combined with --cert and --key
 --h2-only              Refuse HTTP/1.1, and with it h1-connect clients
---path <path>          Request path of h2-stream clients; default /qiankui/v2
+--path <path>          Request path of h2-stream clients; default /qiankui/v2;
+                       cannot be combined with --path-file
 --path-file <path>     File with a secret request path; or QIANKUI_RELAY_PATH
 --auth-header <name>   Header with the token of h2-stream clients;
                        default authorization
@@ -247,8 +250,10 @@ Relay options:
                        Resolver for DNS queries of the clients; default 1.1.1.1:53
 --ports <list>         Allowed destination ports; default 80,443
 --allow-private        Permit private, loopback, and reserved destinations
---connect-timeout <ms> Outbound connection timeout; default 10000
+--connect-timeout <ms> Outbound connection timeout, 1 to 300000 ms; default 10000
 ```
+
+For the optional VLESS over WebSocket listener (`--compat-ws-*`) and offline `export-vless` subcommand, see [section 4.4 of the deployment guide](docs/DEPLOYMENT.md#44-third-party-clients-vless-over-websocket).
 
 ## Security Boundaries
 

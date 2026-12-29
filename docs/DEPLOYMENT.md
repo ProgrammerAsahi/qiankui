@@ -45,7 +45,7 @@ If you build in CI, upload only `qiankui-relay` and verify its SHA-256 digest be
 
 ## 4. Recommended: Caddy Front Door with `qiankui-relay --h2c`
 
-In this layout Caddy listens on public `:443`, obtains and renews certificates automatically, and serves an ordinary static website. Only `POST` requests with an `Authorization` header for one exact, secret path are reverse-proxied to the relay, as unbuffered HTTP/2 cleartext (h2c) on loopback. Every other request, including a `GET` of the secret path and `/<secret-path>/anything`, receives the static site, so probing the secret path without a credential looks like probing any path that does not exist. If the relay rejects a credential, Caddy replaces its answer with that same 404. Caddy also strips `X-Forwarded-*` and `Via` headers so the relay never sees client identity or proxy details, and removes `Server` and `Via` from every response so visitors see no sign of a proxy.
+In this layout Caddy listens on public `:443`, obtains and renews certificates automatically, and serves an ordinary static website. Only `POST` requests with an `Authorization` header for one exact, secret path are reverse-proxied to the relay, as unbuffered HTTP/2 cleartext (h2c) on loopback. Every other request, including a `GET` of the secret path and `/<secret-path>/anything`, receives the static site, so probing the secret path without a credential looks like probing any path that does not exist. If the relay rejects a credential, Caddy replaces its answer with that same 404. Caddy also strips `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Via` headers so the relay never sees client identity or proxy details, and removes `Server` and `Via` from every response so visitors see no sign of a proxy.
 
 The files used here are:
 
@@ -88,11 +88,11 @@ The unit reads `QIANKUI_RELAY_PATH` from `/etc/qiankui/relay.env`. Use the same 
 sudo install -d /var/www/qiankui-site
 # Put a real static website in /var/www/qiankui-site (at least an index.html).
 
-sudo install -m 0644 deploy/caddy/Caddyfile.example /etc/caddy/Caddyfile
+sudo install -m 0640 -o root -g caddy deploy/caddy/Caddyfile.example /etc/caddy/Caddyfile
 sudo install -m 0644 deploy/caddy/qiankui-relay-h2c.service /etc/systemd/system/qiankui-relay.service
 ```
 
-Edit `/etc/caddy/Caddyfile`: replace `relay.example.com` with your domain and `/replace-with-random-path` with your generated path. If the relay runs with `--auth-header`, use that header in the `@tunnel` matcher instead of `Authorization`. The unit file needs no changes. The Caddyfile proxies to `127.0.0.1:8443` with `flush_interval -1` and `transport http { versions h2c 2 }`, so tunnel bytes are forwarded immediately and spoken over h2c.
+Keep `/etc/caddy/Caddyfile` readable only by `root` and Caddy's service group (adjust `-g caddy` if your package uses another account), because it contains the secret path. Edit `/etc/caddy/Caddyfile`: replace `relay.example.com` with your domain and `/replace-with-random-path` with your generated path. If the relay runs with `--auth-header`, use that header in the `@tunnel` matcher instead of `Authorization`. The unit file needs no changes. The Caddyfile proxies to `127.0.0.1:8443` with `flush_interval -1` and `transport http { versions h2c 2 }`, so tunnel bytes are forwarded immediately and spoken over h2c.
 
 Then start both services:
 
@@ -155,7 +155,7 @@ ExecStart=
 ExecStart=/usr/local/bin/qiankui-relay --h2c --listen 127.0.0.1:8443 --credentials-file /etc/qiankui/credentials.toml --ports 80,443,587,993,5223,5228 --compat-ws-listen 127.0.0.1:8444 --compat-ws-path-file /etc/qiankui/compat-path --compat-ws-uuid-file /etc/qiankui/compat-uuid
 ```
 
-Then uncomment the `@compat` block in `/etc/caddy/Caddyfile`, replace `/replace-with-compat-path` with the content of `/etc/qiankui/compat-path`, and restart both:
+Then uncomment both the `@compat` matcher and the `handle @compat` block in `/etc/caddy/Caddyfile` (which includes `stream_close_delay 5m` so a Caddy reload does not drop active WebSocket sessions immediately), replace `/replace-with-compat-path` with the content of `/etc/qiankui/compat-path`, and restart both:
 
 ```sh
 sudo systemctl daemon-reload
