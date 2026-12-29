@@ -32,6 +32,10 @@ def mock_az(args):
     verb_count = 2 if args[:2] in (["containerapp", "list"], ["containerapp", "show"]) else 3
     verb = " ".join(args[:verb_count])
     opts = dict(zip(args[verb_count::2], args[verb_count + 1::2], strict=True))
+    expected_output = (
+        "none" if verb in ("containerapp secret set", "containerapp revision restart") else "tsv"
+    )
+    assert opts["--output"] == expected_output, f"{verb} must request {expected_output} output"
 
     if verb == "deployment group show":
         outputs = {
@@ -53,7 +57,7 @@ def mock_az(args):
         assert opts["--query"] == "id"
         if action == "set":
             token_file = Path(opts["--file"])
-            assert token_file.stat().st_mode & 0o077 == 0
+            assert (token_file.stat().st_mode & 0o077) == 0
             assert re.fullmatch(rb"[0-9a-f]{64}", token_file.read_bytes())
             print(f"{SECRET_ROOT}/new")
         elif scenario != "missing-secret":
@@ -66,7 +70,15 @@ def mock_az(args):
     ready = f"{app}--ready"
     if verb == "containerapp list":
         record("list", region)
+        assert opts["--query"] == (
+            f"[?name=='{PROJECT}-relay-{region}' || "
+            f"(tags.project=='{PROJECT}' && tags.region=='{region}')].name"
+        )
+        if region == "south" and scenario == "missing-app":
+            return
         print(app)
+        if region == "south" and scenario == "duplicate-app":
+            print(f"{app}-other")
         return
 
     assert opts["--name"] == app
@@ -95,13 +107,19 @@ def mock_az(args):
         record("restart", region)
     elif verb == "containerapp revision show":
         field = opts["--query"]
-        record("revision", region, field)
-        if field == "properties.healthState":
-            print("Unhealthy" if scenario == "unhealthy" else "Healthy")
-        elif field == "properties.runningState":
-            print("Failed" if scenario == "unhealthy" else "RunningAtMaxScale")
-        else:
-            raise ValueError(f"Unexpected revision field: {field}")
+        entry = f"revision {region} {field}"
+        record(entry)
+        health, running = "Healthy", "RunningAtMaxScale"
+        if scenario == "unhealthy":
+            health, running = "Unhealthy", "Failed"
+        elif scenario == "warming" and region == "north":
+            poll = log.read_text().splitlines().count(entry)
+            # The two conditions must each prevent success on their own.
+            if poll == 1:
+                health, running = "Unhealthy", "Running"
+            elif poll == 2:
+                health, running = "Healthy", "Processing"
+        print({"properties.healthState": health, "properties.runningState": running}[field])
     else:
         raise ValueError(f"Unexpected Azure CLI command: {verb}")
 
@@ -135,6 +153,12 @@ class RotationTests(unittest.TestCase):
         az = self.bin / "az"
         az.write_text('#!/bin/sh\nexec python3 "$QK_AZ_DOUBLE" --mock-az "$@"\n')
         az.chmod(0o700)
+        sleep = self.bin / "sleep"
+        sleep.write_text(
+            '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = 10 ] || exit 2\n'
+            'printf "sleep %s\\n" "$1" >> "$QK_AZ_LOG"\n'
+        )
+        sleep.chmod(0o700)
         self.log = self.work / "calls"
 
         # The production script uses git rev-parse to locate its region manifest.
@@ -201,6 +225,16 @@ class RotationTests(unittest.TestCase):
             *preflight("north"), "list south", "show south properties.latestReadyRevisionName",
         ])
 
+    def test_missing_or_ambiguous_app_in_a_later_region_aborts_before_rotation(self):
+        for scenario, diagnostic in (
+            ("missing-app", "No relay Container App found"),
+            ("duplicate-app", "More than one relay Container App found"),
+        ):
+            with self.subTest(scenario=scenario):
+                calls, stderr = self.rotate(status=1, scenario=scenario)
+                self.assertIn(diagnostic, stderr)
+                self.assertEqual(calls, [*preflight("north"), "list south"])
+
     def test_missing_current_secret_never_updates_the_region(self):
         calls, stderr = self.rotate("--region", "south", status=1, scenario="missing-secret")
         self.assertIn("Could not read current relay-token secret version", stderr)
@@ -214,6 +248,15 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(calls, [
             *preflight("north"), *preflight("south"),
             "deployment vault", "deployment identity", "keyvault set", *update("north", "new"),
+        ])
+
+    def test_restart_waits_for_both_a_healthy_and_running_revision(self):
+        calls, _ = self.rotate("--region", "north", scenario="warming")
+        status_checks = ["revision north properties.healthState", "revision north properties.runningState"]
+        self.assertEqual(calls, [
+            *preflight("north"), "deployment vault", "deployment identity", "keyvault show",
+            "set north current", "restart north",
+            *status_checks, "sleep 10", *status_checks, "sleep 10", *status_checks,
         ])
 
 
