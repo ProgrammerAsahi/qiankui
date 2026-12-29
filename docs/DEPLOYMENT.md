@@ -115,7 +115,9 @@ Notes:
 
 ### 4.4 Third-party clients (VLESS over WebSocket)
 
-Optionally, the relay can also serve phone and desktop apps that speak VLESS over WebSocket, on a second listener behind the same Caddy and domain. It is off unless `--compat-ws-listen` is given. The listener speaks plaintext HTTP/1.1, so the relay accepts only a loopback address for it. So far it has been tested only with the repository's own test client, not with any third-party app, so check yours before relying on it.
+Optionally, the relay can also serve phone and desktop apps that speak VLESS over WebSocket, on a second listener behind the same Caddy and domain. It is off unless `--compat-ws-listen` is given. The listener speaks plaintext HTTP/1.1, so the relay accepts only a loopback address for it.
+
+A local TCP smoke test with Xray-core v26.12.22 used fields from `export-vless` and passed over both loopback WebSocket and WSS through Caddy v2.11.9. Test link import and everyday use in your chosen app before relying on it.
 
 It needs a secret path and a client UUID. Both are read from a file or from an environment variable, never from the command line:
 

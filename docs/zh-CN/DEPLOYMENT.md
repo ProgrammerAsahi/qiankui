@@ -115,7 +115,9 @@ sudo systemctl status qiankui-relay caddy
 
 ### 4.4 第三方客户端（VLESS over WebSocket）
 
-中继可以另开一个监听，经同一个 Caddy 和域名，服务使用 VLESS over WebSocket 的手机与桌面应用。不传 `--compat-ws-listen` 时该功能完全关闭。这个监听使用明文 HTTP/1.1，因此中继只接受回环地址。目前只用仓库自带的测试客户端测过，尚未用任何第三方应用验证，依赖它之前请先实测你的应用。
+中继可以另开一个监听，经同一个 Caddy 和域名，服务使用 VLESS over WebSocket 的手机与桌面应用。不传 `--compat-ws-listen` 时该功能完全关闭。这个监听使用明文 HTTP/1.1，因此中继只接受回环地址。
+
+本机用 Xray-core v26.12.22 和 `export-vless` 导出的参数做了 TCP 测试：直连回环 WebSocket 和经 Caddy v2.11.9 的 WSS 两条路径均通过。实际使用前，请在自己的应用里验证链接导入和日常连接。
 
 它需要一个秘密路径和一个客户端 UUID。两者只能从文件或环境变量读取，不能从命令行传入：
 
