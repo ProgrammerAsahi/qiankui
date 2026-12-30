@@ -103,7 +103,7 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 
 ### 使用任意自建中继
 
-先执行一次初始化配置。如果不传 `--token`，程序会在隐藏输入模式下提示填写：
+先执行一次初始化配置。如果不传 `--token`，程序会优先读取 `--token-stdin`（如已指定）或环境变量 `QIANKUI_TOKEN`，均未提供时在隐藏输入模式下提示填写（`--token` 不能与 `--token-stdin` 同用）：
 
 ```sh
 qiankui config init \
@@ -147,15 +147,17 @@ qiankui check --probe-relays
 ```text
 run                    启动配置中的监听（默认子命令）
 config init            创建本地配置文件
-  --token-stdin        从标准输入读取 Token
+  --token-stdin        从标准输入读取 Token（不能与 --token 同用）
   --force              覆盖已有的配置文件
 config show            查看配置（自动脱敏 Token）
 config path            打印配置文件路径
 check                  校验配置及其规则文件
   --probe-relays       同时连接每个中继并验证 Token
-  --timeout-secs <n>   每个探测的时限，1 到 60 秒，默认 5
+  --timeout-secs <n>   每个探测的时限（配合 --probe-relays 生效），
+                       自动限制在 1 到 60 秒，默认 5
   --json               以 JSON 输出报告
 status                 读取状态文件，显示运行中客户端的状态
+                       （未配置、文件不存在或不可读时返回失败）
 update                 验证并安装更新的签名客户端版本
 update --check         仅检查更新，不下载安装
 -c, --config <toml>    指定其他配置文件路径，也可用 QIANKUI_CONFIG
@@ -236,7 +238,8 @@ Azure 架构只构建一次中继镜像，再分发至所有已配置区域。�
 --h2c                  明文 HTTP/2，供本机的 TLS 反向代理（如 Caddy）使用，
                        不能与 --cert、--key 同用
 --h2-only              拒绝 HTTP/1.1，h1-connect 客户端因此无法连接
---path <path>          h2-stream 客户端的请求路径，默认 /qiankui/v2
+--path <path>          h2-stream 客户端的请求路径，默认 /qiankui/v2，
+                       不能与 --path-file 同用
 --path-file <path>     存放秘密请求路径的文件，也可用 QIANKUI_RELAY_PATH
 --auth-header <name>   h2-stream 客户端携带 Token 的请求头，
                        默认 authorization
@@ -247,8 +250,10 @@ Azure 架构只构建一次中继镜像，再分发至所有已配置区域。�
                        为客户端 DNS 查询服务的解析器，默认 1.1.1.1:53
 --ports <list>         允许访问的目标端口，默认 80,443
 --allow-private        允许访问私网、回环和保留地址（默认禁止）
---connect-timeout <ms> 出站连接超时时间，默认 10000 毫秒
+--connect-timeout <ms> 出站连接超时时间，允许范围 1 到 300000 毫秒，默认 10000
 ```
+
+如需启用可选的 VLESS over WebSocket 兼容监听（`--compat-ws-*`）与离线 `export-vless` 子命令，见[部署指南第 4.4 节](docs/zh-CN/DEPLOYMENT.md#44-第三方客户端vless-over-websocket)。
 
 ## 安全边界
 
