@@ -4,6 +4,7 @@ umask 077
 
 BASE_NAME="qiankui"
 SHARED_RESOURCE_GROUP=""
+REGION_FLAG=false
 SELECTED_REGION=""
 
 usage() {
@@ -11,7 +12,7 @@ usage() {
     "Usage: deploy/azure/rotate-token.sh [options]" \
     "" \
     "Options:" \
-    "  --region SLUG           Restart only one configured region" \
+    "  --region SLUG           Re-sync and restart only one configured region using the current token" \
     "  --shared-resource-group Shared resource group (default: <name>-shared)" \
     "  --name                  Common project name (default: qiankui)"
 }
@@ -19,15 +20,28 @@ usage() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --region)
-      SELECTED_REGION="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        printf '%s\n' '--region requires a region slug' >&2
+        exit 2
+      fi
+      REGION_FLAG=true
+      SELECTED_REGION="$2"
       shift 2
       ;;
     --shared-resource-group)
-      SHARED_RESOURCE_GROUP="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        printf '%s\n' '--shared-resource-group requires a value' >&2
+        exit 2
+      fi
+      SHARED_RESOURCE_GROUP="$2"
       shift 2
       ;;
     --name)
-      BASE_NAME="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        printf '%s\n' '--name requires a value' >&2
+        exit 2
+      fi
+      BASE_NAME="$2"
       shift 2
       ;;
     -h|--help)
@@ -45,8 +59,8 @@ done
 if [[ -z "$SHARED_RESOURCE_GROUP" ]]; then
   SHARED_RESOURCE_GROUP="${BASE_NAME}-shared"
 fi
-if [[ -n "$SELECTED_REGION" && ! "$SELECTED_REGION" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-  printf '%s\n' '--region must be a lowercase region slug' >&2
+if [[ "$REGION_FLAG" == true && ! "$SELECTED_REGION" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  printf '%s\n' '--region must be a non-empty lowercase region slug' >&2
   exit 2
 fi
 
@@ -99,24 +113,54 @@ wait_for_revision() {
     fi
     sleep 10
   done
-  printf 'Revision %s did not become healthy after token rotation\n' "$revision" >&2
+  printf 'Revision %s did not become healthy after token update\n' "$revision" >&2
   return 1
 }
 
-# Find every relay first, so that nothing is rotated if one cannot be found.
+# Validate the region manifest and find every target relay before changing Key Vault.
+jq -e '
+  .schemaVersion == 1
+  and (.regions | type == "array" and length > 0)
+  and ([.regions[].slug] | length == (unique | length))
+  and all(.regions[]; .slug | type == "string" and test("^[a-z0-9][a-z0-9-]*$"))
+' "$REGIONS_FILE" >/dev/null
+region_slugs="$(jq -r --arg selected "$SELECTED_REGION" \
+  '.regions[] | select($selected == "" or .slug == $selected) | .slug' \
+  "$REGIONS_FILE")"
+
 regions=()
 app_names=()
+revisions=()
 while IFS= read -r region_slug; do
-  app_name="$(relay_app_name "$BASE_NAME" "$BASE_NAME-$region_slug" "$region_slug" </dev/null)"
+  [[ -n "$region_slug" ]] || continue
+  resource_group="${BASE_NAME}-${region_slug}"
+  app_name="$(relay_app_name "$BASE_NAME" "$resource_group" "$region_slug" </dev/null)"
   if [[ -z "$app_name" ]]; then
-    printf 'No relay Container App found in %s\n' "$BASE_NAME-$region_slug" >&2
+    printf 'No relay Container App found in %s\n' "$resource_group" >&2
     exit 1
+  fi
+  revision="$(az containerapp show \
+    --resource-group "$resource_group" \
+    --name "$app_name" \
+    --query properties.latestReadyRevisionName \
+    --output tsv)"
+  if [[ -z "$revision" ]]; then
+    printf 'No ready revision found for %s in %s\n' "$app_name" "$resource_group" >&2
+    exit 1
+  fi
+  latest_revision="$(az containerapp show \
+    --resource-group "$resource_group" \
+    --name "$app_name" \
+    --query properties.latestRevisionName \
+    --output tsv)"
+  if [[ -n "$latest_revision" && "$latest_revision" != "$revision" ]]; then
+    printf 'Warning: latest revision %s is not ready; will restart active ready revision %s (%s)\n' \
+      "$latest_revision" "$revision" "$region_slug" >&2
   fi
   regions+=("$region_slug")
   app_names+=("$app_name")
-done < <(jq -r --arg selected "$SELECTED_REGION" \
-  '.regions[] | select($selected == "" or .slug == $selected) | .slug' \
-  "$REGIONS_FILE")
+  revisions+=("$revision")
+done <<<"$region_slugs"
 if (( ${#regions[@]} == 0 )); then
   printf 'Region not found in %s: %s\n' "$REGIONS_FILE" "$SELECTED_REGION" >&2
   exit 2
@@ -125,18 +169,31 @@ fi
 KEY_VAULT_NAME="$(shared_output keyVaultName)"
 RUNTIME_IDENTITY_ID="$(shared_output runtimeIdentityId)"
 
-openssl rand -hex 32 | tr -d '\r\n' >"$TEMPORARY/relay-token"
-TOKEN_SECRET_ID="$(az keyvault secret set \
-  --vault-name "$KEY_VAULT_NAME" \
-  --name relay-token \
-  --file "$TEMPORARY/relay-token" \
-  --content-type text/plain \
-  --query id \
-  --output tsv)"
+if [[ "$REGION_FLAG" == false ]]; then
+  openssl rand -hex 32 | tr -d '\r\n' >"$TEMPORARY/relay-token"
+  TOKEN_SECRET_ID="$(az keyvault secret set \
+    --vault-name "$KEY_VAULT_NAME" \
+    --name relay-token \
+    --file "$TEMPORARY/relay-token" \
+    --content-type text/plain \
+    --query id \
+    --output tsv)"
+else
+  TOKEN_SECRET_ID="$(az keyvault secret show \
+    --vault-name "$KEY_VAULT_NAME" \
+    --name relay-token \
+    --query id \
+    --output tsv)"
+  if [[ -z "$TOKEN_SECRET_ID" ]]; then
+    printf 'Could not read current relay-token secret version from %s\n' "$KEY_VAULT_NAME" >&2
+    exit 1
+  fi
+fi
 
 for index in "${!regions[@]}"; do
   region_slug="${regions[$index]}"
   app_name="${app_names[$index]}"
+  revision="${revisions[$index]}"
   resource_group="${BASE_NAME}-${region_slug}"
   printf 'Updating token secret and restarting relay (%s)\n' "$region_slug"
   az containerapp secret set \
@@ -144,11 +201,6 @@ for index in "${!regions[@]}"; do
     --name "$app_name" \
     --secrets "relay-token=keyvaultref:$TOKEN_SECRET_ID,identityref:$RUNTIME_IDENTITY_ID" \
     --output none
-  revision="$(az containerapp show \
-    --resource-group "$resource_group" \
-    --name "$app_name" \
-    --query properties.latestRevisionName \
-    --output tsv)"
   az containerapp revision restart \
     --resource-group "$resource_group" \
     --name "$app_name" \
@@ -157,4 +209,8 @@ for index in "${!regions[@]}"; do
   wait_for_revision "$resource_group" "$app_name" "$revision"
 done
 
-printf 'Relay token rotated and selected revisions are healthy. Run configure-client.sh to update local clients.\n'
+if [[ "$REGION_FLAG" == false ]]; then
+  printf 'Relay token rotated and all regions are healthy. Run configure-client.sh to update local clients.\n'
+else
+  printf 'Region %s re-synced to the current relay token and healthy.\n' "$SELECTED_REGION"
+fi

@@ -176,11 +176,19 @@ deploy/azure/rotate-token.sh
 deploy/azure/configure-client.sh --region japaneast
 ```
 
-仅重启单个区域：
+仅用 Key Vault 中当前的 Token 重新同步并重启单个区域（不会再次轮换全局 Token，例如用于补救中途失败的区域）：
 
 ```sh
 deploy/azure/rotate-token.sh --region japaneast
 ```
+
+`deploy/azure/bootstrap.sh` 签发的区域服务端证书有效期为 **365 天**（共享私有 CA 有效期为 10 年）。`Deploy Azure` 只更换容器镜像，不会自动续签证书。在区域证书到期前，请在最新的 `main` 检出目录重跑 `bootstrap.sh`：
+
+```sh
+deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY --region japaneast
+```
+
+重跑 `bootstrap.sh` 会复用现有共享 CA 与中继 Token、重新签发该区域的 365 天服务端证书、按当前本地代码重新构建并部署新中继镜像，同时将 `relay-token` 秘钥引用改回无版本 Key Vault URL（仍指向当前最新 Token，但不再固定为 `rotate-token.sh` 写入的特定版本号）；已信任该共享 CA 的客户端无需重新配置。
 
 ## 状态查看
 
