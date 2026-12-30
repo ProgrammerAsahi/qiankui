@@ -206,8 +206,14 @@ check_extension WARN "target TPROXY" TPROXY ip_tables_targets 'xt_TPROXY.ko*' \
 check_extension WARN "match socket" socket ip_tables_matches 'xt_socket.ko*' \
     CONFIG_NETFILTER_XT_MATCH_SOCKET
 check_extension FAIL "match set" set ip_tables_matches 'xt_set.ko*' CONFIG_NETFILTER_XT_SET
-check_extension WARN "match multiport" multiport ip_tables_matches 'xt_multiport.ko*' \
-    CONFIG_NETFILTER_XT_MATCH_MULTIPORT
+multiport_missing=0
+if state=$(kernel_has multiport ip_tables_matches 'xt_multiport.ko*' CONFIG_NETFILTER_XT_MATCH_MULTIPORT); then
+    row OK "match multiport" "$state"
+else
+    multiport_missing=1
+    row WARN "match multiport" \
+        'not found (required by default QK_TCP_DPORTS=80,443; set QK_TCP_DPORTS="" to intercept all TCP ports)'
+fi
 
 if have ipset; then
     help=$(ipset help 2>/dev/null)
@@ -319,4 +325,15 @@ if [ "$missing" -gt 0 ]; then
     echo "Result: NOT SUPPORTED ($missing required features are missing, $warnings warnings)"
     exit 1
 fi
-echo "Result: SUPPORTED ($warnings warnings)"
+notes=
+if [ "$active" != 1 ]; then
+    notes='ipset kernel/renewal not tested — re-run with --active'
+fi
+if [ "$multiport_missing" = 1 ]; then
+    notes="${notes:+$notes; }set QK_TCP_DPORTS=\"\" (no multiport for default 80,443)"
+fi
+if [ -n "$notes" ]; then
+    echo "Result: SUPPORTED ($warnings warnings; $notes)"
+else
+    echo "Result: SUPPORTED ($warnings warnings)"
+fi

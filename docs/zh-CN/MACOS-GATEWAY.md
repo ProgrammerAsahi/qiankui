@@ -128,7 +128,7 @@ sudo deploy/macos/qiankui-macos.sh stop       # 停止，直到下次 start 或�
 sudo deploy/macos/qiankui-macos.sh uninstall  # 保留二进制、配置与日志
 ```
 
-- `restart` 会在停止现有客户端之前离线检查 `config.toml` 及其规则文件。可单独执行 `check` 查看字段拼写错误等警告。[路由器指南](ROUTER.md#先检查配置)
+- `restart` 会在停止现有客户端之前离线检查 `config.toml` 及其规则文件。拼写错误的字段会被判为错误，导致 `install`、`start` 与 `restart` 直接拒绝配置；可单独执行 `check` 查看警告与完整校验详情。[路由器指南](ROUTER.md#先检查配置)
 - 需要更新列表时，按第 3 节运行 `update-rules.sh`，再执行 `reload`。文件损坏或条目减少超过一半时会被拒绝，客户端继续使用当前规则；结果可在 `status` 中查看。
 - 客户端崩溃或启动失败后，launchd 会在 10 秒后重新启动它，例如开机时局域网地址尚未就绪的情况。
 - 如果客户端无法持续运行，请查看 `/usr/local/var/log/qiankui/stderr.log`。

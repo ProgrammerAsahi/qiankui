@@ -450,6 +450,146 @@ check "macOS preflight falls back to config show for a legacy binary" 0 "$rc"
 check "macOS legacy preflight invokes config show" 1 "$(grep -c 'config show' "$work/calls")"
 rm -f "$work/no-check"
 
+echo
+echo "== macOS install staging & rollback =="
+mkdir -p "$work/mac-root/bin" "$work/mac-root/etc" "$work/mac-root/run" \
+    "$work/mac-root/log" "$work/mac-root/ld"
+cat >"$work/mac-v1" <<'SCRIPT'
+#!/bin/sh
+case "$*" in
+    --help) echo "  check  Validate config" ;;
+    --version) echo "qiankui mac-v1" ;;
+    *check) exit 0 ;;
+esac
+SCRIPT
+cat >"$work/mac-v2-bad" <<'SCRIPT'
+#!/bin/sh
+case "$*" in
+    --help) echo "  check  Validate config" ;;
+    --version) echo "qiankui mac-v2-bad" ;;
+    *check) echo "rejected by v2"; exit 1 ;;
+esac
+SCRIPT
+cat >"$work/mac-v2-good" <<'SCRIPT'
+#!/bin/sh
+case "$*" in
+    --help) echo "  check  Validate config" ;;
+    --version) echo "qiankui mac-v2-good" ;;
+    *check) exit 0 ;;
+esac
+SCRIPT
+chmod +x "$work/mac-v1" "$work/mac-v2-bad" "$work/mac-v2-good"
+echo 'relay = "https://relay.example.com:8443"' >"$work/mac-cfg.toml"
+sed -e "s|^BINARY=.*|BINARY='$work/mac-root/bin/qiankui'|" \
+    -e "s|^CONFIG_DIR=.*|CONFIG_DIR='$work/mac-root/etc'|" \
+    -e "s|^STATUS_DIR=.*|STATUS_DIR='$work/mac-root/run'|" \
+    -e "s|^LOG_DIR=.*|LOG_DIR='$work/mac-root/log'|" \
+    -e "s|^PLIST=.*|PLIST='$work/mac-root/ld/com.qiankui.client.plist'|" \
+    -e "s|^TEMPLATE=.*|TEMPLATE='$here/../macos/com.qiankui.client.plist'|" \
+    -e '/^command=/,$d' "$here/../macos/qiankui-macos.sh" >"$work/macos-install.sh"
+cat >>"$work/macos-install.sh" <<SCRIPT
+chown() {
+    if [ -f "$work/mac-fail-plist-chown" ]; then
+        case "\$2" in
+            *.plist.new.*)
+                rm -f "$work/mac-fail-plist-chown"
+                return 1
+                ;;
+        esac
+    fi
+    return 0
+}
+plutil() { :; }
+sleep() { :; }
+launchctl() {
+    case \$1 in
+        print)
+            [ -f "$work/mac-loaded" ] || return 1
+            echo "pid = \$(cat "$work/mac-loaded")"
+            ;;
+        enable) return 0 ;;
+        bootout) rm -f "$work/mac-loaded" ;;
+        bootstrap)
+            if [ -f "$work/mac-fail-bootstrap" ]; then
+                rm -f "$work/mac-fail-bootstrap"
+                return 1
+            fi
+            echo 4242 >"$work/mac-loaded"
+            ;;
+    esac
+}
+cmd_install "\$@"
+SCRIPT
+
+: >"$work/mac-root/bin/qiankui.new.999999"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v2-bad" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
+check "macOS rejected first install fails" 1 "$rc"
+check "macOS rejected first install leaves no config.toml" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
+check "macOS rejected first install cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
+check "macOS rejected first install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
+check "macOS rejected first install preserves other PID staged file" 0 "$(test -e "$work/mac-root/bin/qiankui.new.999999"; echo "$?")"
+check "macOS rejected first install cleans only its own staged binary" "$work/mac-root/bin/qiankui.new.999999" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+rm -f "$work/mac-root/bin/qiankui.new.999999"
+
+: >"$work/mac-fail-plist-chown"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
+check "macOS first install fails if plist chown fails" 1 "$rc"
+check "macOS failed plist staging leaves no plist" 1 "$(test -e "$work/mac-root/ld/com.qiankui.client.plist"; echo "$?")"
+check "macOS failed plist staging cleans plist.new" "" "$(find "$work/mac-root/ld" -name '*.plist.new*')"
+check "macOS failed plist staging cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+check "macOS failed plist staging cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
+check "macOS failed plist staging leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
+check "macOS failed plist staging leaves no config" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
+
+mkdir -p "$work/mac-root/run/install.lock"
+echo "$$" >"$work/mac-root/run/install.lock/pid"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
+check "macOS concurrent install is rejected while lock is active" 1 "$rc"
+check "macOS concurrent install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
+rm -rf "$work/mac-root/run/install.lock"
+
+# Stale lock (dead PID) is recovered cleanly during install.
+mkdir -p "$work/mac-root/run/install.lock"
+echo "999999" >"$work/mac-root/run/install.lock/pid"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
+check "macOS clean first install recovers stale lock and succeeds" 0 "$rc"
+check "macOS first install puts v1 in place" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
+cfg_mode=$(stat -c '%a' "$work/mac-root/etc/config.toml" 2>/dev/null || stat -f '%Lp' "$work/mac-root/etc/config.toml")
+check "macOS first install writes config with 0600" 600 "$cfg_mode"
+
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v2-bad" >"$work/output" 2>&1 || rc=$?
+check "macOS upgrade with rejected config fails" 1 "$rc"
+check "macOS rejected upgrade preserves v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
+check "macOS rejected upgrade cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
+
+: >"$work/mac-fail-bootstrap"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
+check "macOS upgrade fails when launchd bootstrap fails" 1 "$rc"
+check "macOS failed launchd load restores v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
+check "macOS failed launchd load removes binary backups" "" "$(find "$work/mac-root/bin" -name 'qiankui.old*')"
+check "macOS failed launchd load restarts previous service" 4242 "$(cat "$work/mac-loaded" 2>/dev/null)"
+
+rm -f "$work/mac-loaded"
+: >"$work/mac-fail-bootstrap"
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
+check "macOS upgrade while stopped fails when launchd bootstrap fails" 1 "$rc"
+check "macOS failed upgrade while stopped restores v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
+check "macOS failed upgrade while stopped keeps service stopped" 1 "$(test -e "$work/mac-loaded"; echo "$?")"
+
+rc=0
+sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
+check "macOS clean upgrade succeeds" 0 "$rc"
+check "macOS clean upgrade puts v2 in place" "qiankui mac-v2-good" "$("$work/mac-root/bin/qiankui" --version)"
+check "macOS clean upgrade removes backups" "" "$(find "$work/mac-root/bin" "$work/mac-root/ld" -name '*.old*')"
+check "macOS clean upgrade releases install lock" 1 "$(test -e "$work/mac-root/run/install.lock"; echo "$?")"
+
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>
     cat >"$1" <<SCRIPT
