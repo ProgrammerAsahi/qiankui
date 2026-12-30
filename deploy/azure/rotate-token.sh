@@ -90,20 +90,28 @@ wait_for_revision() {
   local resource_group="$1"
   local app_name="$2"
   local revision="$3"
-  local attempt health state
+  local attempt snapshot health state ready
   for attempt in $(seq 1 30); do
-    health="$(az containerapp revision show \
+    snapshot="$(az containerapp revision show \
       --resource-group "$resource_group" \
       --name "$app_name" \
       --revision "$revision" \
-      --query properties.healthState \
-      --output tsv)"
-    state="$(az containerapp revision show \
+      --query '[properties.healthState, properties.runningState]' \
+      --output tsv)" || return 1
+    ready="$(az containerapp show \
       --resource-group "$resource_group" \
       --name "$app_name" \
-      --revision "$revision" \
-      --query properties.runningState \
-      --output tsv)"
+      --query properties.latestReadyRevisionName \
+      --output tsv)" || return 1
+    if [[ "$ready" != "$revision" ]]; then
+      printf 'Active ready revision drifted for %s: expected %s, found %s\n' \
+        "$app_name" "$revision" "${ready:-<none>}" >&2
+      return 1
+    fi
+    # Azure CLI emits one TSV row per scalar in a top-level list.
+    snapshot="${snapshot//$'\t'/$'\n'}"
+    health="${snapshot%%$'\n'*}"
+    state="${snapshot#*$'\n'}"
     if [[ "$health" == "Healthy" \
       && ( "$state" == "Running" || "$state" == "RunningAtMaxScale" ) ]]; then
       return 0

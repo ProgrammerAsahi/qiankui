@@ -20,7 +20,10 @@
 # their own, so a crashed, hung, or disconnected qiankui gives the LAN its ordinary
 # connection back without any process having to clean up. Only the devices listed in
 # QK_STRICT_SRC never get a direct connection to foreign addresses, with or without a
-# heartbeat: the local proxy is their only way there.
+# heartbeat: the local proxy is their only way there. With valid strict sources, apply
+# installs the IPv4 guard before loading interception sets. A missing or invalid domestic
+# list or invalid relay addresses make strict apply fail with the guard in place. If no
+# domestic set was already loaded, the guard starts with an empty one.
 #
 # This script never touches the OUTPUT chain or the configuration of dnsmasq. Its rules
 # cover IPv4 only, so `apply` refuses to run while the LAN has global IPv6 addresses.
@@ -317,7 +320,10 @@ load_domestic_set() {
     fi
     rm -f "$cn_list"
     [ -n "$cn_problem" ] || return 0
-    [ "${1:-}" != required ] || die "$cn_problem; client rules were not reloaded"
+    case ${1:-} in
+        required) die "$cn_problem; client rules were not reloaded" ;;
+        strict-apply) die "$cn_problem; interception was not changed and $STRICT_CHAIN remains in place" ;;
+    esac
     set_exists "$SET_CN" || die "$cn_problem"
     say "warning: $cn_problem; keeping the $(set_size "$SET_CN") networks in use" >&2
 }
@@ -327,18 +333,48 @@ own_addresses() {
         awk '{ for (i = 1; i < NF; i++) if ($i == "inet") { sub(/\/.*/, "", $(i + 1)); print $(i + 1) } }'
 }
 
+# Print valid individual relay IPv4 addresses, returning failure if any entry is invalid.
+# Strict recovery can use the valid entries even when the full configuration is rejected.
+read_relay_ips() {
+    printf '%s\n' "$QK_RELAY_IPS" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                good = split($i, octet, ".") == 4
+                for (j = 1; j <= 4; j++)
+                    good = good && octet[j] ~ /^[0-9]+$/ && octet[j] <= 255
+                if (good) printf "%d.%d.%d.%d\n", octet[1], octet[2], octet[3], octet[4]
+                else bad = 1
+            }
+        }
+        END { exit bad }
+    '
+}
+
+lan_networks() {
+    ip -4 -o addr show dev "$QK_LAN_IF" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "inet" && $(i + 1) !~ /\/0+$/) print $(i + 1) }'
+}
+
+# load_bypass_set <validated relay addresses> [fallback]
 load_bypass_set() {
     bypass_list=$QK_RUN/bypass.$$
-    for network in $RESERVED_NETS $QK_RELAY_IPS $QK_BYPASS_NETS $(own_addresses); do
-        echo "$network"
-    done >"$bypass_list.raw"
+    {
+        # shellcheck disable=SC2086
+        printf '%s\n' $RESERVED_NETS $1
+        lan_networks
+        own_addresses
+        if [ "${2:-}" != fallback ] && [ -n "$QK_BYPASS_NETS" ]; then
+            # shellcheck disable=SC2086
+            printf '%s\n' $QK_BYPASS_NETS
+        fi
+    } >"$bypass_list.raw"
     if read_networks "$bypass_list.raw" >"$bypass_list" &&
         replace_set "$SET_BYPASS" "$bypass_list"; then
         rm -f "$bypass_list" "$bypass_list.raw"
         return 0
     fi
     rm -f "$bypass_list" "$bypass_list.raw"
-    die "check QK_RELAY_IPS and QK_BYPASS_NETS: only IPv4 addresses and networks are allowed"
+    return 1
 }
 
 # delete_chain <table> <chain>: also deletes the jumps to it.
@@ -506,8 +542,12 @@ add_jumps() {
 # Ensures only the sets referenced by QIANKUI_STRICT exist, without touching SET_ALIVE or
 # replacing already-loaded sets of an active interception setup.
 ensure_strict_sets() {
-    set_exists "$SET_BYPASS" || load_bypass_set
-    set_exists "$SET_CN" || load_domestic_set
+    if ! set_exists "$SET_BYPASS"; then
+        valid_relay_addresses=$(read_relay_ips) || :
+        load_bypass_set "$valid_relay_addresses" fallback || return 1
+    fi
+    set_exists "$SET_CN" ||
+        ipset -exist create "$SET_CN" hash:net family inet hashsize 1024 maxelem 262144
 }
 
 # Succeeds only when FORWARD jumps to a strict chain that still holds at least one REJECT rule.
@@ -539,8 +579,7 @@ restore_strict_guard_if_missing() {
         return 0
     fi
     check_strict_sources
-    ensure_strict_sets
-    apply_strict_rules || return 1
+    ensure_strict_sets && apply_strict_rules || return 1
     flush_flow_cache
     STRICT_GUARD_RESTORED=1
     return 0
@@ -603,13 +642,19 @@ renew_alive_set() {
 }
 
 load_sets() {
-    # The match has to exist before the first rule refers to it. Entries stay as they are:
-    # only a heartbeat turns the interception on.
+    relay_addresses=$(read_relay_ips) || die "QK_RELAY_IPS must contain only IPv4 addresses"
+    if [ -n "$QK_STRICT_SRC" ]; then
+        load_domestic_set strict-apply
+    fi
+    load_bypass_set "$relay_addresses" || die "could not load the bypass set; check QK_BYPASS_NETS"
+    if [ -z "$QK_STRICT_SRC" ]; then
+        load_domestic_set
+    fi
+    # The match has to exist before the first rule refers to it. Only a heartbeat
+    # fills the set and turns interception on.
     ipset -exist create "$SET_ALIVE" hash:net family inet timeout "$QK_ALIVE_TIMEOUT" 2>/dev/null ||
         renew_alive_set ||
         die "ipset hash:net with timeouts is not supported here"
-    load_bypass_set
-    load_domestic_set
 }
 
 cmd_apply() {
@@ -618,8 +663,13 @@ cmd_apply() {
     check_strict_sources
     [ -n "$QK_RELAY_IPS" ] ||
         say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
+    if [ -n "$QK_STRICT_SRC" ]; then
+        ensure_strict_sets && apply_strict_rules ||
+            die "could not install the rules for QK_STRICT_SRC; interception was not changed"
+        flush_flow_cache
+    fi
     load_sets
-    apply_strict_rules || die "could not install the rules for QK_STRICT_SRC; nothing else was changed"
+    [ -n "$QK_STRICT_SRC" ] || remove_strict_rules
     remove_rules
     if add_dns_rules && add_tcp_rules && add_udp_rules && add_jumps; then
         flush_flow_cache

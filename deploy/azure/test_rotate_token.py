@@ -15,6 +15,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 PROJECT = "rotation-test"
 REGIONS = ("north", "south")
+STATUS_FIELDS = "[properties.healthState, properties.runningState]"
 VAULT = "rotation-test-vault"
 IDENTITY = "/test/runtime-identity"
 SECRET_ROOT = f"https://{VAULT}.example.invalid/secrets/relay-token"
@@ -87,7 +88,9 @@ def mock_az(args):
         record("show", region, field)
         if field == "properties.latestReadyRevisionName":
             if not (scenario == "missing-ready" and region == "south"):
-                print(ready)
+                observations = log.read_text().splitlines().count(f"show {region} {field}")
+                print(f"{app}--other" if scenario == "drift" and region == "north"
+                      and observations > 1 else ready)
         elif field == "properties.latestRevisionName":
             print(f"{app}--pending")
         else:
@@ -119,7 +122,13 @@ def mock_az(args):
                 health, running = "Unhealthy", "Running"
             elif poll == 2:
                 health, running = "Healthy", "Processing"
-        print({"properties.healthState": health, "properties.runningState": running}[field])
+        elif scenario == "split-snapshot" and region == "north":
+            observations = sum(line.startswith("revision north ") for line in log.read_text().splitlines())
+            health, running = ("Healthy", "Processing") if observations % 2 else ("Unhealthy", "Running")
+        if field == STATUS_FIELDS:
+            print(health, running, sep="\n")
+        else:
+            print({"properties.healthState": health, "properties.runningState": running}[field])
     else:
         raise ValueError(f"Unexpected Azure CLI command: {verb}")
 
@@ -136,8 +145,8 @@ def update(region, version):
     return [
         f"set {region} {version}",
         f"restart {region}",
-        f"revision {region} properties.healthState",
-        f"revision {region} properties.runningState",
+        f"revision {region} {STATUS_FIELDS}",
+        f"show {region} properties.latestReadyRevisionName",
     ]
 
 
@@ -189,7 +198,8 @@ class RotationTests(unittest.TestCase):
             text=True,
             timeout=15,
         )
-        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr
+                         + "\nAzure CLI calls:\n" + self.log.read_text())
         return self.log.read_text().splitlines(), result.stderr
 
     def test_rotates_once_after_all_regions_have_a_ready_revision(self):
@@ -251,9 +261,23 @@ class RotationTests(unittest.TestCase):
             "deployment vault", "deployment identity", "keyvault set", *update("north", "new"),
         ])
 
+    def test_split_snapshots_do_not_advance_to_the_next_region(self):
+        calls, stderr = self.rotate(status=1, scenario="split-snapshot")
+        self.assertIn("did not become healthy", stderr)
+        self.assertNotIn("set south new", calls)
+        self.assertEqual(calls.count(f"revision north {STATUS_FIELDS}"), 30)
+
+    def test_ready_revision_drift_does_not_advance_to_the_next_region(self):
+        calls, stderr = self.rotate(status=1, scenario="drift")
+        self.assertIn("Active ready revision drifted", stderr)
+        self.assertIn("custom-relay-north--other", stderr)
+        self.assertNotIn("set south new", calls)
+
     def test_restart_waits_for_both_a_healthy_and_running_revision(self):
         calls, _ = self.rotate("--region", "north", scenario="warming")
-        status_checks = ["revision north properties.healthState", "revision north properties.runningState"]
+        status_checks = [
+            f"revision north {STATUS_FIELDS}", "show north properties.latestReadyRevisionName",
+        ]
         self.assertEqual(calls, [
             *preflight("north"), "deployment vault", "deployment identity", "keyvault show",
             "set north current", "restart north",

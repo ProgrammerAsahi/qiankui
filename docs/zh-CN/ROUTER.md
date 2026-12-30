@@ -257,7 +257,7 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
 
 在 `tproxy` 模式下，如果 `net.ipv4.conf.all.src_valid_mark` 或局域网接口的 `src_valid_mark` 为 `1`，`apply` 也会拒绝执行。反向路径查找可能使用 TPROXY 路由表 251，导致被拦截的 TCP 连接丢包。请使用 `QK_MODE=redirect`，或在两个作用域都禁用 `src_valid_mark`。
 
-`apply` 被拒绝时会保留之前已安装的拦截规则；若固件重启防火墙已经清空了 `FORWARD` 且配置了 `QK_STRICT_SRC`，`apply` 在拒绝前仍会先恢复 `QIANKUI_STRICT`，确保严格设备继续禁止直连境外 IPv4。要删除规则，请运行 `qiankui-merlin.sh remove`。
+配置 `QK_STRICT_SRC` 后，`apply` 会先安装 IPv4 防直连规则，再加载拦截所用的地址集合。若国内地址列表缺失或无效，或 `QK_RELAY_IPS` 无效，`apply` 会报错退出，并且不添加拦截规则。首次应用时，普通设备保持直连，严格设备直连境外 IPv4 的请求会被拒绝。防直连规则保留已有地址集合。缺少集合时，则建立仅包含保留地址、局域网网段、路由器自身地址和有效中继地址的直连集合，并建立空的国内地址集合。如果固件已清空 `FORWARD`，即使因局域网存在全局 IPv6 地址或 TPROXY 的 `src_valid_mark` 冲突而拒绝应用，脚本也会恢复防直连规则。要删除规则，请运行 `qiankui-merlin.sh remove`。
 
 ## 5. 运维、规则热重载与 A/B 双槽安全升级
 

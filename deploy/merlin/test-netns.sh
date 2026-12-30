@@ -36,7 +36,7 @@ for tool in ip iptables iptables-save ipset python3; do
     command -v "$tool" >/dev/null 2>&1 || skip "$tool was not found"
 done
 
-work=$(mktemp -d) || exit 1
+work=$(mktemp -d "${TMPDIR:-/tmp}/qiankui-netns.XXXXXXXX") || exit 1
 client=qkc$$
 router=qkr$$
 internet=qki$$
@@ -348,7 +348,7 @@ rules() {
 
 run() {
     in_router env QK_CONF=/dev/null QK_DIR="$work/jffs" QK_RUN="$work/run" \
-        QK_CN_FILE="$work/domestic.txt" QK_RELAY_IPS="$RELAY" \
+        QK_CN_FILE="$work/domestic.txt" QK_RELAY_IPS="${relay_ips:-$RELAY}" \
         QK_ALIVE_TIMEOUT="${alive_timeout:-4}" QK_STRICT_SRC="${strict_src:-}" \
         ${tcp_dports+"QK_TCP_DPORTS=$tcp_dports"} \
         QK_COMMIT_SECS="${commit_secs:-300}" QK_MODE="$mode" QK_TCP_PORT="$port" \
@@ -446,6 +446,12 @@ test_strict() {
     strict=$(rules)
     expect_success apply
     check "a second strict apply changes nothing" "$strict" "$(rules)"
+    echo '<html>' >"$work/domestic.txt"
+    expect_failure apply
+    check "strict apply with a corrupt list keeps the last domestic set" "add qiankui_cn $LISTED" \
+        "$(in_router ipset save qiankui_cn | sed -n '/^add /p')"
+    check "strict apply with a corrupt list leaves the existing rules" "$strict" "$(rules)"
+    printf '%s\n' "$LISTED" >"$work/domestic.txt"
     check "strict off: overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 80)"
     check "strict off: other overseas TCP is refused" refused "$(ask tcp "$OVERSEAS" 22)"
     for port_number in 53 443 3478; do
@@ -560,6 +566,33 @@ test_ipv6_late() {
     expect_success apply
 }
 
+test_strict_first_apply() {
+    echo "== $mode: Opus #13 first strict apply =="
+    strict_src=$STRICT
+    for bad_input in missing-domestic bad-relay; do
+        expect_success remove
+        check "#13: $bad_input starts without Qiankui ipsets" firmware_set "$(in_router ipset list -n)"
+        case $bad_input in
+            missing-domestic) rm -f "$work/domestic.txt" ;;
+            bad-relay) relay_ips="$RELAY invalid" ;;
+        esac
+        expect_failure apply
+        check "#13: $bad_input rejects strict foreign traffic" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+        check "#13: $bad_input leaves ordinary devices direct" direct "$(ask tcp "$OVERSEAS" 80 "$ORDINARY")"
+        check "#13: $bad_input installs no interception hooks" 0 \
+            "$(rules | grep -c '^-A .* -j QIANKUI_\(TCP\|UDP\|DNS\)$')"
+        check "#13: $bad_input retains the valid relay bypass" direct "$(ask tcp "$RELAY" 80 "$STRICT")"
+        if [ "$bad_input" = missing-domestic ]; then
+            check "#13: missing domestic list leaves an empty domestic set" 0 \
+                "$(in_router ipset save qiankui_cn | grep -c '^add ')"
+        fi
+        printf '%s\n' "$LISTED" >"$work/domestic.txt"
+        unset relay_ips
+    done
+    expect_success remove
+    strict_src=
+}
+
 test_firewall() {
     echo
     echo "== $mode: rules =="
@@ -588,7 +621,22 @@ test_firewall() {
             check "N1: $scope leaves no Qiankui ipsets" firmware_set "$(in_router ipset list -n)"
             router_sysctl "net/ipv4/conf/$scope/src_valid_mark" 0 || exit 1
         done
+
+        strict_src=$STRICT
+        expect_success apply
+        in_router iptables -t filter -F FORWARD || exit 1
+        router_sysctl net/ipv4/conf/all/src_valid_mark 1 || exit 1
+        expect_failure apply
+        check "#14: N1 refusal restores QIANKUI_STRICT after flushing FORWARD" 1 \
+            "$(grep -c 'QIANKUI_STRICT was restored for QK_STRICT_SRC' "$work/output")"
+        check "#14: N1 refusal blocks strict foreign egress" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+        router_sysctl net/ipv4/conf/all/src_valid_mark 0 || exit 1
+        expect_success remove
+        strict_src=
+        in_router iptables -A FORWARD -i br0 -m comment --comment 'firmware rule' -j ACCEPT || exit 1
     fi
+
+    test_strict_first_apply
 
     # (a) Applying twice leaves the same rules, once each.
     expect_success apply
@@ -672,6 +720,7 @@ test_firewall() {
         check "list \"$broken\" is ignored" 1 "$(grep -c 'keeping the 1 networks' "$work/output")"
     done
     check "domestic TCP is still direct" direct "$(ask_alive tcp "$DOMESTIC" 80)"
+    printf '%s\n' "$LISTED" >"$work/domestic.txt"
 
     test_strict
 
@@ -696,6 +745,7 @@ test_firewall() {
     check_direct "removed"
 
     # Without any list, domestic traffic would be intercepted, so nothing is installed.
+    rm -f "$work/domestic.txt"
     expect_failure apply
     check "a failed apply leaves no rules" "$baseline" "$(rules)"
     expect_success remove

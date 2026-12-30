@@ -257,7 +257,7 @@ If a global IPv6 address appears after `apply`, IPv6 traffic can bypass intercep
 
 In `tproxy` mode, `apply` also refuses to proceed if `net.ipv4.conf.all.src_valid_mark` or the LAN interface's `src_valid_mark` is `1`. Reverse-path lookups can use TPROXY routing table 251 and drop intercepted TCP connections. Use `QK_MODE=redirect` or disable `src_valid_mark` at both scopes.
 
-A refused `apply` leaves any existing interception rules untouched; if a firmware firewall restart already flushed `FORWARD` while `QK_STRICT_SRC` is configured, `apply` still restores `QIANKUI_STRICT` before refusing so strict devices stay blocked from direct foreign IPv4 egress. Run `qiankui-merlin.sh remove` to delete rules.
+When `QK_STRICT_SRC` is configured, `apply` installs the IPv4 guard before loading the interception sets. If the domestic list is missing or invalid, or `QK_RELAY_IPS` is invalid, `apply` exits with an error and adds no interception rules. On first apply, ordinary devices stay direct and strict devices are refused direct foreign IPv4 connections. The guard keeps existing sets, or starts with reserved, LAN, router, and valid relay addresses bypassed and an empty domestic set when those sets are missing. If the firmware flushed `FORWARD`, a refused apply for global LAN IPv6 or a TPROXY `src_valid_mark` conflict also restores the guard. Run `qiankui-merlin.sh remove` to delete rules.
 
 ## 5. Lifecycle, Hot Reload & Safe A/B Upgrades
 
