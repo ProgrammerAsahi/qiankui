@@ -984,6 +984,23 @@ mod tests {
         assert!(parse_upgrade(&split, "/secret").is_some());
     }
 
+    // U8
+    #[test]
+    fn accepts_a_host_header_with_an_explicit_port() {
+        let head = request(
+            &[
+                "Host: relay.example.com:443\r\n",
+                UPGRADE,
+                CONNECTION,
+                VERSION,
+                WS_KEY,
+            ]
+            .concat(),
+        );
+        let accept = parse_upgrade(&head, "/secret").expect("an ordinary upgrade");
+        assert_eq!(accept.response(), RESPONSE);
+    }
+
     #[test]
     fn rejects_every_other_request() {
         let all = [HOST, UPGRADE, CONNECTION, VERSION, WS_KEY];

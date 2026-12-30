@@ -2464,8 +2464,7 @@ async fn interop_a_real_xray_client_transfers_data() {
   "inbounds": [{{"listen": "127.0.0.1", "port": {socks}, "protocol": "socks"}}],
   "outbounds": [{{
     "protocol": "vless",
-    "settings": {{"vnext": [{{"address": "127.0.0.1", "port": {port},
-      "users": [{{"id": "{PHONE_UUID}", "encryption": "none"}}]}}]}},
+    "settings": {{"address": "127.0.0.1", "port": {port}, "id": "{PHONE_UUID}", "encryption": "none"}},
     "streamSettings": {{
       "network": "ws",
       "security": "tls",

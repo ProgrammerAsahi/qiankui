@@ -560,4 +560,137 @@ mod tests {
         assert!(received == [b"first payload|".as_slice(), &bulk].concat());
         server.await.unwrap();
     }
+
+    fn client(port: u16, ca_path: &Path, connect_timeout: Duration) -> HttpConnectTransport {
+        HttpConnectTransport::new(
+            &format!("https://127.0.0.1:{port}"),
+            Token::parse("a-client-test-token-0123456789").unwrap(),
+            Some(ca_path),
+            false,
+            connect_timeout,
+        )
+        .unwrap()
+    }
+
+    async fn read_request(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(tls.read_u8().await.unwrap());
+        }
+    }
+
+    // U2
+    #[tokio::test]
+    async fn a_relay_that_closes_inside_the_response_header_fails_the_open_at_once() {
+        use tokio::{net::TcpListener, time::timeout};
+
+        let (acceptor, _directory, ca_path) = relay_tls();
+        // With and without a TLS `close_notify` ahead of the TCP close.
+        for orderly in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let acceptor = acceptor.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(stream).await.unwrap();
+                read_request(&mut tls).await;
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-").await.unwrap();
+                tls.flush().await.unwrap();
+                if orderly {
+                    tls.shutdown().await.unwrap();
+                }
+            });
+            let transport = client(port, &ca_path, Duration::from_secs(60));
+            let ctx = OpenContext::with_timeout(Duration::from_secs(60));
+            // Far inside both deadlines, so it is the close that ends the open.
+            let result = timeout(
+                Duration::from_secs(10),
+                transport.open_tcp(Target::new("192.0.2.1", 80).unwrap(), &ctx),
+            )
+            .await
+            .expect("the open must not wait for a deadline");
+            assert!(
+                matches!(result, Err(TransportError::RelayConnectFailed(_))),
+                "orderly={orderly}: {:?}",
+                result.err()
+            );
+            server.await.unwrap();
+        }
+    }
+
+    // U3
+    #[tokio::test]
+    async fn the_relay_response_may_arrive_after_the_connect_timeout() {
+        use std::{future::poll_fn, task::Poll};
+
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+        let (acceptor, _directory, ca_path) = relay_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requested, request_seen) = oneshot::channel();
+        let (answer, answer_now) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            read_request(&mut tls).await;
+            requested.send(()).unwrap();
+            answer_now.await.unwrap();
+            tls.write_all(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
+                .await
+                .unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let transport = client(port, &ca_path, CONNECT_TIMEOUT);
+        let ctx = OpenContext::with_timeout(CONNECT_TIMEOUT * 4);
+        let open = transport.open_tcp(Target::new("192.0.2.1", 80).unwrap(), &ctx);
+        tokio::pin!(open);
+        tokio::select! {
+            _ = &mut open => panic!("the relay has not answered yet"),
+            seen = request_seen => seen.unwrap(),
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+        let pending = poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx).is_pending())).await;
+        assert!(pending, "the connect timeout must not bound the response");
+        tokio::time::resume();
+
+        answer.send(()).unwrap();
+        assert_eq!(
+            open.await.err(),
+            Some(TransportError::DeadlineExceeded {
+                stage: TARGET_DIAL_STAGE
+            })
+        );
+        server.await.unwrap();
+    }
+
+    // U3, the other half: reaching the relay is bounded by the connect timeout.
+    #[tokio::test]
+    async fn a_silent_relay_is_given_up_after_the_connect_timeout() {
+        use tokio::{net::TcpListener, time::timeout};
+
+        let (_acceptor, _directory, ca_path) = relay_tls();
+        // The kernel accepts the TCP connection; nothing ever answers the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let transport = client(port, &ca_path, Duration::from_millis(500));
+        let ctx = OpenContext::with_timeout(Duration::from_secs(60));
+        let result = timeout(
+            Duration::from_secs(10),
+            transport.open_tcp(Target::new("192.0.2.1", 80).unwrap(), &ctx),
+        )
+        .await
+        .expect("the connect timeout must apply");
+        assert_eq!(
+            result.err(),
+            Some(TransportError::DeadlineExceeded { stage: "relay_tls" })
+        );
+    }
 }

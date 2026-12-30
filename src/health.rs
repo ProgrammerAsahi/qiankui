@@ -424,8 +424,11 @@ impl Monitor {
         };
         let mut probe = self.main.spawn((self.probe)(ctx));
         match timeout(limit, &mut probe).await {
-            // Every stream slot is in use by traffic, so the relay is busy, not down.
-            Ok(Ok(Ok(()) | Err(TransportError::LocalOverloaded(_)))) => true,
+            // A full local pool, or an authenticated relay that answers that it is full,
+            // means busy with traffic, not down: the heartbeat must go on.
+            Ok(Ok(
+                Ok(()) | Err(TransportError::LocalOverloaded(_) | TransportError::RelayOverloaded),
+            )) => true,
             Ok(_) => false,
             Err(_) => {
                 probe.abort();

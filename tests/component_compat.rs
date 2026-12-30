@@ -293,6 +293,8 @@ struct Setup {
     compat_send_buffer: Option<u32>,
     compat_receive_buffer: Option<u32>,
     dns_upstream: Option<SocketAddr>,
+    /// The compat clients; by default the single [`UUID`].
+    credentials: Option<CompatCredentials>,
 }
 
 fn setup(ports: &[u16]) -> Setup {
@@ -307,6 +309,7 @@ fn setup(ports: &[u16]) -> Setup {
         compat_send_buffer: None,
         compat_receive_buffer: None,
         dns_upstream: None,
+        credentials: None,
     }
 }
 
@@ -337,7 +340,9 @@ async fn start(setup: Setup) -> Relay {
     let mut compat = CompatRelayConfig::new(
         config.clone(),
         PATH,
-        CompatCredentials::single(UUID_TEXT).unwrap(),
+        setup
+            .credentials
+            .unwrap_or_else(|| CompatCredentials::single(UUID_TEXT).unwrap()),
     )
     .unwrap()
     .with_handshake_timeout(setup.handshake_timeout);
@@ -1377,6 +1382,120 @@ async fn udp_port_53_goes_to_the_relay_resolver() {
     // A Pong may still be on its way.
     let (data, code) = client.closing().await;
     assert_eq!((data.len(), code), (0, 1000));
+}
+
+// The request header and the first payload arrive in one message cut into tiny fragments.
+#[tokio::test]
+async fn a_request_fragmented_into_tiny_pieces_is_one_exact_transfer() {
+    let (port, accepted) = echo().await;
+    let relay = start(setup(&[port])).await;
+    let mut client = Ws::open(relay.compat).await;
+
+    let payload = pattern(300);
+    let message = [tcp_to(port), payload.clone()].concat();
+    let mut rest = message.as_slice();
+    let mut sizes = [1, 2, 3].into_iter().cycle();
+    // A binary message starts with opcode 2 and goes on in continuation frames.
+    let mut opcode = 0x02;
+    while !rest.is_empty() {
+        let (piece, after) = rest.split_at(sizes.next().unwrap().min(rest.len()));
+        let fin = if after.is_empty() { 0x80 } else { 0 };
+        client.send_frame(fin | opcode, piece).await;
+        opcode = 0;
+        rest = after;
+    }
+
+    let expected = [vec![0, 0], payload].concat();
+    assert_eq!(client.data(expected.len()).await, expected);
+    client.close().await;
+    let (data, code) = client.closing().await;
+    assert_eq!((data.len(), code), (0, 1000));
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_dns_length_prefix_split_across_frames_keeps_both_queries_whole() {
+    let (upstream, queries) = mock_dns().await;
+    let relay = start(Setup {
+        dns_upstream: Some(upstream),
+        ..setup(&[443])
+    })
+    .await;
+    let header = vless(UUID, UDP, &Addr::V4([192, 0, 2, 1]), 53);
+    let first = length_prefixed(&dns_query(0x1111));
+    let second = length_prefixed(&dns_query(0x2222));
+    let mut client = Ws::request(relay.compat, &[&header, &first[..1]].concat()).await;
+    client.send(&[&first[1..], &second].concat()).await;
+
+    // Two answers of the queries' size, after the response header, in either order.
+    let data = client.data(2 + first.len() + second.len()).await;
+    assert_eq!(data[..2], [0, 0]);
+    assert_eq!(data.len(), 2 + first.len() + second.len());
+    let mut answers: Vec<_> = data[2..].chunks(first.len()).map(<[u8]>::to_vec).collect();
+    answers.sort_by_key(|answer| [answer[2], answer[3]]);
+    let expected = [0x1111, 0x2222].map(|id| {
+        let mut answer = dns_query(id);
+        answer[2] |= 0x80;
+        length_prefixed(&answer)
+    });
+    assert_eq!(answers, expected);
+    assert_eq!(queries.load(Ordering::SeqCst), 2);
+
+    client.close().await;
+    let (data, code) = client.closing().await;
+    assert_eq!((data.len(), code), (0, 1000));
+}
+
+#[tokio::test]
+async fn a_client_removed_from_the_clients_file_is_refused_after_a_restart() {
+    const BOB_TEXT: &str = "0f9e8d7c-6b5a-4938-8716-05f4e3d2c1b0";
+    const BOB: [u8; 16] = [
+        0x0f, 0x9e, 0x8d, 0x7c, 0x6b, 0x5a, 0x49, 0x38, 0x87, 0x16, 0x05, 0xf4, 0xe3, 0xd2, 0xc1,
+        0xb0,
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let clients = directory.path().join("compat-clients.toml");
+    let entry = |id: &str, uuid: &str| format!("[[clients]]\nid = \"{id}\"\nuuid = \"{uuid}\"\n");
+    let load = |document: String| {
+        std::fs::write(&clients, document).unwrap();
+        Some(CompatCredentials::load(&clients).unwrap())
+    };
+    let (port, accepted) = echo().await;
+    let (forbidden, forbidden_port) = untouched();
+    let from_bob = |port| [vless(BOB, TCP, &LOOPBACK, port), b"bob".to_vec()].concat();
+
+    let relay = start(Setup {
+        credentials: load(entry("alice", UUID_TEXT) + &entry("bob", BOB_TEXT)),
+        ..setup(&[port, forbidden_port])
+    })
+    .await;
+    // Both are open at once, and each gets its own bytes back.
+    let mut alice = Ws::request(relay.compat, &[tcp_to(port), b"alice".to_vec()].concat()).await;
+    let mut bob = Ws::request(relay.compat, &from_bob(port)).await;
+    assert_eq!(bob.data(5).await, b"\0\0bob");
+    assert_eq!(alice.data(7).await, b"\0\0alice");
+    alice.send(b"again").await;
+    bob.send(b"more").await;
+    assert_eq!(alice.data(5).await, b"again");
+    assert_eq!(bob.data(4).await, b"more");
+    for client in [&mut alice, &mut bob] {
+        client.close().await;
+        let (data, code) = client.closing().await;
+        assert_eq!((data.len(), code), (0, 1000));
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    drop(relay);
+
+    let relay = start(Setup {
+        credentials: load(entry("alice", UUID_TEXT)),
+        ..setup(&[port, forbidden_port])
+    })
+    .await;
+    assert_served(relay.compat, port).await;
+    let mut bob = Ws::request(relay.compat, &from_bob(forbidden_port)).await;
+    assert_refused(&mut bob).await;
+    assert_untouched(&forbidden);
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
 }
 
 /// Answers every query with `length` bytes: truncated over UDP, so that the relay fetches

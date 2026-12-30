@@ -15,12 +15,17 @@ use qiankui::{
     Target, TransportError,
     auth::Token,
     bootstrap::{BootstrapOptions, BootstrapResolver},
+    dns::{DnsOptions, DnsServer},
     health::{HealthMonitor, HealthOptions, HealthPhase, Heartbeat},
-    protocol::{Command, StreamStatus, read_preamble},
+    limits::RelayLimits,
+    policy::Policy,
+    protocol::{Command, StreamStatus, read_dns_frame, read_preamble, write_dns_frame},
+    relay::{self, RelayConfig},
+    routing::{Router, RoutingTable},
     selector::{GroupFailurePolicy, HealthState, RelayGroup, SelectorPolicy},
     transport::{
         BoxedStream, CaMode, Carrier, H2StreamOptions, H2StreamTransport, H2TunnelStream,
-        MIN_WINDOW, OpenContext, StreamOpener,
+        MIN_WINDOW, OpenContext, SessionInfo, StreamOpener,
     },
 };
 use tokio::{
@@ -74,6 +79,24 @@ fn group<C>(members: Vec<(&str, C)>, failure: GroupFailurePolicy) -> RelayGroup<
     .unwrap()
 }
 
+/// A TLS acceptor for `h2` on `127.0.0.1` and the CA file that verifies it.
+fn h2_tls() -> (TlsAcceptor, tempfile::NamedTempFile) {
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let ca = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(ca.path(), cert.cert.pem()).unwrap();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    (TlsAcceptor::from(Arc::new(config)), ca)
+}
+
 struct Relay {
     addr: SocketAddr,
     ca: tempfile::NamedTempFile,
@@ -86,20 +109,7 @@ struct Relay {
 
 impl Relay {
     async fn start(status: u16, marker: u8) -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let ca = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(ca.path(), cert.cert.pem()).unwrap();
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-            )
-            .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (acceptor, ca) = h2_tls();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -745,4 +755,378 @@ async fn c19_monitor_treats_a_full_pool_as_healthy_then_stops_beating_after_fail
         Err(mpsc::error::TryRecvError::Empty)
     ));
     monitor.stop();
+}
+
+/// A real relay with room for `active_streams` streams at once, reaching only `port`.
+struct RealRelay {
+    addr: SocketAddr,
+    ca: tempfile::NamedTempFile,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl RealRelay {
+    async fn start(active_streams: usize, port: u16) -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let ca = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca.path(), cert.cert.pem()).unwrap();
+        let key = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(key.path(), cert.signing_key.serialize_pem()).unwrap();
+        let policy = Policy::new([port].into(), true, WAIT).unwrap();
+        let config = RelayConfig::new(ca.path(), key.path(), Token::parse(TOKEN).unwrap(), policy)
+            .unwrap()
+            .with_limits(RelayLimits {
+                max_active_streams: active_streams,
+                ..RelayLimits::default()
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self {
+            addr: listener.local_addr().unwrap(),
+            ca,
+            task: tokio::spawn(relay::serve(listener, Arc::new(config))),
+        }
+    }
+
+    /// Closes the listener and every connection.
+    async fn kill(&mut self) {
+        self.task.abort();
+        assert!((&mut self.task).await.unwrap_err().is_cancelled());
+    }
+}
+
+impl Drop for RealRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The next heartbeat. The monitor does no further round until it is dropped.
+async fn heartbeat(
+    beats: &mut mpsc::UnboundedReceiver<std::sync::mpsc::Sender<()>>,
+    monitor: &HealthMonitor,
+) -> std::sync::mpsc::Sender<()> {
+    timeout(WAIT, beats.recv())
+        .await
+        .unwrap_or_else(|_| panic!("no heartbeat; the monitor is {}", monitor.phase()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn c20_monitor_keeps_beating_for_a_saturated_relay_and_stops_once_it_is_gone() {
+    const FAIL_THRESHOLD: u32 = 3;
+    const RELAY_SLOTS: usize = 2;
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = backend.local_addr().unwrap().port();
+    let mut relay = RealRelay::start(RELAY_SLOTS, port).await;
+    // The client's own pool has room to spare, so only the relay can refuse.
+    let transport = transport(relay.addr, RELAY_SLOTS * 4, &relay.ca);
+    let group = Arc::new(group(
+        vec![("primary", Carrier::from(transport.clone()))],
+        GroupFailurePolicy::Reject,
+    ));
+    let (beat, mut beats) = mpsc::unbounded_channel();
+    let monitor = HealthMonitor::start(
+        HealthOptions {
+            interval: Duration::from_millis(20),
+            probe_timeout: WAIT,
+            fail_threshold: FAIL_THRESHOLD,
+            recover_threshold: 1,
+            ..HealthOptions::default()
+        },
+        group.clone(),
+        Handle::current(),
+        Heartbeat::Callback(Box::new(move || {
+            let (continue_rounds, acknowledged) = std::sync::mpsc::channel::<()>();
+            if beat.send(continue_rounds).is_ok() {
+                let _ = acknowledged.recv_timeout(WAIT * 2);
+            }
+        })),
+        None,
+    )
+    .unwrap();
+    let mut held = heartbeat(&mut beats, &monitor).await;
+
+    // Fill every relay slot with a live transfer while the monitor is between rounds.
+    let target = Target::new("127.0.0.1", port).unwrap();
+    let mut live = Vec::new();
+    for marker in 0..RELAY_SLOTS as u8 {
+        let mut client = group.open_tcp(target.clone(), &context()).await.unwrap();
+        let (mut server, _) = timeout(WAIT, backend.accept()).await.unwrap().unwrap();
+        client.write_all(&[marker]).await.unwrap();
+        assert_eq!(
+            timeout(WAIT, server.read_u8()).await.unwrap().unwrap(),
+            marker
+        );
+        live.push((client, server));
+    }
+    assert_eq!(
+        transport.ping(&context()).await,
+        Err(TransportError::RelayOverloaded),
+        "a real PING must be refused while every slot is taken"
+    );
+
+    for round in 1..=FAIL_THRESHOLD * 2 {
+        drop(held);
+        held = heartbeat(&mut beats, &monitor).await;
+        assert_eq!(monitor.phase(), HealthPhase::Healthy, "round {round}");
+    }
+    for (client, server) in &mut live {
+        server.write_all(b"s").await.unwrap();
+        assert_eq!(
+            timeout(WAIT, client.read_u8()).await.unwrap().unwrap(),
+            b's'
+        );
+    }
+
+    // An actual disconnect.
+    relay.kill().await;
+    timeout(WAIT, async {
+        while !transport.sessions().await[0].closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(live);
+    drop(held);
+    for failure in 1..FAIL_THRESHOLD {
+        let beat = heartbeat(&mut beats, &monitor).await;
+        assert_eq!(monitor.phase(), HealthPhase::Healthy, "failure {failure}");
+        drop(beat);
+    }
+    timeout(WAIT, async {
+        while monitor.phase() != HealthPhase::RelayDown {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        beats.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    monitor.stop();
+}
+
+/// A stream that reached a [`ScriptedRelay`]: answered with `200`, preamble read, and
+/// nothing else sent.
+struct Handed {
+    connection: usize,
+    command: Command,
+    stream: H2TunnelStream,
+}
+
+/// An `h2` relay that hands every stream to the test, which answers it and decides when a
+/// connection is cut.
+struct ScriptedRelay {
+    addr: SocketAddr,
+    ca: tempfile::NamedTempFile,
+    streams: mpsc::UnboundedReceiver<Handed>,
+    /// The task that owns each accepted connection, in order.
+    connections: mpsc::UnboundedReceiver<JoinHandle<()>>,
+    task: JoinHandle<()>,
+}
+
+impl ScriptedRelay {
+    async fn start() -> Self {
+        let (acceptor, ca) = h2_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hand, streams) = mpsc::unbounded_channel();
+        let (own, connections) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            for connection in 1.. {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (acceptor, hand) = (acceptor.clone(), hand.clone());
+                let owner = tokio::spawn(async move {
+                    let tls = acceptor.accept(tcp).await.unwrap();
+                    let mut server = h2::server::handshake(tls).await.unwrap();
+                    while let Some(Ok((request, mut respond))) = server.accept().await {
+                        let response = http::Response::new(());
+                        let send = respond.send_response(response, false).unwrap();
+                        let hand = hand.clone();
+                        tokio::spawn(async move {
+                            let mut stream = H2TunnelStream::new(send, request.into_body());
+                            let command = read_preamble(&mut stream).await.unwrap();
+                            let _ = hand.send(Handed {
+                                connection,
+                                command,
+                                stream,
+                            });
+                        });
+                    }
+                });
+                let _ = own.send(owner);
+            }
+        });
+        Self {
+            addr,
+            ca,
+            streams,
+            connections,
+            task,
+        }
+    }
+}
+
+impl Drop for ScriptedRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// An `A` query for `example.com`, and the answer to whatever ID `query` carries.
+fn example_query(id: u16) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+    query
+}
+
+fn example_answer(query: &[u8]) -> Vec<u8> {
+    // The header and the question; an OPT record after them is not echoed.
+    let mut answer = query[..example_query(0).len()].to_vec();
+    answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 53]);
+    answer
+}
+
+/// Waits until the only session of `transport` looks like this.
+async fn wait_for_session(
+    transport: &H2StreamTransport,
+    epoch: u64,
+    active_streams: usize,
+    closed: bool,
+) {
+    let expected = [SessionInfo {
+        epoch,
+        active_streams,
+        closed,
+    }];
+    let reached = timeout(WAIT, async {
+        while transport.sessions().await != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if reached.is_err() {
+        panic!(
+            "expected {expected:?}, found {:?}",
+            transport.sessions().await
+        );
+    }
+}
+
+#[tokio::test]
+async fn c21_cutting_a_shared_session_fails_tcp_retries_dns_and_counts_one_fault() {
+    const PENDING: usize = 3;
+    let mut relay = ScriptedRelay::start().await;
+    let transport = transport(relay.addr, 8, &relay.ca);
+    // Two faults would open the breaker, so one dead session must count only once.
+    let group = Arc::new(
+        RelayGroup::new(
+            "resilience",
+            vec![("primary".to_owned(), Carrier::from(transport.clone()))],
+            SelectorPolicy {
+                open_threshold: 2,
+                ..selector_policy()
+            },
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap(),
+    );
+    let resolver = DnsServer::new(
+        DnsOptions::new(vec!["127.0.0.1:1".parse().unwrap()]),
+        Router::new(RoutingTable::new("resilience")),
+        group.clone(),
+        None,
+    );
+
+    // An established TCP stream that has carried data both ways.
+    let ctx = context();
+    let (tcp, far) = tokio::join!(group.open_tcp(target(), &ctx), async {
+        let mut handed = event(&mut relay.streams).await;
+        handed.stream.write_all(&[0]).await.unwrap();
+        handed
+    });
+    let (mut tcp, mut far) = (tcp.unwrap(), far);
+    assert_eq!(far.command, Command::Tcp(target()));
+    tcp.write_all(b"u").await.unwrap();
+    assert_eq!(far.stream.read_u8().await.unwrap(), b'u');
+
+    // A DNS query that the relay has received and not answered.
+    let query = example_query(0x1234);
+    let mut answer = Box::pin(resolver.answer(&query, false));
+    let dns_stream = async {
+        let mut handed = event(&mut relay.streams).await;
+        assert_eq!((handed.connection, &handed.command), (1, &Command::Dns));
+        handed.stream.write_all(&[0]).await.unwrap();
+        read_dns_frame(&mut handed.stream).await.unwrap().unwrap();
+        handed
+    };
+    let _dns_stream = tokio::select! {
+        early = &mut answer => panic!("answered without the relay: {early:?}"),
+        handed = dns_stream => handed,
+    };
+
+    // TCP opens that wait for their status, on the same session.
+    let mut opens = JoinSet::new();
+    for _ in 0..PENDING {
+        let group = group.clone();
+        opens.spawn(async move { group.open_tcp(target(), &context()).await.map(drop) });
+    }
+    let mut unanswered = Vec::new();
+    for _ in 0..PENDING {
+        let handed = event(&mut relay.streams).await;
+        assert_eq!(handed.connection, 1);
+        unanswered.push(handed);
+    }
+    // Data queued after their response headers proves that those have arrived.
+    far.stream.write_all(b"d").await.unwrap();
+    assert_eq!(timeout(WAIT, tcp.read_u8()).await.unwrap().unwrap(), b'd');
+    wait_for_session(&transport, 1, PENDING + 2, false).await;
+    assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+
+    let first = event(&mut relay.connections).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    // The established stream reports an error, never a clean end of stream.
+    let read = timeout(WAIT, tcp.read(&mut [0])).await.unwrap();
+    assert!(read.is_err(), "{read:?}");
+    while let Some(opened) = timeout(WAIT, opens.join_next()).await.unwrap() {
+        assert_eq!(opened.unwrap(), Err(TransportError::SessionClosed));
+    }
+    drop(tcp);
+    // Every permit of the dead session comes back; the DNS query has not run since.
+    wait_for_session(&transport, 1, 0, true).await;
+    assert_eq!(group.health("primary"), Some(HealthState::Suspect));
+    assert_eq!(group.member_health()[0].openings, 0);
+
+    // The query is sent once more, on a new session. It is the only thing that is.
+    let replacement = async {
+        let mut handed = event(&mut relay.streams).await;
+        assert_eq!((handed.connection, &handed.command), (2, &Command::Dns));
+        handed.stream.write_all(&[0]).await.unwrap();
+        let sent = read_dns_frame(&mut handed.stream).await.unwrap().unwrap();
+        write_dns_frame(&mut handed.stream, &example_answer(&sent))
+            .await
+            .unwrap();
+        handed
+    };
+    let (answer, _replacement) = timeout(WAIT, async { tokio::join!(answer, replacement) })
+        .await
+        .unwrap();
+    let answer = answer.unwrap();
+    assert_eq!(answer[..2], 0x1234_u16.to_be_bytes());
+    assert_eq!(answer[3] & 0x0f, 0, "not SERVFAIL: {answer:?}");
+    assert!(answer.windows(4).any(|bytes| bytes == [192, 0, 2, 53]));
+    wait_for_session(&transport, 2, 1, false).await;
+    assert_eq!(group.health("primary"), Some(HealthState::Healthy));
+
+    drop(resolver);
+    wait_for_session(&transport, 2, 0, false).await;
+    assert!(relay.streams.try_recv().is_err(), "a stream was replayed");
+    assert!(relay.connections.try_recv().is_ok());
+    assert!(relay.connections.try_recv().is_err(), "a third connection");
 }

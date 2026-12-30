@@ -21,18 +21,18 @@ use qiankui::{
     bridge::bridge,
     limits::{ClientLimits, RelayLimits},
     policy::Policy,
-    protocol::{Command, StreamStatus, encode_preamble},
+    protocol::{Command, StreamStatus, encode_preamble, read_dns_frame, write_dns_frame},
     relay::{self, RelayConfig},
     socks5,
     transport::{
-        Carrier, DEFAULT_PATH, H2StreamOptions, H2StreamTransport, H2TunnelStream,
+        BoxedStream, Carrier, DEFAULT_PATH, H2StreamOptions, H2StreamTransport, H2TunnelStream,
         HttpConnectTransport, OpenContext, StreamOpener,
     },
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::watch,
     time::timeout,
 };
@@ -1191,6 +1191,120 @@ async fn c6_goaway_drains_the_active_stream_and_moves_new_ones_to_a_new_session(
     finish(&mut first_server, &mut first, b"tail down").await;
     finish(&mut second, &mut second_server, b"tail up").await;
     finish(&mut second_server, &mut second, b"tail down").await;
+}
+
+/// An `A` query for `example.com`.
+fn dns_query(id: u16) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+    query
+}
+
+/// The answer to a [`dns_query`], under whatever ID it arrived with.
+fn dns_answer(query: &[u8]) -> Vec<u8> {
+    let mut answer = query[..dns_query(0).len()].to_vec();
+    answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 53]);
+    answer
+}
+
+/// Sends a query on a DNS stream and returns once the relay's resolver has it, together
+/// with the address to answer.
+async fn ask(stream: &mut BoxedStream, resolver: &UdpSocket, id: u16) -> (Vec<u8>, SocketAddr) {
+    let mut buffer = [0_u8; 512];
+    timeout(STEP, async {
+        write_dns_frame(stream, &dns_query(id)).await.unwrap();
+        let (length, relay) = resolver.recv_from(&mut buffer).await.unwrap();
+        (buffer[..length].to_vec(), relay)
+    })
+    .await
+    .unwrap()
+}
+
+/// Answers `asked` and checks that the answer arrives under the client's own ID.
+async fn answer(
+    stream: &mut BoxedStream,
+    resolver: &UdpSocket,
+    asked: (Vec<u8>, SocketAddr),
+    id: u16,
+) {
+    let (query, relay) = asked;
+    resolver.send_to(&dns_answer(&query), relay).await.unwrap();
+    let received = timeout(STEP, read_dns_frame(stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the stream ended without an answer");
+    assert_eq!(received, dns_answer(&dns_query(id)));
+}
+
+/// Half-closes a DNS stream and checks that the relay ends its side cleanly.
+async fn hang_up(mut stream: BoxedStream) {
+    timeout(STEP, async {
+        stream.shutdown().await.unwrap();
+        assert_eq!(read_dns_frame(&mut stream).await.unwrap(), None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn c6_goaway_drains_a_shared_tcp_and_dns_session_before_replacing_it() {
+    let pki = pki();
+    let (listener, port) = listen().await;
+    let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = h2c_config(open_policy(&[port]), limits())
+        .with_dns_upstream(resolver.local_addr().unwrap());
+    let relay = serve_relay(config).await;
+    let front = front_door(&pki, relay).await;
+    let transport = h2_transport(front.port, &pki, SECRET_PATH);
+
+    let mut tcp = transport.open_tcp(target(port), &ctx()).await.unwrap();
+    let mut server = accept(&listener).await;
+    send(&mut tcp, &mut server, &pattern(1, MIB)).await;
+    let mut dns = transport.open_dns(&ctx()).await.unwrap();
+    let in_flight = ask(&mut dns, &resolver, 0x1111).await;
+    let sessions = transport.sessions().await;
+    assert_eq!((sessions.len(), sessions[0].active_streams), (1, 2));
+    let epoch = sessions[0].epoch;
+
+    front.goaway.send(()).unwrap();
+    // Round trips on an open stream carry the GOAWAY exchange to completion.
+    for _ in 0..3 {
+        send(&mut tcp, &mut server, b"during").await;
+        send(&mut server, &mut tcp, b"during").await;
+    }
+
+    let mut new_tcp = timeout(STEP, transport.open_tcp(target(port), &ctx()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut new_server = accept(&listener).await;
+    let mut new_dns = timeout(STEP, transport.open_dns(&ctx()))
+        .await
+        .unwrap()
+        .unwrap();
+    let sessions = transport.sessions().await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        (sessions[0].epoch, sessions[0].active_streams),
+        (epoch + 1, 2)
+    );
+
+    // Both streams admitted before the GOAWAY still finish on the draining session.
+    answer(&mut dns, &resolver, in_flight, 0x1111).await;
+    hang_up(dns).await;
+    send(&mut server, &mut tcp, &pattern(2, MIB)).await;
+    finish(&mut tcp, &mut server, b"tail up").await;
+    finish(&mut server, &mut tcp, b"tail down").await;
+
+    send(&mut new_tcp, &mut new_server, b"fresh").await;
+    let asked = ask(&mut new_dns, &resolver, 0x2222).await;
+    answer(&mut new_dns, &resolver, asked, 0x2222).await;
+    hang_up(new_dns).await;
+    finish(&mut new_tcp, &mut new_server, b"tail up").await;
+    finish(&mut new_server, &mut new_tcp, b"tail down").await;
 }
 
 // ---------------------------------------------------------------------------

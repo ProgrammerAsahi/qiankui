@@ -2,9 +2,10 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
+    thread,
     time::Duration,
 };
 
@@ -23,6 +24,12 @@ const MANIFEST_LIMIT: u64 = 64 * 1024;
 const SIGNATURE_LIMIT: u64 = 16 * 1024;
 const BINARY_LIMIT: u64 = 100 * 1024 * 1024;
 const USER_AGENT: &str = concat!("qiankui/", env!("CARGO_PKG_VERSION"));
+/// How often a freshly written candidate is run while the kernel reports it busy.
+#[cfg(unix)]
+const BUSY_ATTEMPTS: u32 = 20;
+/// Pause between those runs, which bounds the whole wait to about 200 ms.
+#[cfg(unix)]
+const BUSY_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum UpdateStatus {
@@ -271,6 +278,24 @@ fn sha256_hex(content: &[u8]) -> String {
 
 #[cfg(unix)]
 fn install_candidate(path: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
+    install_candidate_with(path, binary, version, version_check, thread::sleep)
+}
+
+#[cfg(unix)]
+fn version_check(candidate: &Path) -> io::Result<Output> {
+    Command::new(candidate).arg("--version").output()
+}
+
+/// [`install_candidate`] with the way the candidate is run, and waited for, supplied by
+/// the caller.
+#[cfg(unix)]
+fn install_candidate_with(
+    path: &Path,
+    binary: &[u8],
+    version: &Version,
+    mut run: impl FnMut(&Path) -> io::Result<Output>,
+    mut wait: impl FnMut(Duration),
+) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let parent = path
@@ -291,10 +316,22 @@ fn install_candidate(path: &Path, binary: &[u8], version: &Version) -> anyhow::R
     candidate.as_file().sync_all()?;
     let candidate = candidate.into_temp_path();
 
-    let output = Command::new(&candidate)
-        .arg("--version")
-        .output()
-        .context("downloaded client could not be executed")?;
+    // Linux refuses to execute a file that is open for writing (`ETXTBSY`). Another
+    // thread that forks can inherit the staging descriptor and keep it open until its
+    // own `exec`, so only that error is worth a short wait.
+    let mut attempt = 1;
+    let output = loop {
+        match run(&candidate) {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < BUSY_ATTEMPTS =>
+            {
+                attempt += 1;
+                wait(BUSY_DELAY);
+            }
+            result => break result,
+        }
+    }
+    .context("downloaded client could not be executed")?;
     ensure!(
         output.status.success(),
         "downloaded client failed its version check"
@@ -423,6 +460,56 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
             .unwrap()
             .replace("https://github.com", "http://github.com");
         assert!(validate_manifest(insecure.as_bytes(), "aarch64-apple-darwin").is_err());
+    }
+
+    #[test]
+    fn rejects_prerelease_build_metadata_and_malformed_versions() -> anyhow::Result<()> {
+        let with_version = |version: &str| -> anyhow::Result<Vec<u8>> {
+            let manifest = String::from_utf8(manifest())?;
+            let replaced = manifest.replace(
+                r#""version": "0.2.0""#,
+                &format!(r#""version": "{version}""#),
+            );
+            assert_ne!(replaced, manifest);
+            Ok(replaced.into_bytes())
+        };
+        let rejection = |version: &str| -> anyhow::Result<String> {
+            let error = validate_manifest(&with_version(version)?, "aarch64-apple-darwin")
+                .expect_err(version);
+            Ok(error.to_string())
+        };
+
+        let accepted = validate_manifest(&with_version("1.2.3")?, "aarch64-apple-darwin")?;
+        assert_eq!(accepted.version, Version::new(1, 2, 3));
+        for version in ["1.2.3-rc.1", "1.2.3+meta", "1.2.3-rc.1+meta"] {
+            assert_eq!(
+                rejection(version)?,
+                "stable manifest version must not contain prerelease or build metadata",
+                "{version}"
+            );
+        }
+        for version in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "v1.2.3",
+            " 1.2.3",
+            "1.2.3 ",
+            "01.2.3",
+            "1.2.x",
+            "1.2.-3",
+            "1.2.3-",
+            "1.2.3+",
+            "18446744073709551616.0.0",
+        ] {
+            assert_eq!(
+                rejection(version)?,
+                "manifest version is invalid",
+                "{version:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -730,6 +817,178 @@ trusted comment: timestamp:1700000000\tfile:qiankui-update.json\n\
         assert!(error.to_string().contains("could not replace"), "{error:#}");
         assert_eq!(fs::read(installed.join("keep"))?, b"kept");
         assert_eq!(entries(temporary.path()), ["qiankui"]);
+        Ok(())
+    }
+
+    /// An installed old client in its own directory.
+    #[cfg(unix)]
+    fn installed_client() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let installed = directory.path().join("qiankui");
+        fs::write(&installed, OLD_CLIENT)?;
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+        Ok((directory, installed))
+    }
+
+    #[cfg(unix)]
+    fn io_kind(error: &anyhow::Error) -> Option<io::ErrorKind> {
+        error.downcast_ref::<io::Error>().map(io::Error::kind)
+    }
+
+    // Linux refuses to execute a file that is open for writing (`ETXTBSY`), which a
+    // concurrent `fork` can cause for a moment by inheriting the staging descriptor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_candidate_that_is_briefly_busy_is_installed() -> anyhow::Result<()> {
+        let (directory, installed) = installed_client()?;
+        let writer = std::cell::RefCell::new(None);
+        let (mut runs, mut waits) = (0, 0);
+
+        install_candidate_with(
+            &installed,
+            ARTIFACT,
+            &Version::new(999, 0, 0),
+            |candidate| {
+                runs += 1;
+                if runs == 1 {
+                    *writer.borrow_mut() = Some(File::options().write(true).open(candidate)?);
+                }
+                let result = version_check(candidate);
+                if runs == 1 {
+                    let kind = result.as_ref().map_err(io::Error::kind).err();
+                    assert_eq!(kind, Some(io::ErrorKind::ExecutableFileBusy));
+                }
+                result
+            },
+            |delay| {
+                waits += 1;
+                if waits == 3 {
+                    writer.borrow_mut().take();
+                }
+                thread::sleep(delay);
+            },
+        )?;
+
+        assert!(waits >= 3, "installed after {waits} waits");
+        assert_eq!(fs::read(&installed)?, ARTIFACT);
+        assert_eq!(entries(directory.path()), ["qiankui"]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_candidate_that_stays_busy_is_given_up_without_leftovers() -> anyhow::Result<()> {
+        let (directory, installed) = installed_client()?;
+        let mut writer = None;
+        let (mut runs, mut waits) = (0, Vec::new());
+
+        let error = install_candidate_with(
+            &installed,
+            ARTIFACT,
+            &Version::new(999, 0, 0),
+            |candidate| {
+                runs += 1;
+                if writer.is_none() {
+                    writer = Some(File::options().write(true).open(candidate)?);
+                }
+                version_check(candidate)
+            },
+            |delay| {
+                waits.push(delay);
+                thread::sleep(delay);
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(io_kind(&error), Some(io::ErrorKind::ExecutableFileBusy));
+        assert_eq!(runs, 20);
+        assert_eq!(waits, [Duration::from_millis(10); 19]);
+        assert_eq!(fs::read(&installed)?, OLD_CLIENT);
+        assert_eq!(entries(directory.path()), ["qiankui"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_busy_candidate_is_run_again() -> anyhow::Result<()> {
+        for (kind, expected_runs) in [
+            (io::ErrorKind::ExecutableFileBusy, 20),
+            (io::ErrorKind::NotFound, 1),
+            (io::ErrorKind::PermissionDenied, 1),
+            (io::ErrorKind::Interrupted, 1),
+        ] {
+            let (directory, installed) = installed_client()?;
+            let (mut runs, mut waits) = (0, 0);
+            let error = install_candidate_with(
+                &installed,
+                ARTIFACT,
+                &Version::new(999, 0, 0),
+                |_| {
+                    runs += 1;
+                    Err(kind.into())
+                },
+                |_| waits += 1,
+            )
+            .unwrap_err();
+            assert_eq!(io_kind(&error), Some(kind));
+            assert_eq!(
+                (runs, waits),
+                (expected_runs, expected_runs - 1),
+                "{kind:?}"
+            );
+            assert_eq!(fs::read(&installed)?, OLD_CLIENT);
+            assert_eq!(entries(directory.path()), ["qiankui"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_that_is_not_newer_is_neither_downloaded_nor_installed() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let installed = directory.path().join("qiankui");
+        fs::write(&installed, OLD_CLIENT)?;
+        let modified = fs::metadata(&installed)?.modified()?;
+
+        for current in [Version::new(999, 0, 0), Version::new(1000, 0, 0)] {
+            for check_only in [false, true] {
+                let fetched = std::cell::RefCell::new(Vec::new());
+                let status = update_from(
+                    Release {
+                        manifest_url: "https://releases.test/qiankui-update.json",
+                        public_key: SIGNER_PUBLIC_KEY,
+                        target: "test-target",
+                        current: current.clone(),
+                    },
+                    check_only,
+                    |url, _| {
+                        fetched.borrow_mut().push(url.path().to_owned());
+                        Ok(match url.path() {
+                            "/qiankui-update.json" => MANIFEST.into(),
+                            "/qiankui-update.json.minisig" => MANIFEST_SIGNATURE.into(),
+                            _ => ARTIFACT.to_vec(),
+                        })
+                    },
+                    || Ok(installed.clone()),
+                )?;
+
+                assert_eq!(
+                    status,
+                    UpdateStatus::UpToDate {
+                        current: current.clone(),
+                        latest: Version::new(999, 0, 0),
+                    }
+                );
+                assert_eq!(
+                    fetched.into_inner(),
+                    ["/qiankui-update.json", "/qiankui-update.json.minisig"]
+                );
+                assert_eq!(fs::read(&installed)?, OLD_CLIENT);
+                assert_eq!(fs::metadata(&installed)?.modified()?, modified);
+                assert_eq!(entries(directory.path()), ["qiankui"]);
+            }
+        }
         Ok(())
     }
 }

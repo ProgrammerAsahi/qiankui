@@ -666,6 +666,42 @@ mod tests {
         assert!(opener.take().is_empty());
     }
 
+    // U6. A zero-length name is refused at its length byte. 255 bytes, the most the field
+    // can announce, are read with their port and then refused for exceeding a DNS name.
+    #[tokio::test]
+    async fn domain_length_bounds_consume_exactly_what_they_parse() {
+        const SENTINEL: &[u8] = b"after";
+        // 253 bytes, the longest DNS name.
+        let longest = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        let run = async |name: &[u8]| {
+            let bytes = [&NO_AUTH[..], &connect_request(0x03, name, 443), SENTINEL].concat();
+            let mut stream = tokio::io::join(bytes.as_slice(), Vec::new());
+            let result = negotiate(&mut stream).await;
+            let (unread, written) = stream.into_inner();
+            // Only the method choice: the caller owns the refusal reply.
+            assert_eq!(written, [0x05, 0x00]);
+            (result, unread.to_vec())
+        };
+
+        let (result, unread) = run(b"").await;
+        assert!(matches!(result, Err(SocksError::Protocol)), "{result:?}");
+        assert_eq!(unread, [&443_u16.to_be_bytes()[..], SENTINEL].concat());
+
+        let (result, unread) = run(&[b'a'; 255]).await;
+        assert!(matches!(result, Err(SocksError::Target(_))), "{result:?}");
+        assert_eq!(unread, SENTINEL);
+
+        let (result, unread) = run(longest.as_bytes()).await;
+        assert_eq!(result.unwrap(), Target::new(longest, 443).unwrap());
+        assert_eq!(unread, SENTINEL);
+    }
+
     #[tokio::test]
     async fn rejects_invalid_limits() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
