@@ -126,7 +126,10 @@ def make_test_certificate(work: Path, env: dict[str, str]) -> None:
     (work / "leaf.ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
     commands = [
         ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-         "-nodes", "-days", "1", "-subj", "/CN=Qiankui test CA", "-keyout", "ca.key", "-out", "ca.pem"],
+         "-nodes", "-days", "1", "-subj", "/CN=Qiankui test CA",
+         "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+         "-keyout", "ca.key", "-out", "ca.pem"],
         ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
          "-nodes", "-subj", "/CN=localhost", "-keyout", "leaf.key", "-out", "leaf.csr"],
         ["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",

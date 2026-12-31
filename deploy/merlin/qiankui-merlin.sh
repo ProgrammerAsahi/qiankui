@@ -663,13 +663,20 @@ cmd_apply() {
     check_strict_sources
     [ -n "$QK_RELAY_IPS" ] ||
         say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
+    STRICT_GUARD_RESTORED=0
     if [ -n "$QK_STRICT_SRC" ]; then
-        ensure_strict_sets && apply_strict_rules ||
+        restore_strict_guard_if_missing ||
             die "could not install the rules for QK_STRICT_SRC; interception was not changed"
-        flush_flow_cache
     fi
     load_sets
-    [ -n "$QK_STRICT_SRC" ] || remove_strict_rules
+    if [ -n "$QK_STRICT_SRC" ]; then
+        if [ "$STRICT_GUARD_RESTORED" != 1 ]; then
+            apply_strict_rules ||
+                die "could not install the rules for QK_STRICT_SRC; interception was not changed"
+        fi
+    else
+        remove_strict_rules
+    fi
     remove_rules
     if add_dns_rules && add_tcp_rules && add_udp_rules && add_jumps; then
         flush_flow_cache

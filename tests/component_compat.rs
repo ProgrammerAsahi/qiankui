@@ -287,6 +287,7 @@ struct Setup {
     limits: RelayLimits,
     connect_timeout: Duration,
     handshake_timeout: Duration,
+    max_handshakes: Option<usize>,
     drain_timeout: Duration,
     peer_close_timeout: Option<Duration>,
     /// Kernel buffer sizes of the compat listener's connections.
@@ -304,6 +305,7 @@ fn setup(ports: &[u16]) -> Setup {
         limits: RelayLimits::default(),
         connect_timeout: Duration::from_secs(10),
         handshake_timeout: Duration::from_secs(10),
+        max_handshakes: None,
         drain_timeout: relay::DEFAULT_DRAIN_TIMEOUT,
         peer_close_timeout: None,
         compat_send_buffer: None,
@@ -348,6 +350,9 @@ async fn start(setup: Setup) -> Relay {
     .with_handshake_timeout(setup.handshake_timeout);
     if let Some(peer_close_timeout) = setup.peer_close_timeout {
         compat = compat.with_peer_close_timeout(peer_close_timeout);
+    }
+    if let Some(max_handshakes) = setup.max_handshakes {
+        compat = compat.with_max_handshakes(max_handshakes);
     }
     let compat = Arc::new(compat);
 
@@ -702,8 +707,10 @@ async fn compat_shares_the_stream_limit_with_native_clients() {
 #[tokio::test]
 async fn unauthenticated_compat_clients_cannot_starve_native_handshakes() {
     let (port, _) = echo().await;
+    const COMPAT_SLOTS: usize = 16;
     let relay = start(Setup {
         handshake_timeout: STEP * 4,
+        max_handshakes: Some(COMPAT_SLOTS),
         limits: RelayLimits {
             max_tls_handshakes: 1,
             ..RelayLimits::default()
@@ -714,7 +721,7 @@ async fn unauthenticated_compat_clients_cannot_starve_native_handshakes() {
 
     // Upgraded but silent: each holds one of the compatibility handshake slots.
     let mut held = Vec::new();
-    for _ in 0..128 {
+    for _ in 0..COMPAT_SLOTS {
         held.push(Ws::open(relay.compat).await);
     }
     let mut excess = TcpStream::connect(relay.compat).await.unwrap();

@@ -105,6 +105,12 @@ impl CompatRelayConfig {
         self.peer_close_timeout = peer_close_timeout;
         self
     }
+
+    /// Sets how many unauthenticated compatibility connections may be in flight at once.
+    pub fn with_max_handshakes(mut self, max_handshakes: usize) -> Self {
+        self.handshakes = Admission::new("compatibility handshakes", max_handshakes.max(1));
+        self
+    }
 }
 
 /// Serves compatibility clients until a non-transient listener error occurs.
