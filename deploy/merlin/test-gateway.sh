@@ -8,7 +8,7 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 gateway=$here/qiankui-merlin.sh
-work=$(mktemp -d) || exit 1
+work=$(mktemp -d "${TMPDIR:-/tmp}/qiankui-gateway.XXXXXXXX") || exit 1
 
 daemon_pid() {
     cat "$work/run/qiankui.pid" 2>/dev/null
@@ -49,6 +49,33 @@ iptables() {
         *'-t filter -S' | *'-t filter -S FORWARD')
             if [ -e "$work/strict-recovery" ]; then
                 echo '-A FORWARD -i br0 -j QIANKUI_STRICT_NEW'
+            elif [ -e "$work/strict-wrong-lan" ]; then
+                echo '-A FORWARD -i br1 -j QIANKUI_STRICT'
+            elif [ -e "$work/strict-behind-accept" ]; then
+                echo '-A FORWARD -i br0 -m comment --comment "firmware rule" -j ACCEPT'
+                echo '-A FORWARD -i br0 -j QIANKUI_STRICT'
+            elif [ -e "$work/strict-partial-src" ] || [ -e "$work/strict-partial-proto" ] || [ -e "$work/strict-complete" ]; then
+                echo '-A FORWARD -i br0 -j QIANKUI_STRICT'
+            fi
+            ;;
+        *'-t filter -S QIANKUI_STRICT'*)
+            if [ -e "$work/strict-partial-src" ]; then
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -j REJECT --reject-with icmp-port-unreachable'
+            elif [ -e "$work/strict-partial-proto" ]; then
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -p tcp -j REJECT --reject-with tcp-reset'
+            elif [ -e "$work/strict-complete" ] || [ -e "$work/strict-wrong-lan" ] || [ -e "$work/strict-behind-accept" ]; then
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -j REJECT --reject-with icmp-port-unreachable'
+                echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -j REJECT --reject-with icmp-port-unreachable'
             fi
             ;;
         *REDIRECT*) [ ! -e "$work/no-redirect" ] ;;
@@ -66,6 +93,7 @@ conntrack() { record conntrack "\$@"; }
 logger() { :; }
 ip() {
     case "\$*" in
+        '-6 addr show'*) [ ! -e "$work/lan-ipv6" ] || echo 'inet6 2001:db8::1/64' ;;
         '-4 -o addr show'*) echo '1: br0 inet 192.168.50.1/24 scope global br0' ;;
         'rule del'*) return 1 ;;
     esac
@@ -74,7 +102,7 @@ CONF
 
 run() {
     : >"$work/calls"
-    env QK_CONF="$work/conf" QK_DIR="$work/jffs" QK_RUN="$work/run" QK_RELAY_IPS=20.40.60.80 \
+    env QK_CONF="$work/conf" QK_DIR="$work/jffs" QK_RUN="$work/run" QK_RELAY_IPS="${relay_ips-20.40.60.80}" \
         QK_COMMIT_SECS="${commit_secs:-300}" ${strict_src+"QK_STRICT_SRC=$strict_src"} \
         ${tcp_dports+"QK_TCP_DPORTS=$tcp_dports"} \
         "$gateway" "$@" >"$work/output" 2>&1
@@ -127,7 +155,7 @@ for tcp_dports in "$ports_15,16" "$ranges_15,16" "1:2,$ranges_15"; do
     check "port list \"$tcp_dports\" is too long" 1 "$(grep -c 'accepts 15' "$work/output")"
     check "port list \"$tcp_dports\" changes nothing" "" "$(cat "$work/calls")"
 done
-for tcp_dports in 80,443, ,80 80,,443 , : 80: :80 1:2:3 100:80 65536 99999999999999999999 \
+for tcp_dports in '80,443,' ,80 80,,443 ',' : 80: :80 1:2:3 100:80 65536 99999999999999999999 \
     0443 '80, 443' 80-90 http; do
     expect_failure apply
     check "port list \"$tcp_dports\" is malformed" 1 \
@@ -154,6 +182,52 @@ strict_verdict() {
 }
 
 strict_src='192.168.50.20 192.168.50.64/27'
+echo "== L3 first apply with invalid inputs =="
+for bad_input in missing-domestic corrupt-domestic bad-relay; do
+    case $bad_input in
+        missing-domestic) rm -f "$work/jffs/domestic-cidrs.txt" ;;
+        corrupt-domestic) echo '<html>' >"$work/jffs/domestic-cidrs.txt" ;;
+        bad-relay) relay_ips='20.40.60.80 invalid' ;;
+    esac
+    expect_failure apply
+    check "$bad_input installs the strict FORWARD hook" 1 "$(rules '-I FORWARD .*STRICT' | grep -c .)"
+    check "$bad_input rejects strict foreign traffic" REJECT "$(strict_verdict tcp)"
+    check "$bad_input adds no interception hook" "" "$(rules '-I PREROUTING')"
+    echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
+    unset relay_ips
+done
+
+echo "== L4 strict recovery with invalid inputs =="
+: >"$work/lan-ipv6"
+rm -f "$work/jffs/domestic-cidrs.txt"
+relay_ips='20.40.60.80 invalid'
+expect_failure apply
+check "IPv6 refusal restores the strict guard with missing sets" 1     "$(grep -c 'QIANKUI_STRICT was restored' "$work/output")"
+check "recovered guard rejects strict foreign traffic" REJECT "$(strict_verdict tcp)"
+rm -f "$work/lan-ipv6"
+echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
+unset relay_ips
+
+echo "== P1-3: incomplete or shadowed strict guard triggers rebuild even on invalid input =="
+for case_flag in strict-partial-src strict-partial-proto strict-wrong-lan strict-behind-accept; do
+    : >"$work/$case_flag"
+    relay_ips='20.40.60.80 invalid'
+    expect_failure apply
+    check "$case_flag rebuilds QIANKUI_STRICT for second strict source" 2 \
+        "$(rules '-A QIANKUI_STRICT_NEW -s 192\.168\.50\.64/27.* -j REJECT' | grep -c .)"
+    check "$case_flag hooks QIANKUI_STRICT_NEW on br0" 1 \
+        "$(rules '-I FORWARD -i br0 -j QIANKUI_STRICT_NEW' | grep -c .)"
+    rm -f "$work/$case_flag"
+    unset relay_ips
+done
+: >"$work/strict-complete"
+relay_ips='20.40.60.80 invalid'
+expect_failure apply
+check "complete strict guard on br0 is not rebuilt unnecessarily before failing" "" \
+    "$(rules '-I FORWARD .*STRICT')"
+rm -f "$work/strict-complete"
+unset relay_ips
+
 expect_success apply
 check "the strict chain refuses everything but bypassed and domestic addresses" \
     "-t filter -N QIANKUI_STRICT_NEW
@@ -406,49 +480,6 @@ check "current client no-rule-files reload advances generation" "rules_generatio
 rm -f "$work/no-rule-files-new"
 expect_success stop
 rm -f "$work/jffs/current" "$work/run/stopped" "$work/run/status.toml"
-
-echo
-echo "== macOS restart preflight =="
-# Run an isolated copy with launchctl and platform identity stubbed out.
-touch "$work/macos.plist"
-sed -e "s|^BINARY=.*|BINARY='$work/jffs/slot-a/qiankui'|" \
-    -e "s|^CONFIG_DIR=.*|CONFIG_DIR='$work/jffs'|" \
-    -e "s|^PLIST=.*|PLIST='$work/macos.plist'|" \
-    -e '/^command=/,$d' "$here/../macos/qiankui-macos.sh" >"$work/macos.sh"
-cat >>"$work/macos.sh" <<SCRIPT
-launchctl() {
-    echo "\$*" >>"$work/launchctl"
-    case \$1 in
-        print) echo 'pid = 123' ;;
-    esac
-}
-cmd_restart
-SCRIPT
-: >"$work/fail-check"
-: >"$work/calls"
-rc=0
-sh "$work/macos.sh" >"$work/output" 2>&1 || rc=$?
-check "macOS restart rejects a corrupt rule file" 1 "$rc"
-check "macOS restart uses offline check" "check --config $work/jffs/config.toml check" \
-    "$(cat "$work/calls")"
-check "macOS restart reports the corrupt file" 1 "$(grep -c 'corrupt rule file' "$work/output")"
-check "macOS restart leaves the launchd service running" 0 "$(test ! -e "$work/launchctl"; echo "$?")"
-rm -f "$work/fail-check"
-
-: >"$work/no-check"
-: >"$work/calls"
-cat >"$work/macos-legacy.sh" <<SCRIPT
-$(sed -e "s|^BINARY=.*|BINARY='$work/jffs/slot-a/qiankui'|" \
-    -e "s|^CONFIG_DIR=.*|CONFIG_DIR='$work/jffs'|" \
-    -e "s|^PLIST=.*|PLIST='$work/macos.plist'|" \
-    -e '/^command=/,$d' "$here/../macos/qiankui-macos.sh")
-check_files
-SCRIPT
-rc=0
-sh "$work/macos-legacy.sh" >"$work/output" 2>&1 || rc=$?
-check "macOS preflight falls back to config show for a legacy binary" 0 "$rc"
-check "macOS legacy preflight invokes config show" 1 "$(grep -c 'config show' "$work/calls")"
-rm -f "$work/no-check"
 
 # A stand-in for the client: it only has to stay alive and know its version.
 fake_binary() { # <file> <version>

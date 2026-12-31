@@ -160,7 +160,7 @@ On every push to `main`:
 2. Only a successful `CI` run triggers `Deploy Azure`.
 3. GitHub Actions exchanges an OIDC token for short-lived Azure credentials.
 4. BuildKit builds the relay image once, tagged with the full Git commit SHA, and pushes it to ACR.
-5. The workflow expands `deploy/azure/regions.json` into a matrix and updates every regional Container App in parallel.
+5. Inside a serialized production rollout group, the workflow resolves the latest verified `main` HEAD, builds the image once, and updates every regional Container App from `deploy/azure/regions.json` sequentially (re-checking `main` HEAD before each update so a superseded commit never overwrites a newer one).
 6. Every region must report `Healthy` and `Running` (or `RunningAtMaxScale`) for the workflow to succeed.
 
 The pipeline never deploys a mutable `latest` tag and never reads the relay token or TLS private keys.
@@ -176,11 +176,19 @@ deploy/azure/rotate-token.sh
 deploy/azure/configure-client.sh --region japaneast
 ```
 
-To restart only one region after rotation:
+To re-sync and restart only one region using the current Key Vault token (without rotating the global token, for example to recover a region after a partial rotation):
 
 ```sh
 deploy/azure/rotate-token.sh --region japaneast
 ```
+
+Regional server certificates issued by `deploy/azure/bootstrap.sh` are valid for **365 days** (while the shared private CA is valid for 10 years). `Deploy Azure` only replaces the container image and does not renew certificates. Before a regional certificate expires, re-run `bootstrap.sh` from an up-to-date `main` checkout:
+
+```sh
+deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY --region japaneast
+```
+
+Re-running `bootstrap.sh` reuses the existing shared CA and relay token, issues a fresh 365-day certificate for that region, rebuilds and deploys a new relay image from your current checkout, and resets the app's `relay-token` reference back to the unversioned Key Vault secret URL (still resolving to the current active token, rather than the version-pinned reference written by `rotate-token.sh`). Clients that already trust the shared CA need no reconfiguration.
 
 ## Inspection
 

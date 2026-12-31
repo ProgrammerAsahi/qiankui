@@ -2,7 +2,7 @@
 
 [English](../AZURE.md) | **简体中文**
 
-本文介绍如何在 Azure Container Apps 上单区域或多区域部署 `qiankui-relay`。整体架构分为三层：共享资源归入 `qiankui-shared`，区域资源归入 `qiankui-<region>`，平台托管的负载均衡与公网 IP 归入区域独占的 `qiankui-infra-<region>`。中继镜像只构建一次，然后并行发布到全部已配置区域。
+本文介绍如何在 Azure Container Apps 上单区域或多区域部署 `qiankui-relay`。整体架构分为三层：共享资源归入 `qiankui-shared`，区域资源归入 `qiankui-<region>`，平台托管的负载均衡与公网 IP 归入区域独占的 `qiankui-infra-<region>`。中继镜像只构建一次，随后发布到全部已配置区域。
 
 服务运行在 `Consumption` 工作负载配置上，对外开放原始 TCP `8443` 入口。镜像存放在 Azure Container Registry（ACR），Token 和 TLS 证书存放在 Key Vault，GitHub Actions 通过短期 OIDC 令牌登录，不创建长期客户端密码。
 
@@ -160,7 +160,7 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 2. 只有 `CI` 通过后才会触发 `Deploy Azure`。
 3. GitHub Actions 通过 OIDC 换取短期 Azure 访问凭证。
 4. BuildKit 使用完整 Git Commit SHA 作为镜像标签构建一次并推送到共享 ACR。
-5. 工作流读取 `deploy/azure/regions.json` 生成矩阵，并行更新所有区域的 Container App。
+5. 在串行化的生产发布并发组内，工作流先收敛到已通过全部必选检查的最新 `main` HEAD，构建一次镜像后按 `deploy/azure/regions.json` 顺序逐一更新各区域的 Container App（每次更新前复核 `main` HEAD，确保旧提交不会覆盖新提交）。
 6. 所有区域的新 revision 均达到 `Healthy` 且 `Running`（或 `RunningAtMaxScale`）后才视为部署成功。
 
 流水线不使用 `latest` 标签，也不读取中继 Token 或 TLS 私钥。
@@ -176,11 +176,19 @@ deploy/azure/rotate-token.sh
 deploy/azure/configure-client.sh --region japaneast
 ```
 
-仅重启单个区域：
+仅用 Key Vault 中当前的 Token 重新同步并重启单个区域（不会再次轮换全局 Token，例如用于补救中途失败的区域）：
 
 ```sh
 deploy/azure/rotate-token.sh --region japaneast
 ```
+
+`deploy/azure/bootstrap.sh` 签发的区域服务端证书有效期为 **365 天**（共享私有 CA 有效期为 10 年）。`Deploy Azure` 只更换容器镜像，不会自动续签证书。在区域证书到期前，请在最新的 `main` 检出目录重跑 `bootstrap.sh`：
+
+```sh
+deploy/azure/bootstrap.sh --github-repository OWNER/REPOSITORY --region japaneast
+```
+
+重跑 `bootstrap.sh` 会复用现有共享 CA 与中继 Token、重新签发该区域的 365 天服务端证书、按当前本地代码重新构建并部署新中继镜像，同时将 `relay-token` 秘钥引用改回无版本 Key Vault URL（仍指向当前最新 Token，但不再固定为 `rotate-token.sh` 写入的特定版本号）；已信任该共享 CA 的客户端无需重新配置。
 
 ## 状态查看
 

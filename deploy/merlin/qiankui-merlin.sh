@@ -20,7 +20,10 @@
 # their own, so a crashed, hung, or disconnected qiankui gives the LAN its ordinary
 # connection back without any process having to clean up. Only the devices listed in
 # QK_STRICT_SRC never get a direct connection to foreign addresses, with or without a
-# heartbeat: the local proxy is their only way there.
+# heartbeat: the local proxy is their only way there. With valid strict sources, apply
+# installs the IPv4 guard before loading interception sets. A missing or invalid domestic
+# list or invalid relay addresses make strict apply fail with the guard in place. If no
+# domestic set was already loaded, the guard starts with an empty one.
 #
 # This script never touches the OUTPUT chain or the configuration of dnsmasq. Its rules
 # cover IPv4 only, so `apply` refuses to run while the LAN has global IPv6 addresses.
@@ -317,7 +320,10 @@ load_domestic_set() {
     fi
     rm -f "$cn_list"
     [ -n "$cn_problem" ] || return 0
-    [ "${1:-}" != required ] || die "$cn_problem; client rules were not reloaded"
+    case ${1:-} in
+        required) die "$cn_problem; client rules were not reloaded" ;;
+        strict-apply) die "$cn_problem; interception was not changed and $STRICT_CHAIN remains in place" ;;
+    esac
     set_exists "$SET_CN" || die "$cn_problem"
     say "warning: $cn_problem; keeping the $(set_size "$SET_CN") networks in use" >&2
 }
@@ -327,18 +333,48 @@ own_addresses() {
         awk '{ for (i = 1; i < NF; i++) if ($i == "inet") { sub(/\/.*/, "", $(i + 1)); print $(i + 1) } }'
 }
 
+# Print valid individual relay IPv4 addresses, returning failure if any entry is invalid.
+# Strict recovery can use the valid entries even when the full configuration is rejected.
+read_relay_ips() {
+    printf '%s\n' "$QK_RELAY_IPS" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                good = split($i, octet, ".") == 4
+                for (j = 1; j <= 4; j++)
+                    good = good && octet[j] ~ /^[0-9]+$/ && octet[j] <= 255
+                if (good) printf "%d.%d.%d.%d\n", octet[1], octet[2], octet[3], octet[4]
+                else bad = 1
+            }
+        }
+        END { exit bad }
+    '
+}
+
+lan_networks() {
+    ip -4 -o addr show dev "$QK_LAN_IF" 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "inet" && $(i + 1) !~ /\/0+$/) print $(i + 1) }'
+}
+
+# load_bypass_set <validated relay addresses> [fallback]
 load_bypass_set() {
     bypass_list=$QK_RUN/bypass.$$
-    for network in $RESERVED_NETS $QK_RELAY_IPS $QK_BYPASS_NETS $(own_addresses); do
-        echo "$network"
-    done >"$bypass_list.raw"
+    {
+        # shellcheck disable=SC2086
+        printf '%s\n' $RESERVED_NETS $1
+        lan_networks
+        own_addresses
+        if [ "${2:-}" != fallback ] && [ -n "$QK_BYPASS_NETS" ]; then
+            # shellcheck disable=SC2086
+            printf '%s\n' $QK_BYPASS_NETS
+        fi
+    } >"$bypass_list.raw"
     if read_networks "$bypass_list.raw" >"$bypass_list" &&
         replace_set "$SET_BYPASS" "$bypass_list"; then
         rm -f "$bypass_list" "$bypass_list.raw"
         return 0
     fi
     rm -f "$bypass_list" "$bypass_list.raw"
-    die "check QK_RELAY_IPS and QK_BYPASS_NETS: only IPv4 addresses and networks are allowed"
+    return 1
 }
 
 # delete_chain <table> <chain>: also deletes the jumps to it.
@@ -503,10 +539,129 @@ add_jumps() {
         ipt -t filter -I FORWARD -i "$QK_LAN_IF" -p udp --dport 443 -j QIANKUI_UDP
 }
 
+# Ensures only the sets referenced by QIANKUI_STRICT exist, without touching SET_ALIVE or
+# replacing already-loaded sets of an active interception setup.
+ensure_strict_sets() {
+    if ! set_exists "$SET_BYPASS"; then
+        valid_relay_addresses=$(read_relay_ips) || :
+        load_bypass_set "$valid_relay_addresses" fallback || return 1
+    fi
+    set_exists "$SET_CN" ||
+        ipset -exist create "$SET_CN" hash:net family inet hashsize 1024 maxelem 262144
+}
+
+# Succeeds only when FORWARD jumps on QK_LAN_IF (ahead of any non-Qiankui rule that
+# could preempt it) to a strict chain that holds both bypass RETURN rules and both
+# required REJECT rules for every currently configured QK_STRICT_SRC entry (with no
+# missing or stale sources).
+strict_guard_intact() {
+    strict_hooks=$(ipt -t filter -S FORWARD 2>/dev/null) || return 1
+    strict_hooked=$(printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" -v lan="$QK_LAN_IF" '
+        $1 == "-A" && $2 == "FORWARD" {
+            target = ""; in_if = ""
+            for (i = 3; i < NF; i++) {
+                if ($i == "-i") in_if = $(i + 1)
+                else if ($i == "-j") target = $(i + 1)
+            }
+            if (in_if == lan && (target == c || target == c "_NEW" || target == c "_TMP")) {
+                print target
+                exit 0
+            }
+            # Only Qiankui'\''s own UDP/443 or strict chains may precede the strict hook;
+            # any other rule (such as a firmware LAN ACCEPT rule) could shadow it.
+            if (target != "QIANKUI_UDP" && target != c && target != c "_NEW" && target != c "_TMP") {
+                exit 1
+            }
+        }
+        END { exit 1 }
+    ')
+    [ -n "$strict_hooked" ] || return 1
+    strict_rules=$(ipt -t filter -S "$strict_hooked" 2>/dev/null) || return 1
+    printf '%s\n' "$strict_rules" | awk \
+        -v c="$strict_hooked" \
+        -v bypass="$SET_BYPASS" \
+        -v cn="$SET_CN" \
+        -v sources="$QK_STRICT_SRC" '
+        function norm(addr) {
+            return index(addr, "/") ? addr : addr "/32"
+        }
+        BEGIN {
+            n = split(sources, raw, /[[:space:]]+/)
+            want_count = 0
+            for (i = 1; i <= n; i++) {
+                if (raw[i] != "") {
+                    key = norm(raw[i])
+                    if (!(key in want)) {
+                        want[key] = 1
+                        want_count++
+                    }
+                }
+            }
+            if (want_count == 0) exit 1
+        }
+        $1 == "-A" && $2 == c {
+            set_name = ""; set_dir = ""; src = ""; proto = ""; target = ""; reject_with = ""
+            for (i = 3; i <= NF; i++) {
+                if ($i == "--match-set" && i + 2 <= NF) { set_name = $(i + 1); set_dir = $(i + 2); i += 2 }
+                else if ($i == "-s" && i + 1 <= NF) { src = norm($(i + 1)); i++ }
+                else if ($i == "-p" && i + 1 <= NF) { proto = $(i + 1); i++ }
+                else if ($i == "-j" && i + 1 <= NF) { target = $(i + 1); i++ }
+                else if ($i == "--reject-with" && i + 1 <= NF) { reject_with = $(i + 1); i++ }
+            }
+            if (target == "RETURN" && set_dir == "dst") {
+                if (set_name == bypass) has_bypass = 1
+                else if (set_name == cn) has_cn = 1
+            } else if (target == "REJECT" && src != "") {
+                reject_total++
+                if (proto == "tcp" && reject_with == "tcp-reset") {
+                    tcp_reject[src] = 1
+                } else if (proto == "" && reject_with == "icmp-port-unreachable") {
+                    other_reject[src] = 1
+                }
+            }
+        }
+        END {
+            if (!has_bypass || !has_cn) exit 1
+            if (reject_total != want_count * 2) exit 1
+            for (key in want) {
+                if (!(key in tcp_reject) || !(key in other_reject)) exit 1
+            }
+            exit 0
+        }
+    '
+}
+
+# Restores QIANKUI_STRICT if QK_STRICT_SRC is set and the strict guard is missing or emptied
+# (for example after the firmware flushed iptables before firewall-start ran apply).
+# Sets STRICT_GUARD_RESTORED=1 when it had to install the guard, 0 otherwise.
+restore_strict_guard_if_missing() {
+    STRICT_GUARD_RESTORED=0
+    [ -n "$QK_STRICT_SRC" ] || return 0
+    if strict_guard_intact; then
+        return 0
+    fi
+    check_strict_sources
+    ensure_strict_sets && apply_strict_rules || return 1
+    flush_flow_cache
+    STRICT_GUARD_RESTORED=1
+    return 0
+}
+
 # The rules are IPv4-only: with IPv6 on the LAN, devices would silently go around them.
 check_lan_ipv6() {
     [ "$QK_ALLOW_IPV6" != 1 ] || return 0
     [ -n "$(ip -6 addr show dev "$QK_LAN_IF" scope global 2>/dev/null)" ] || return 0
+    if ! restore_strict_guard_if_missing; then
+        die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
+            "IPv4-only rules; failed to restore $STRICT_CHAIN for QK_STRICT_SRC. Disable IPv6 on" \
+            "the LAN, or set QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
+    fi
+    if [ "$STRICT_GUARD_RESTORED" = 1 ]; then
+        die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
+            "IPv4-only rules; interception was not changed, but $STRICT_CHAIN was restored for" \
+            "QK_STRICT_SRC. Disable IPv6 on the LAN, or set QK_ALLOW_IPV6=1 in $QK_CONF to" \
+            "accept the bypass"
+    fi
     die "$QK_LAN_IF has a global IPv6 address, and LAN traffic over IPv6 would bypass these" \
         "IPv4-only rules; nothing was changed. Disable IPv6 on the LAN, or set" \
         "QK_ALLOW_IPV6=1 in $QK_CONF to accept the bypass"
@@ -520,6 +675,16 @@ check_tproxy_src_valid_mark() {
         [ -r "$mark_sysctl" ] || continue
         mark_value=$(cat "$mark_sysctl" 2>/dev/null) || continue
         [ "$mark_value" = 1 ] || continue
+        if ! restore_strict_guard_if_missing; then
+            die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
+                "$QK_TPROXY_TABLE; failed to restore $STRICT_CHAIN for QK_STRICT_SRC. Use" \
+                "QK_MODE=redirect or disable src_valid_mark."
+        fi
+        if [ "$STRICT_GUARD_RESTORED" = 1 ]; then
+            die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
+                "$QK_TPROXY_TABLE; interception was not changed, but $STRICT_CHAIN was restored" \
+                "for QK_STRICT_SRC. Use QK_MODE=redirect or disable src_valid_mark."
+        fi
         die "net.ipv4.conf.$mark_scope.src_valid_mark=1 conflicts with TPROXY routing table" \
             "$QK_TPROXY_TABLE; nothing was changed. Use QK_MODE=redirect or disable src_valid_mark."
     done
@@ -539,13 +704,19 @@ renew_alive_set() {
 }
 
 load_sets() {
-    # The match has to exist before the first rule refers to it. Entries stay as they are:
-    # only a heartbeat turns the interception on.
+    relay_addresses=$(read_relay_ips) || die "QK_RELAY_IPS must contain only IPv4 addresses"
+    if [ -n "$QK_STRICT_SRC" ]; then
+        load_domestic_set strict-apply
+    fi
+    load_bypass_set "$relay_addresses" || die "could not load the bypass set; check QK_BYPASS_NETS"
+    if [ -z "$QK_STRICT_SRC" ]; then
+        load_domestic_set
+    fi
+    # The match has to exist before the first rule refers to it. Only a heartbeat
+    # fills the set and turns interception on.
     ipset -exist create "$SET_ALIVE" hash:net family inet timeout "$QK_ALIVE_TIMEOUT" 2>/dev/null ||
         renew_alive_set ||
         die "ipset hash:net with timeouts is not supported here"
-    load_bypass_set
-    load_domestic_set
 }
 
 cmd_apply() {
@@ -554,8 +725,20 @@ cmd_apply() {
     check_strict_sources
     [ -n "$QK_RELAY_IPS" ] ||
         say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
+    STRICT_GUARD_RESTORED=0
+    if [ -n "$QK_STRICT_SRC" ]; then
+        restore_strict_guard_if_missing ||
+            die "could not install the rules for QK_STRICT_SRC; interception was not changed"
+    fi
     load_sets
-    apply_strict_rules || die "could not install the rules for QK_STRICT_SRC; nothing else was changed"
+    if [ -n "$QK_STRICT_SRC" ]; then
+        if [ "$STRICT_GUARD_RESTORED" != 1 ]; then
+            apply_strict_rules ||
+                die "could not install the rules for QK_STRICT_SRC; interception was not changed"
+        fi
+    else
+        remove_strict_rules
+    fi
     remove_rules
     if add_dns_rules && add_tcp_rules && add_udp_rules && add_jumps; then
         flush_flow_cache
@@ -855,7 +1038,7 @@ start_timer() {
         sleep "$QK_COMMIT_SECS" &
         sleeper=$!
         wait "$sleeper"
-        exec "$SELF" auto-rollback "$1"
+        exec sh "$SELF" auto-rollback "$1"
     ) </dev/null >/dev/null 2>&1 9>&- &
     echo $! >"$TIMER_FILE"
 }

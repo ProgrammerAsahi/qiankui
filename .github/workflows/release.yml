@@ -47,7 +47,11 @@ jobs:
         run: |
           set -euo pipefail
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "qiankui") | .version')"
-          if [[ -z "$version" || "v$version" != "$GITHUB_REF_NAME" ]]; then
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Release version %s must be a stable MAJOR.MINOR.PATCH version\n' "$version" >&2
+            exit 1
+          fi
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
             printf 'Tag %s does not match Cargo version %s\n' "$GITHUB_REF_NAME" "$version" >&2
             exit 1
           fi
@@ -111,7 +115,11 @@ jobs:
         run: |
           set -euo pipefail
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "qiankui") | .version')"
-          if [[ -z "$version" || "v$version" != "$GITHUB_REF_NAME" ]]; then
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Release version %s must be a stable MAJOR.MINOR.PATCH version\n' "$version" >&2
+            exit 1
+          fi
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
             printf 'Tag %s does not match Cargo version %s\n' "$GITHUB_REF_NAME" "$version" >&2
             exit 1
           fi
@@ -353,6 +361,7 @@ jobs:
       - name: Update Homebrew tap
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_KEY_PASSWORD: ${{ secrets.HOMEBREW_TAP_KEY_PASSWORD }}
         run: |
@@ -375,8 +384,8 @@ jobs:
           SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=qiankui \
             ssh-add "$key_file" </dev/null
           mkdir -p "$HOME/.ssh"
-          curl --fail --silent --show-error https://api.github.com/meta \
-            | jq -r '.ssh_keys[] | "github.com " + .' >"$HOME/.ssh/known_hosts"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' >"$HOME/.ssh/known_hosts"
+          test -s "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
 
           git clone "git@github.com:ProgrammerAsahi/homebrew-qiankui.git" tap

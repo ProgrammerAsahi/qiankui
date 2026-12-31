@@ -113,7 +113,7 @@ Immediately after accepting an authenticated v2 stream and executing the command
 
 - The upgrade is `GET <path> HTTP/1.1` (RFC 6455, version 13). The path must match exactly, without a query. Compression is not negotiated, and requests with `Sec-WebSocket-Protocol` (also used for early data) are refused.
 - Payloads of binary messages form one byte stream; message and frame boundaries carry no meaning. Fragmented messages and Ping are supported.
-- Client frames must be masked and at most 1 MiB long. The relay closes with `1002` on a protocol violation, `1003` on a text message, and `1009` on an oversized frame.
+- Client frames must be masked and at most 1 MiB long. The relay closes with `1002` on a protocol violation, `1003` on a text message, `1007` on invalid UTF-8 in a Close reason, and `1009` on an oversized frame.
 
 ### 6.2 VLESS version 0
 

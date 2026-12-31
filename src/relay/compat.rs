@@ -105,6 +105,12 @@ impl CompatRelayConfig {
         self.peer_close_timeout = peer_close_timeout;
         self
     }
+
+    /// Sets how many unauthenticated compatibility connections may be in flight at once.
+    pub fn with_max_handshakes(mut self, max_handshakes: usize) -> Self {
+        self.handshakes = Admission::new("compatibility handshakes", max_handshakes.max(1));
+        self
+    }
 }
 
 /// Serves compatibility clients until a non-transient listener error occurs.
@@ -694,5 +700,28 @@ mod tests {
                 armed_at.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn compat_config_defaults_to_max_handshakes_and_allows_override() {
+        let policy =
+            crate::policy::Policy::new([443].into(), false, Duration::from_secs(5)).unwrap();
+        let token = crate::auth::Token::parse("test-token-0123456789abcdef").unwrap();
+        let relay = Arc::new(crate::relay::RelayConfig::h2c(token, policy));
+        let creds = CompatCredentials::single("11111111-1111-1111-1111-111111111111").unwrap();
+        let default_cfg = CompatRelayConfig::new(relay.clone(), "/compat", creds.clone()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_HANDSHAKES {
+            held.push(default_cfg.handshakes.try_acquire().unwrap());
+        }
+        assert!(default_cfg.handshakes.try_acquire().is_err());
+        drop(held);
+
+        let clamped = CompatRelayConfig::new(relay, "/compat", creds)
+            .unwrap()
+            .with_max_handshakes(0);
+        let one = clamped.handshakes.try_acquire().unwrap();
+        assert!(clamped.handshakes.try_acquire().is_err());
+        drop(one);
     }
 }

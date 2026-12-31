@@ -2456,6 +2456,12 @@ async fn interop_a_real_xray_client_transfers_data() {
         let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
         free.local_addr().unwrap()
     };
+    let ca_path = sandbox.path("ca.pem");
+    let ca_path = ca_path
+        .to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     sandbox.write(
         "xray.json",
         &format!(
@@ -2464,13 +2470,12 @@ async fn interop_a_real_xray_client_transfers_data() {
   "inbounds": [{{"listen": "127.0.0.1", "port": {socks}, "protocol": "socks"}}],
   "outbounds": [{{
     "protocol": "vless",
-    "settings": {{"vnext": [{{"address": "127.0.0.1", "port": {port},
-      "users": [{{"id": "{PHONE_UUID}", "encryption": "none"}}]}}]}},
+    "settings": {{"address": "127.0.0.1", "port": {port}, "id": "{PHONE_UUID}", "encryption": "none"}},
     "streamSettings": {{
       "network": "ws",
       "security": "tls",
       "tlsSettings": {{"serverName": "localhost", "disableSystemRoot": true,
-        "certificates": [{{"usage": "verify", "certificateFile": "ca.pem"}}]}},
+        "certificates": [{{"usage": "verify", "certificateFile": "{ca_path}"}}]}},
       "wsSettings": {{"path": "{COMPAT_PATH}", "host": "localhost"}}
     }}
   }}]

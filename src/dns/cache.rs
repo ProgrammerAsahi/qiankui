@@ -342,7 +342,7 @@ impl DnsIpMap {
 mod tests {
     use super::*;
     use crate::dns::wire::{
-        Query, TYPE_A,
+        Query, TYPE_A, nodata, nxdomain,
         tests::{query_bytes, response_bytes},
     };
 
@@ -426,6 +426,30 @@ mod tests {
             start,
         );
         assert!(cache.is_empty());
+    }
+
+    // U7
+    #[test]
+    fn a_negative_answer_expires_at_its_own_ttl_below_the_ceiling() {
+        let cache = DnsCache::new(8, DEFAULT_CACHE_BYTES);
+        let start = Instant::now();
+        let key = key("none.example", DnsView::Proxy(0));
+        let query = Query::parse(&query_bytes(1, "none.example", TYPE_A)).unwrap();
+        for (response, rcode) in [
+            (nodata(&query, 5), RCODE_NOERROR),
+            (nxdomain(&query, 5), RCODE_NXDOMAIN),
+        ] {
+            let answer = Answer::parse(&response, &key.question).unwrap();
+            assert_eq!(
+                (answer.rcode, answer.negative, answer.min_ttl),
+                (rcode, true, Some(5))
+            );
+            cache.insert_at(key.clone(), Arc::new(answer), start);
+            let just_before = after(start, 5) - Duration::from_nanos(1);
+            assert_eq!(cache.get_at(&key, just_before).unwrap().age, 4);
+            assert!(cache.get_at(&key, after(start, 5)).is_none());
+            assert!(cache.is_empty());
+        }
     }
 
     #[test]

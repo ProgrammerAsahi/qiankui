@@ -215,6 +215,15 @@ struct Inner {
     slots: Vec<Mutex<Option<Arc<Session>>>>,
     released: Arc<Notify>,
     next_epoch: AtomicU64,
+    /// Lets a test hold one open between sending its request and its preamble.
+    #[cfg(test)]
+    preamble_gate: std::sync::Mutex<Option<PreambleGate>>,
+}
+
+#[cfg(test)]
+struct PreambleGate {
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 struct Session {
@@ -356,6 +365,8 @@ impl H2StreamTransport {
                     .collect(),
                 released: Arc::new(Notify::new()),
                 next_epoch: AtomicU64::new(0),
+                #[cfg(test)]
+                preamble_gate: Default::default(),
             }),
         })
     }
@@ -538,17 +549,8 @@ impl H2StreamTransport {
                 }
                 Ok(Ok(_)) => {}
             }
-            let status = StreamStatus::from_u8(status[0]).ok_or_else(|| {
-                OpenError::new(
-                    TransportError::ProtocolViolation(format!(
-                        "unknown stream status {:#04x}",
-                        status[0]
-                    )),
-                    None,
-                )
-            })?;
             // In-band statuses are independent answers from a live session.
-            status.into_result().map_err(OpenError::from)?;
+            parse_status(status[0]).map_err(OpenError::from)?;
             return Ok(stream);
         }
         Err(last)
@@ -755,6 +757,15 @@ impl Inner {
         request
     }
 
+    #[cfg(test)]
+    async fn hold_before_preamble(&self) {
+        let gate = self.preamble_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.reached.send(());
+            let _ = gate.release.await;
+        }
+    }
+
     async fn start_stream(
         &self,
         session: &Session,
@@ -775,10 +786,13 @@ impl Inner {
         let (response, mut body) = sender
             .send_request(self.build_request(), false)
             .map_err(open_failure)?;
+        #[cfg(test)]
+        self.hold_before_preamble().await;
         // The preamble is small and bounded, so buffering it ahead of capacity is safe.
         body.reserve_capacity(preamble.len());
-        body.send_data(preamble, end_of_request)
-            .map_err(open_failure)?;
+        if body.send_data(preamble, end_of_request).is_err() {
+            return Err(classify_aborted_preamble_send(session, response, deadline).await);
+        }
 
         let response = match timeout_at(deadline, response).await {
             Err(_) => {
@@ -817,6 +831,76 @@ fn open_failure(error: h2::Error) -> OpenFailure {
         OpenFailure::Fatal(TransportError::ProtocolViolation(format!(
             "HTTP/2 stream failed: {error}"
         )))
+    }
+}
+
+/// Interprets the in-band status byte that starts a response body.
+fn parse_status(byte: u8) -> Result<(), TransportError> {
+    StreamStatus::from_u8(byte)
+        .ok_or_else(|| {
+            TransportError::ProtocolViolation(format!("unknown stream status {byte:#04x}"))
+        })?
+        .into_result()
+}
+
+/// Inspects the paired response future when sending the request preamble fails because the
+/// stream or session closed between `send_request` and `send_data`.
+async fn classify_aborted_preamble_send(
+    session: &Session,
+    response: h2::client::ResponseFuture,
+    deadline: Instant,
+) -> OpenFailure {
+    match timeout_at(deadline, response).await {
+        Ok(Ok(response)) if response.status() != StatusCode::OK => {
+            OpenFailure::Fatal(TransportError::UnexpectedResponse {
+                status: response.status().as_u16(),
+            })
+        }
+        Ok(Ok(response)) => {
+            // 200 OK headers arrived before send_data failed. A relay that refuses a stream
+            // without reading it has sent the reason as the status byte. Otherwise inspect
+            // how the response body ends, so a single-stream RST_STREAM does not evict a
+            // healthy session, while a dead session still retries and attributes its epoch.
+            let mut recv = response.into_body();
+            let mut status_seen = false;
+            loop {
+                match timeout_at(deadline, recv.data()).await {
+                    Ok(Some(Ok(data))) => {
+                        if let Some(&byte) = data.first()
+                            && !std::mem::replace(&mut status_seen, true)
+                            && let Err(error) = parse_status(byte)
+                        {
+                            return OpenFailure::Fatal(error);
+                        }
+                    }
+                    Ok(Some(Err(error))) => {
+                        return if error.is_io() || error.is_go_away() || session.is_closed() {
+                            OpenFailure::Retry(TransportError::SessionClosed)
+                        } else if error.is_reset() {
+                            OpenFailure::Fatal(TransportError::SessionClosed)
+                        } else {
+                            open_failure(error)
+                        };
+                    }
+                    Ok(None) => {
+                        return if session.is_closed() {
+                            OpenFailure::Retry(TransportError::SessionClosed)
+                        } else {
+                            OpenFailure::Fatal(TransportError::SessionClosed)
+                        };
+                    }
+                    Err(_) => {
+                        return OpenFailure::Timeout(TransportError::DeadlineExceeded {
+                            stage: "relay_response",
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Err(error)) => open_failure(error),
+        Err(_) => OpenFailure::Timeout(TransportError::DeadlineExceeded {
+            stage: "relay_response",
+        }),
     }
 }
 
@@ -917,9 +1001,16 @@ impl H2TunnelStream {
 
 fn h2_to_io(error: h2::Error) -> io::Error {
     if error.is_io() {
-        return error
+        let error = error
             .into_io()
             .unwrap_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe));
+        // TLS reports a connection cut without `close_notify` as `UnexpectedEof`, which
+        // on a stream would read as a response that merely ended early.
+        return if error.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(io::ErrorKind::BrokenPipe, error)
+        } else {
+            error
+        };
     }
     let kind = if error.is_reset() || error.is_go_away() {
         io::ErrorKind::ConnectionReset
@@ -1226,12 +1317,26 @@ mod tests {
             let server_task = tokio::spawn(async move {
                 let mut ping = server.ping_pong().unwrap();
                 let mut streams = Vec::with_capacity(32);
+                let mut req_bodies = Vec::with_capacity(32);
                 for _ in 0..32 {
-                    let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+                    let (req, mut respond) = server.accept().await.unwrap().unwrap();
+                    req_bodies.push(req.into_body());
                     let send = respond
                         .send_response(http::Response::new(()), false)
                         .unwrap();
                     streams.push(send);
+                }
+                // Wait for every client task to finish sending its preamble before dropping,
+                // keeping request bodies alive so h2 does not send early RST_STREAMs.
+                let read_preambles = async {
+                    for body in &mut req_bodies {
+                        let chunk = body.data().await.unwrap().unwrap();
+                        assert!(!chunk.is_empty());
+                    }
+                };
+                tokio::select! {
+                    () = read_preambles => {}
+                    result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
                 }
                 // Wait for the client to process all 32 response header frames before dropping.
                 tokio::select! {
@@ -1240,6 +1345,7 @@ mod tests {
                 }
                 let _ = all_accepted_tx.send(());
                 drop(streams);
+                drop(req_bodies);
                 drop(server);
             });
 
@@ -1270,6 +1376,295 @@ mod tests {
                 group.report_failure("primary", &err.error, err.session_epoch);
             }
             assert_ne!(group.health("primary"), Some(HealthState::Open));
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_preamble_send_distinguishes_session_drop_from_http_error() {
+        // 1. Server sends 200 OK and drops the connection before the client calls send_data:
+        //    send_data fails with "user error: inactive stream", which must classify as SessionClosed.
+        let transport = H2StreamTransport::from_options(options("https://127.0.0.1:1")).unwrap();
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut ping = server.ping_pong().unwrap();
+            let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            drop(send);
+            drop(server);
+        });
+        server_task.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        timeout(Duration::from_secs(2), async {
+            while !session.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session did not mark itself closed after peer drop");
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(&session, response, deadline).await,
+            OpenFailure::Retry(TransportError::SessionClosed)
+        ));
+
+        // 2. Server answers 502 and resets the half-open request stream before send_data:
+        //    preserve UnexpectedResponse without closing the live session.
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut ping = server.ping_pong().unwrap();
+            let (req, mut respond) = server.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(
+                    http::Response::builder().status(502).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            drop(send);
+            drop(respond);
+            drop(req);
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            server
+        });
+        let _server = server_task.await.unwrap();
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            OpenFailure::Fatal(TransportError::UnexpectedResponse { status: 502 })
+        ));
+        assert!(!session.is_closed());
+
+        // 3. Server drops the connection before answering at all: response carries the IO error.
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let (_req, _respond) = server.accept().await.unwrap().unwrap();
+            drop(server);
+        });
+        server_task.await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !session.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session did not mark itself closed after abrupt peer drop");
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            OpenFailure::Retry(TransportError::SessionClosed)
+        ));
+
+        // 4. Server flushes 200 OK then resets only this stream while keeping the session alive:
+        //    must return Fatal(SessionClosed) so open() does not close a healthy session.
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut ping = server.ping_pong().unwrap();
+            let (_req, mut respond) = server.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            send.send_reset(Reason::CANCEL);
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            server
+        });
+        let _server = server_task.await.unwrap();
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            OpenFailure::Fatal(TransportError::SessionClosed)
+        ));
+        assert!(!session.is_closed());
+
+        // 5. Server sends 200 OK with END_STREAM and drops the half-open request stream while
+        //    keeping the session alive: must also return Fatal(SessionClosed), not Retry.
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        let mut sender = session.sender.clone().ready().await.unwrap();
+        let (response, mut body) = sender.send_request(Request::new(()), false).unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut ping = server.ping_pong().unwrap();
+            let (req, mut respond) = server.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+            drop(send);
+            drop(respond);
+            drop(req);
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+            server
+        });
+        let _server = server_task.await.unwrap();
+        assert!(body.send_data(Bytes::from_static(b"x"), false).is_err());
+        assert!(matches!(
+            classify_aborted_preamble_send(
+                &session,
+                response,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await,
+            OpenFailure::Fatal(TransportError::SessionClosed)
+        ));
+        assert!(!session.is_closed());
+    }
+
+    type H2Server = h2::server::Connection<tokio::io::DuplexStream, Bytes>;
+
+    /// Waits until the client has processed everything the server queued so far.
+    async fn flush_to_client(server: &mut H2Server, ping: &mut h2::PingPong) {
+        // The first PING may overtake queued frames; the second cannot.
+        for _ in 0..2 {
+            tokio::select! {
+                result = ping.ping(Ping::opaque()) => { result.unwrap(); }
+                result = std::future::poll_fn(|cx| server.poll_closed(cx)) => panic!("{result:?}"),
+            }
+        }
+    }
+
+    /// Opens a DNS stream that the server refuses before the preamble is sent, the way
+    /// the relay refuses one it has no capacity for: `200`, `data` with `END_STREAM`, and
+    /// the unread request stream dropped.
+    async fn open_refused_before_preamble(
+        transport: &H2StreamTransport,
+        server: &mut H2Server,
+        ping: &mut h2::PingPong,
+        data: &[u8],
+    ) -> OpenError {
+        let (reached, at_gate) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *transport.inner.preamble_gate.lock().unwrap() = Some(PreambleGate {
+            reached,
+            release: held,
+        });
+        let context = OpenContext::with_timeout(Duration::from_secs(5));
+        let relay = async {
+            at_gate.await.unwrap();
+            let (request, mut respond) = server.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            send.send_data(Bytes::copy_from_slice(data), true).unwrap();
+            drop((send, respond, request));
+            flush_to_client(server, ping).await;
+            release.send(()).unwrap();
+        };
+        let (opened, ()) = tokio::join!(transport.open_dns_detailed(&context), relay);
+        opened.err().expect("the stream was refused")
+    }
+
+    #[tokio::test]
+    async fn overload_status_that_overtakes_the_preamble_keeps_the_session() {
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 1,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        *transport.inner.slots[0].lock().await = Some(session.clone());
+        let mut ping = server.ping_pong().unwrap();
+
+        let overloaded = [StreamStatus::Overloaded.as_u8()];
+        let failure =
+            open_refused_before_preamble(&transport, &mut server, &mut ping, &overloaded).await;
+        assert_eq!(failure.error, TransportError::RelayOverloaded);
+        assert_eq!(failure.session_epoch, None);
+        assert!(!session.is_closed());
+
+        // The next request is carried by the very same connection.
+        let server_task = tokio::spawn(async move {
+            let (_request, mut respond) = server.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            send.send_data(Bytes::from_static(&[0]), false).unwrap();
+            let next = server.accept().await;
+            panic!(
+                "unexpected request or end of connection: {}",
+                next.is_some()
+            );
+        });
+        let context = OpenContext::with_timeout(Duration::from_secs(5));
+        let _stream = transport.open_dns(&context).await.unwrap();
+        assert_eq!(
+            transport.sessions().await,
+            [SessionInfo {
+                epoch: session.epoch,
+                active_streams: 1,
+                closed: false,
+            }]
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn every_early_status_is_mapped_like_an_in_band_one() {
+        let transport = H2StreamTransport::from_options(H2StreamOptions {
+            max_connections: 1,
+            ..options("https://127.0.0.1:1")
+        })
+        .unwrap();
+        let (session, mut server) = pooled_duplex(&transport, h2::server::Builder::new()).await;
+        *transport.inner.slots[0].lock().await = Some(session.clone());
+        let mut ping = server.ping_pong().unwrap();
+
+        for (data, expected) in [
+            (&[0x01][..], TransportError::PolicyDenied),
+            (&[0x02], TransportError::TargetDnsFailed),
+            (&[0x03], TransportError::TargetConnectFailed),
+            (&[0x04], TransportError::UnsupportedCapability("v2 command")),
+            (&[0x05], TransportError::RelayOverloaded),
+            (
+                &[0x7f],
+                TransportError::ProtocolViolation("unknown stream status 0x7f".into()),
+            ),
+            // Nothing that explains why the request half is gone.
+            (&[0x00], TransportError::SessionClosed),
+            (&[], TransportError::SessionClosed),
+        ] {
+            let failure =
+                open_refused_before_preamble(&transport, &mut server, &mut ping, data).await;
+            assert_eq!(failure.error, expected, "{data:?}");
+            assert_eq!(failure.session_epoch, None, "{data:?}");
+            assert!(!session.is_closed(), "{data:?}");
         }
     }
 

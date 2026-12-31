@@ -16,15 +16,15 @@ Unattended home gateways must never break LAN management or domestic connectivit
 
 ## 2. Step 0 — Hardware Capability Probe (Mandatory Before Rollout)
 
-Before deploying to an embedded router (e.g. Broadcom HND / Linux 4.1 Asuswrt-Merlin), run the read-only probe script directly on the router:
+Before deploying to an embedded router (e.g. Broadcom HND / Linux 4.1 Asuswrt-Merlin), run the capability probe script directly on the router (`--active` creates and deletes a temporary `ipset` to verify timeout renewal):
 
 ```sh
-sh deploy/merlin/probe-m0.sh /tmp/qiankui-router-aarch64-unknown-linux-musl
+sh deploy/merlin/probe-m0.sh --active /tmp/qiankui-router-aarch64-unknown-linux-musl
 ```
 
 Verify:
-- Static binary execution (`aarch64-unknown-linux-musl` vs `armv7` compatibility).
-- `iptables` `REDIRECT` / `TPROXY` / `ipset` `timeout` and `swap` support.
+- Static binary execution (`aarch64-unknown-linux-musl` runs on 64-bit kernels even with a 32-bit userland; routers with a 32-bit kernel require building `armv7` from source, as Releases do not ship `armv7` binaries).
+- `iptables` `REDIRECT` / `TPROXY` / `multiport` (required when `QK_TCP_DPORTS` lists ports, including the default `80,443`; only omitted when `QK_TCP_DPORTS=""` intercepts all TCP ports) / `ipset` `timeout` and `swap` support.
 - With `--active`, which creates and deletes a temporary set: `ipset -exist add ... timeout` renews the timeout of an existing entry. The heartbeat depends on it.
 - `awk` handles 32-bit integers correctly; `update-rules.sh` depends on it.
 - Broadcom Flow Cache / Runner (`fc` / `fcctl`) impact on native WAN throughput.
@@ -257,18 +257,20 @@ If a global IPv6 address appears after `apply`, IPv6 traffic can bypass intercep
 
 In `tproxy` mode, `apply` also refuses to proceed if `net.ipv4.conf.all.src_valid_mark` or the LAN interface's `src_valid_mark` is `1`. Reverse-path lookups can use TPROXY routing table 251 and drop intercepted TCP connections. Use `QK_MODE=redirect` or disable `src_valid_mark` at both scopes.
 
-A refused `apply` changes nothing, so rules from an earlier `apply` stay in place; run `qiankui-merlin.sh remove` to delete them.
+When `QK_STRICT_SRC` is configured, `apply` installs the IPv4 guard before loading the interception sets. If the domestic list is missing or invalid, or `QK_RELAY_IPS` is invalid, `apply` exits with an error and adds no interception rules. On first apply, ordinary devices stay direct and strict devices are refused direct foreign IPv4 connections. The guard keeps existing sets, or starts with reserved, LAN, router, and valid relay addresses bypassed and an empty domestic set when those sets are missing. If the firmware flushed `FORWARD`, a refused apply for global LAN IPv6 or a TPROXY `src_valid_mark` conflict also restores the guard. Run `qiankui-merlin.sh remove` to delete rules.
 
 ## 5. Lifecycle, Hot Reload & Safe A/B Upgrades
 
-1. **Firewall hooks**: Call `/jffs/addons/qiankui/qiankui-merlin.sh apply` from `/jffs/scripts/nat-start`, `/jffs/scripts/firewall-start`, and `/jffs/scripts/wan-event`. Repeated invocations are safe: under a lock, the script flushes and rebuilds only its own dedicated chains (`QIANKUI_*`) and the jumps that lead to them. The firmware's chains and rules are never flushed or modified, and traffic is direct for the moment the rebuild takes, except that foreign traffic of `QK_STRICT_SRC` stays refused.
+1. **Permissions and firewall hooks**: Copying files via USB can drop execute bits, and the client's heartbeat executes `qiankui-merlin.sh` directly. Ensure `/jffs/addons/qiankui/*.sh`, the binary, and all `/jffs/scripts/*` hooks have `chmod 755`, and start every hook script with `#!/bin/sh`. Call `/jffs/addons/qiankui/qiankui-merlin.sh apply` from `/jffs/scripts/nat-start`, `/jffs/scripts/firewall-start`, and `/jffs/scripts/wan-event`. Repeated invocations are safe: under a lock, the script flushes and rebuilds only its own dedicated chains (`QIANKUI_*`) and the jumps that lead to them. The firmware's chains and rules are never flushed or modified, and traffic is direct for the moment the rebuild takes, except that foreign traffic of `QK_STRICT_SRC` stays refused.
 2. **Install and start**: The first `upgrade` installs the binary and starts it. Call `start` from `/jffs/scripts/services-start` to start it at boot, and add the watchdog there as well:
    ```sh
+   chmod 755 /jffs/addons/qiankui/qiankui-merlin.sh /jffs/addons/qiankui/update-rules.sh
    /jffs/addons/qiankui/qiankui-merlin.sh upgrade /tmp/qiankui-router-aarch64-unknown-linux-musl
    /jffs/addons/qiankui/qiankui-merlin.sh start
    ```
    ```sh
-   # /jffs/scripts/services-start
+   #!/bin/sh
+   # /jffs/scripts/services-start (chmod 755)
    /jffs/addons/qiankui/qiankui-merlin.sh start
    cru a qiankui_wd "* * * * * /jffs/addons/qiankui/qiankui-merlin.sh watchdog"
    ```
