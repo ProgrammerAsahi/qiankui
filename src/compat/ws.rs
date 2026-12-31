@@ -875,8 +875,12 @@ mod tests {
 
     /// Feeds `input` through a one-byte pipe and reads until end of stream or error.
     async fn receive(input: Vec<u8>, end_input: bool) -> Outcome {
+        receive_with_capacity(input, end_input, 1).await
+    }
+
+    async fn receive_with_capacity(input: Vec<u8>, end_input: bool, capacity: usize) -> Outcome {
         let exchange = async {
-            let (client, server) = duplex(1);
+            let (client, server) = duplex(capacity);
             let (mut client_read, mut client_write) = tokio::io::split(client);
             let writer = tokio::spawn(async move {
                 // Fails once a rejecting server goes away.
@@ -1118,9 +1122,21 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_every_length_encoding() {
-        for length in [1, 125, 126, 65_535, 65_536, MAX_FRAME_BYTES as usize] {
+        // Keep one-byte delivery across every length-encoding class (7-bit, 16-bit, 64-bit)
+        // and use prime multi-byte pipes for the largest payloads so unaligned mask offsets
+        // are exercised without pumping 1 MiB one byte at a time on slow CI runners.
+        for (length, capacity) in [
+            (1, 1),
+            (125, 1),
+            (126, 1),
+            (65_535, 4093),
+            (65_536, 1),
+            (MAX_FRAME_BYTES as usize, 16_381),
+        ] {
             let payload = pattern(length);
-            let outcome = receive([binary(&payload), close(1000)].concat(), false).await;
+            let outcome =
+                receive_with_capacity([binary(&payload), close(1000)].concat(), false, capacity)
+                    .await;
             assert_eq!(outcome.error, None, "{length}");
             assert!(outcome.data == payload, "{length}");
         }
