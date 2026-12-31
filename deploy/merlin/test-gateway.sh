@@ -51,6 +51,9 @@ iptables() {
                 echo '-A FORWARD -i br0 -j QIANKUI_STRICT_NEW'
             elif [ -e "$work/strict-wrong-lan" ]; then
                 echo '-A FORWARD -i br1 -j QIANKUI_STRICT'
+            elif [ -e "$work/strict-behind-accept" ]; then
+                echo '-A FORWARD -i br0 -m comment --comment "firmware rule" -j ACCEPT'
+                echo '-A FORWARD -i br0 -j QIANKUI_STRICT'
             elif [ -e "$work/strict-partial-src" ] || [ -e "$work/strict-partial-proto" ] || [ -e "$work/strict-complete" ]; then
                 echo '-A FORWARD -i br0 -j QIANKUI_STRICT'
             fi
@@ -66,7 +69,7 @@ iptables() {
                 echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
                 echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
                 echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -p tcp -j REJECT --reject-with tcp-reset'
-            elif [ -e "$work/strict-complete" ] || [ -e "$work/strict-wrong-lan" ]; then
+            elif [ -e "$work/strict-complete" ] || [ -e "$work/strict-wrong-lan" ] || [ -e "$work/strict-behind-accept" ]; then
                 echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
                 echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
                 echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
@@ -205,8 +208,8 @@ rm -f "$work/lan-ipv6"
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 unset relay_ips
 
-echo "== P1-3: incomplete strict guard triggers rebuild even on invalid input =="
-for case_flag in strict-partial-src strict-partial-proto strict-wrong-lan; do
+echo "== P1-3: incomplete or shadowed strict guard triggers rebuild even on invalid input =="
+for case_flag in strict-partial-src strict-partial-proto strict-wrong-lan strict-behind-accept; do
     : >"$work/$case_flag"
     relay_ips='20.40.60.80 invalid'
     expect_failure apply

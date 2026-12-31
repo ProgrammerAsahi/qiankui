@@ -618,6 +618,23 @@ test_strict_first_apply() {
         "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
     unset relay_ips
 
+    # Prepend a firmware LAN ACCEPT rule ahead of an otherwise complete QIANKUI_STRICT
+    # chain, proving a shadowed strict hook is detected and restored ahead of ACCEPT even
+    # when relay_ips is invalid.
+    strict_src=$STRICT
+    expect_success apply
+    in_router iptables -t filter -I FORWARD 1 -i br0 -m comment --comment 'firmware shadow' -j ACCEPT || exit 1
+    check "P1-3: firmware rule ahead of QIANKUI_STRICT shadows strict guard" direct \
+        "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    relay_ips="$RELAY invalid"
+    expect_failure apply
+    check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (TCP)" refused \
+        "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (UDP)" refused \
+        "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
+    in_router iptables -t filter -D FORWARD -i br0 -m comment --comment 'firmware shadow' -j ACCEPT || exit 1
+    unset relay_ips
+
     expect_success remove
     strict_src=
 }

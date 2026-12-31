@@ -2,7 +2,7 @@
 
 [English](../AZURE.md) | **简体中文**
 
-本文介绍如何在 Azure Container Apps 上单区域或多区域部署 `qiankui-relay`。整体架构分为三层：共享资源归入 `qiankui-shared`，区域资源归入 `qiankui-<region>`，平台托管的负载均衡与公网 IP 归入区域独占的 `qiankui-infra-<region>`。中继镜像只构建一次，然后并行发布到全部已配置区域。
+本文介绍如何在 Azure Container Apps 上单区域或多区域部署 `qiankui-relay`。整体架构分为三层：共享资源归入 `qiankui-shared`，区域资源归入 `qiankui-<region>`，平台托管的负载均衡与公网 IP 归入区域独占的 `qiankui-infra-<region>`。中继镜像只构建一次，随后发布到全部已配置区域。
 
 服务运行在 `Consumption` 工作负载配置上，对外开放原始 TCP `8443` 入口。镜像存放在 Azure Container Registry（ACR），Token 和 TLS 证书存放在 Key Vault，GitHub Actions 通过短期 OIDC 令牌登录，不创建长期客户端密码。
 

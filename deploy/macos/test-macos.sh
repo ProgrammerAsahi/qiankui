@@ -280,19 +280,6 @@ check "macOS clean upgrade releases install lock" 1 "$(path_exists "$work/mac-ro
 root=$work/mac-root
 plist=$root/ld/com.qiankui.client.plist
 config=$root/etc/config.toml
-run_install() {
-    install_rc=0
-    if command -v python3 >/dev/null 2>&1; then
-        QK_LOCK_GRACE_SECS=1 python3 -c '
-import os, signal, sys
-for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-    signal.signal(sig, signal.SIG_DFL)
-os.execv("/bin/sh", ["/bin/sh", *sys.argv[1:]])
-' "$work/macos-install.sh" "$@" >"$work/output" 2>&1 || install_rc=$?
-    else
-        QK_LOCK_GRACE_SECS=1 sh "$work/macos-install.sh" "$@" >"$work/output" 2>&1 || install_rc=$?
-    fi
-}
 
 wait_pid_bounded() {
     target_pid=$1
@@ -309,6 +296,22 @@ wait_pid_bounded() {
         waited=$((waited + 1))
     done
     wait "$target_pid"
+}
+
+run_install() {
+    install_rc=0
+    if command -v python3 >/dev/null 2>&1; then
+        QK_LOCK_GRACE_SECS=1 python3 -c '
+import os, signal, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, signal.SIG_DFL)
+os.execv("/bin/sh", ["/bin/sh", *sys.argv[1:]])
+' "$work/macos-install.sh" "$@" >"$work/output" 2>&1 &
+    else
+        QK_LOCK_GRACE_SECS=1 sh "$work/macos-install.sh" "$@" >"$work/output" 2>&1 &
+    fi
+    install_pid=$!
+    wait_pid_bounded "$install_pid" 30 || install_rc=$?
 }
 
 run_contender_bounded() {

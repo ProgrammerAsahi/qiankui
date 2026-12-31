@@ -550,18 +550,30 @@ ensure_strict_sets() {
         ipset -exist create "$SET_CN" hash:net family inet hashsize 1024 maxelem 262144
 }
 
-# Succeeds only when FORWARD jumps on QK_LAN_IF to a strict chain that holds both bypass
-# RETURN rules and both required REJECT rules for every currently configured QK_STRICT_SRC
-# entry (with no missing or stale sources).
+# Succeeds only when FORWARD jumps on QK_LAN_IF (ahead of any non-Qiankui rule that
+# could preempt it) to a strict chain that holds both bypass RETURN rules and both
+# required REJECT rules for every currently configured QK_STRICT_SRC entry (with no
+# missing or stale sources).
 strict_guard_intact() {
     strict_hooks=$(ipt -t filter -S FORWARD 2>/dev/null) || return 1
     strict_hooked=$(printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" -v lan="$QK_LAN_IF" '
-        $1 == "-A" && $2 == "FORWARD" && $(NF - 1) == "-j" &&
-            ($NF == c || $NF == c "_NEW" || $NF == c "_TMP") {
-            for (i = 3; i < NF - 1; i++) {
-                if ($i == "-i" && $(i + 1) == lan) { print $NF; exit }
+        $1 == "-A" && $2 == "FORWARD" {
+            target = ""; in_if = ""
+            for (i = 3; i < NF; i++) {
+                if ($i == "-i") in_if = $(i + 1)
+                else if ($i == "-j") target = $(i + 1)
+            }
+            if (in_if == lan && (target == c || target == c "_NEW" || target == c "_TMP")) {
+                print target
+                exit 0
+            }
+            # Only Qiankui'\''s own UDP/443 or strict chains may precede the strict hook;
+            # any other rule (such as a firmware LAN ACCEPT rule) could shadow it.
+            if (target != "QIANKUI_UDP" && target != c && target != c "_NEW" && target != c "_TMP") {
+                exit 1
             }
         }
+        END { exit 1 }
     ')
     [ -n "$strict_hooked" ] || return 1
     strict_rules=$(ipt -t filter -S "$strict_hooked" 2>/dev/null) || return 1

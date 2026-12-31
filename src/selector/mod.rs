@@ -253,7 +253,9 @@ impl HealthTracker {
         self.failed_epochs.clear();
         self.identity_failed = false;
         self.overload_only_failures = true;
-        self.opened_by_overload = false;
+        if self.state != HealthState::Open {
+            self.opened_by_overload = false;
+        }
         match self.state {
             HealthState::Healthy => {
                 // A long healthy stretch forgets earlier openings.
@@ -1449,6 +1451,8 @@ mod tests {
 
         // Pure RelayOverloaded opening sets is_overload_open().
         let mut pure = HealthTracker::new(1, now);
+        let early_normal = pure.try_admit(&p, now).unwrap();
+        assert_eq!(early_normal, Admission::Normal);
         assert!(pure.record_failure(
             Admission::Normal,
             &TransportError::RelayOverloaded,
@@ -1466,6 +1470,36 @@ mod tests {
         ));
         assert_eq!(pure.state(), HealthState::Open);
         assert!(pure.is_overload_open());
+        // A late normal success from an earlier admitted open keeps the breaker Open
+        // and MUST preserve is_overload_open() until cooldown recovery.
+        pure.record_success(early_normal, &p, now);
+        assert_eq!(pure.state(), HealthState::Open);
+        assert!(pure.is_overload_open());
+        // A HalfOpen probe success closes the breaker and clears overload-only status.
+        let mut recovered = HealthTracker::new(3, now);
+        assert!(recovered.record_failure(
+            Admission::Normal,
+            &TransportError::RelayOverloaded,
+            None,
+            &p,
+            now
+        ));
+        assert!(recovered.record_failure(
+            Admission::Normal,
+            &TransportError::RelayOverloaded,
+            None,
+            &p,
+            now
+        ));
+        assert!(recovered.is_overload_open());
+        let after_cooldown = now + Duration::from_secs(60);
+        for _ in 0..p.recovery_successes {
+            let probe = recovered.try_admit(&p, after_cooldown).unwrap();
+            assert_eq!(probe, Admission::Probe);
+            recovered.record_success(probe, &p, after_cooldown);
+        }
+        assert_eq!(recovered.state(), HealthState::Healthy);
+        assert!(!recovered.is_overload_open());
         // A late real connection fault revokes overload-only status.
         assert!(pure.record_failure(Admission::Normal, &relay_error(), None, &p, now));
         assert!(!pure.is_overload_open());

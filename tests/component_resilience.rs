@@ -915,20 +915,37 @@ async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_de
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = backend.local_addr().unwrap().port();
     let mut primary = RealRelay::start(RELAY_SLOTS, port).await;
+    let mut backup_relay = RealRelay::start(4, port).await;
+    let backup_relay_addr = backup_relay.addr;
 
-    // A backup that accepts TCP and stalls silently so its probe always times out AFTER
-    // the saturated primary returns authenticated RelayOverloaded.
-    let silent_backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let backup_addr = silent_backup.local_addr().unwrap();
-    let silent_task = tokio::spawn(async move {
+    // A switchable proxy in front of backup_relay: initially forwards cleanly so spilled
+    // opens keep backup Healthy while primary's breaker trips to Open on RelayOverloaded;
+    // once switched to stall mode, accepts fresh probe TCP connections and stalls silently
+    // so backup's probe always times out AFTER primary's fast RelayOverloaded response.
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let stall_backup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stalled_probe_accepts = Arc::new(AtomicUsize::new(0));
+    let stall_flag = stall_backup.clone();
+    let stalled_count = stalled_probe_accepts.clone();
+    let backup_proxy_task = tokio::spawn(async move {
         let mut parked = Vec::new();
-        while let Ok((stream, _)) = silent_backup.accept().await {
-            parked.push(stream);
+        while let Ok((mut inbound, _)) = backup_listener.accept().await {
+            if stall_flag.load(Ordering::SeqCst) {
+                stalled_count.fetch_add(1, Ordering::SeqCst);
+                parked.push(inbound);
+            } else {
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = TcpStream::connect(backup_relay_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                    }
+                });
+            }
         }
     });
 
     let primary_transport = transport(primary.addr, RELAY_SLOTS * 4, &primary.ca);
-    let backup_transport = transport(backup_addr, 4, &primary.ca);
+    let backup_transport = transport(backup_addr, 4, &backup_relay.ca);
     let group = Arc::new(
         RelayGroup::new(
             "auto",
@@ -937,7 +954,7 @@ async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_de
                     "primary".to_owned(),
                     Carrier::from(primary_transport.clone()),
                 ),
-                ("backup".to_owned(), Carrier::from(backup_transport)),
+                ("backup".to_owned(), Carrier::from(backup_transport.clone())),
             ],
             SelectorPolicy {
                 suspect_threshold: 1,
@@ -971,39 +988,69 @@ async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_de
         live.push((client, server));
     }
 
-    // Overflowing opens hit RelayOverloaded on primary (tripping its breaker to Open) and
-    // time out on the silent backup.
-    for _ in 0..2 {
-        let short_ctx = OpenContext::with_timeout(Duration::from_millis(120));
-        let err = timeout(WAIT, group.open_tcp(target.clone(), &short_ctx))
+    // Two overflowing opens hit RelayOverloaded on primary (tripping its breaker to Open)
+    // and spill cleanly onto the healthy backup (leaving backup Healthy with 0 faults).
+    for marker in 10_u8..12 {
+        let mut spilled = timeout(WAIT, group.open_tcp(target.clone(), &context()))
             .await
             .unwrap()
-            .err()
-            .expect("saturated primary + dead backup must fail new opens");
-        assert!(!matches!(err, TransportError::TlsIdentityFailed(_)));
+            .expect("healthy backup must accept spilled opens");
+        let (mut server, _) = timeout(WAIT, backend.accept()).await.unwrap().unwrap();
+        timeout(WAIT, spilled.write_all(&[marker]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            timeout(WAIT, server.read_u8()).await.unwrap().unwrap(),
+            marker
+        );
+        drop(spilled);
+        drop(server);
     }
     assert_eq!(
         group.health("primary"),
         Some(HealthState::Open),
-        "primary breaker must actually be Open during overload before probing"
+        "primary breaker must be Open from RelayOverloaded before probing"
+    );
+    assert_eq!(
+        group.health("backup"),
+        Some(HealthState::Healthy),
+        "backup must remain Healthy so it participates in every group.probe()"
     );
 
-    // Direct group probe must preserve RelayOverloaded even though backup times out later
-    // and primary's breaker is Open.
+    // Switch backup into silent stall mode and tear down its earlier pooled H2 session
+    // so every subsequent group.probe() actually dials backup and times out after primary.
+    stall_backup.store(true, Ordering::SeqCst);
+    backup_relay.kill().await;
+    timeout(WAIT, async {
+        while backup_transport.sessions().await.iter().any(|s| !s.closed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Direct group probe must dial the silent backup (timing out at ~180ms) AND still
+    // preserve primary's earlier RelayOverloaded response (~60ms).
     let probe_err = timeout(
         WAIT,
-        group.probe(&OpenContext::with_timeout(Duration::from_millis(250))),
+        group.probe(&OpenContext::with_timeout(Duration::from_millis(180))),
     )
     .await
     .unwrap()
     .unwrap_err();
     assert_eq!(probe_err, TransportError::RelayOverloaded);
+    assert_eq!(
+        stalled_probe_accepts.load(Ordering::SeqCst),
+        1,
+        "silent backup must actually have participated in group.probe()"
+    );
 
     let (beat, mut beats) = mpsc::unbounded_channel();
     let monitor = HealthMonitor::start(
         HealthOptions {
             interval: Duration::from_millis(20),
-            probe_timeout: Duration::from_millis(300),
+            probe_timeout: Duration::from_millis(180),
             fail_threshold: FAIL_THRESHOLD,
             recover_threshold: 1,
             ..HealthOptions::default()
@@ -1025,6 +1072,13 @@ async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_de
         held = heartbeat(&mut beats, &monitor).await;
         assert_eq!(monitor.phase(), HealthPhase::Healthy, "round {round}");
     }
+    assert!(
+        stalled_probe_accepts.load(Ordering::SeqCst) > (FAIL_THRESHOLD * 2) as usize,
+        "silent backup must participate in every monitor round, observed {}",
+        stalled_probe_accepts.load(Ordering::SeqCst)
+    );
+    assert_eq!(group.health("primary"), Some(HealthState::Open));
+    assert_eq!(group.health("backup"), Some(HealthState::Healthy));
 
     // Once primary genuinely dies, the monitor must still detect RelayDown and stop beating.
     primary.kill().await;
@@ -1054,7 +1108,7 @@ async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_de
         Err(mpsc::error::TryRecvError::Empty)
     ));
     monitor.stop();
-    silent_task.abort();
+    backup_proxy_task.abort();
 }
 
 /// A stream that reached a [`ScriptedRelay`]: answered with `200`, preamble read, and
@@ -1159,10 +1213,8 @@ async fn wait_for_session(
     })
     .await;
     if reached.is_err() {
-        panic!(
-            "expected {expected:?}, found {:?}",
-            transport.sessions().await
-        );
+        let observed = timeout(Duration::from_secs(1), transport.sessions()).await;
+        panic!("expected {expected:?}, found {observed:?}");
     }
 }
 
