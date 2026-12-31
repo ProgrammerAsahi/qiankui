@@ -90,8 +90,8 @@ wait_for_revision() {
   local resource_group="$1"
   local app_name="$2"
   local revision="$3"
-  local attempt snapshot health state ready
-  for attempt in $(seq 1 30); do
+  local _attempt snapshot health state ready
+  for _attempt in $(seq 1 30); do
     snapshot="$(az containerapp revision show \
       --resource-group "$resource_group" \
       --name "$app_name" \

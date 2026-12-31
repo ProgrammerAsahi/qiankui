@@ -128,7 +128,7 @@ for tcp_dports in "$ports_15,16" "$ranges_15,16" "1:2,$ranges_15"; do
     check "port list \"$tcp_dports\" is too long" 1 "$(grep -c 'accepts 15' "$work/output")"
     check "port list \"$tcp_dports\" changes nothing" "" "$(cat "$work/calls")"
 done
-for tcp_dports in 80,443, ,80 80,,443 , : 80: :80 1:2:3 100:80 65536 99999999999999999999 \
+for tcp_dports in '80,443,' ,80 80,,443 ',' : 80: :80 1:2:3 100:80 65536 99999999999999999999 \
     0443 '80, 443' 80-90 http; do
     expect_failure apply
     check "port list \"$tcp_dports\" is malformed" 1 \

@@ -2456,6 +2456,7 @@ async fn interop_a_real_xray_client_transfers_data() {
         let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
         free.local_addr().unwrap()
     };
+    let ca_path = serde_json::to_string(&sandbox.path("ca.pem")).unwrap();
     sandbox.write(
         "xray.json",
         &format!(
@@ -2469,7 +2470,7 @@ async fn interop_a_real_xray_client_transfers_data() {
       "network": "ws",
       "security": "tls",
       "tlsSettings": {{"serverName": "localhost", "disableSystemRoot": true,
-        "certificates": [{{"usage": "verify", "certificateFile": "ca.pem"}}]}},
+        "certificates": [{{"usage": "verify", "certificateFile": {ca_path}}}]}},
       "wsSettings": {{"path": "{COMPAT_PATH}", "host": "localhost"}}
     }}
   }}]

@@ -99,7 +99,7 @@ validate_files() {
 }
 
 check_files() {
-    validate_files "${1:-$BINARY}" "${2:-$CONFIG}" || exit 1
+    validate_files "$BINARY" "$CONFIG" || exit 1
 }
 
 # launchd keeps the job for a moment after bootout returns, and refuses to load it again

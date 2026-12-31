@@ -17,6 +17,14 @@ check() { # <description> <expected> <actual>
     fi
 }
 
+path_exists() {
+    if [ -e "$1" ]; then echo 0; else echo 1; fi
+}
+
+files_equal() {
+    if cmp -s "$1" "$2"; then echo 0; else echo 1; fi
+}
+
 if [ "$(uname -s)" = Darwin ]; then
     /usr/bin/plutil -lint "$here/com.qiankui.client.plist" || exit 1
 fi
@@ -65,7 +73,7 @@ check "macOS restart rejects a corrupt rule file" 1 "$rc"
 check "macOS restart uses offline check" "check --config $work/jffs/config.toml check" \
     "$(cat "$work/calls")"
 check "macOS restart reports the corrupt file" 1 "$(grep -c 'corrupt rule file' "$work/output")"
-check "macOS restart leaves the launchd service running" 0 "$(test ! -e "$work/launchctl"; echo "$?")"
+check "macOS restart leaves the launchd service running" 1 "$(path_exists "$work/launchctl")"
 rm -f "$work/fail-check"
 
 : >"$work/no-check"
@@ -183,10 +191,10 @@ SCRIPT
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-bad" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
 check "macOS rejected first install fails" 1 "$rc"
-check "macOS rejected first install leaves no config.toml" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
+check "macOS rejected first install leaves no config.toml" 1 "$(path_exists "$work/mac-root/etc/config.toml")"
 check "macOS rejected first install cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
-check "macOS rejected first install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
-check "macOS rejected first install preserves other PID staged file" 0 "$(test -e "$work/mac-root/bin/qiankui.new.999999"; echo "$?")"
+check "macOS rejected first install leaves no binary" 1 "$(path_exists "$work/mac-root/bin/qiankui")"
+check "macOS rejected first install preserves other PID staged file" 0 "$(path_exists "$work/mac-root/bin/qiankui.new.999999")"
 check "macOS rejected first install cleans only its own staged binary" "$work/mac-root/bin/qiankui.new.999999" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
 rm -f "$work/mac-root/bin/qiankui.new.999999"
 
@@ -194,19 +202,19 @@ rm -f "$work/mac-root/bin/qiankui.new.999999"
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
 check "macOS first install fails if plist chown fails" 1 "$rc"
-check "macOS failed plist staging leaves no plist" 1 "$(test -e "$work/mac-root/ld/com.qiankui.client.plist"; echo "$?")"
+check "macOS failed plist staging leaves no plist" 1 "$(path_exists "$work/mac-root/ld/com.qiankui.client.plist")"
 check "macOS failed plist staging cleans plist.new" "" "$(find "$work/mac-root/ld" -name '*.plist.new*')"
 check "macOS failed plist staging cleans staged binary" "" "$(find "$work/mac-root/bin" -name 'qiankui.new*')"
 check "macOS failed plist staging cleans staged config" "" "$(find "$work/mac-root/etc" -name 'config.toml.new*')"
-check "macOS failed plist staging leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
-check "macOS failed plist staging leaves no config" 1 "$(test -e "$work/mac-root/etc/config.toml"; echo "$?")"
+check "macOS failed plist staging leaves no binary" 1 "$(path_exists "$work/mac-root/bin/qiankui")"
+check "macOS failed plist staging leaves no config" 1 "$(path_exists "$work/mac-root/etc/config.toml")"
 
 mkdir -p "$work/mac-root/run/install.lock"
 echo "$$" >"$work/mac-root/run/install.lock/pid"
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v1" --config "$work/mac-cfg.toml" >"$work/output" 2>&1 || rc=$?
 check "macOS concurrent install is rejected while lock is active" 1 "$rc"
-check "macOS concurrent install leaves no binary" 1 "$(test -e "$work/mac-root/bin/qiankui"; echo "$?")"
+check "macOS concurrent install leaves no binary" 1 "$(path_exists "$work/mac-root/bin/qiankui")"
 rm -rf "$work/mac-root/run/install.lock"
 
 # Stale lock (dead PID) is recovered cleanly during install.
@@ -239,21 +247,30 @@ rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
 check "macOS upgrade while stopped fails when launchd bootstrap fails" 1 "$rc"
 check "macOS failed upgrade while stopped restores v1 binary" "qiankui mac-v1" "$("$work/mac-root/bin/qiankui" --version)"
-check "macOS failed upgrade while stopped keeps service stopped" 1 "$(test -e "$work/mac-loaded"; echo "$?")"
+check "macOS failed upgrade while stopped keeps service stopped" 1 "$(path_exists "$work/mac-loaded")"
 
 rc=0
 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/output" 2>&1 || rc=$?
 check "macOS clean upgrade succeeds" 0 "$rc"
 check "macOS clean upgrade puts v2 in place" "qiankui mac-v2-good" "$("$work/mac-root/bin/qiankui" --version)"
 check "macOS clean upgrade removes backups" "" "$(find "$work/mac-root/bin" "$work/mac-root/ld" -name '*.old*')"
-check "macOS clean upgrade releases install lock" 1 "$(test -e "$work/mac-root/run/install.lock"; echo "$?")"
+check "macOS clean upgrade releases install lock" 1 "$(path_exists "$work/mac-root/run/install.lock")"
 
 root=$work/mac-root
 plist=$root/ld/com.qiankui.client.plist
 config=$root/etc/config.toml
 run_install() {
     install_rc=0
-    QK_LOCK_GRACE_SECS=1 sh "$work/macos-install.sh" "$@" >"$work/output" 2>&1 || install_rc=$?
+    if command -v python3 >/dev/null 2>&1; then
+        QK_LOCK_GRACE_SECS=1 python3 -c '
+import os, signal, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, signal.SIG_DFL)
+os.execv("/bin/sh", ["/bin/sh", *sys.argv[1:]])
+' "$work/macos-install.sh" "$@" >"$work/output" 2>&1 || install_rc=$?
+    else
+        QK_LOCK_GRACE_SECS=1 sh "$work/macos-install.sh" "$@" >"$work/output" 2>&1 || install_rc=$?
+    fi
 }
 
 echo "== L5 / N1: interrupted installation =="
@@ -299,11 +316,11 @@ for interruption in 'bootout INT running' 'bootstrap TERM stopped' 'bootstrap HU
     check "$phase explains lock contention" 1 "$(grep -c 'another install is already running' "$work/contender")"
     check "$phase restores the original binary" 'qiankui mac-v1' "$("$root/bin/qiankui" --version)"
     if [ "$original_state" = fresh-config ]; then
-        check "$phase removes a newly committed config" 1 "$(test -e "$config"; echo "$?")"
+        check "$phase removes a newly committed config" 1 "$(path_exists "$config")"
     else
-        check "$phase preserves the original config" 0 "$(cmp -s "$work/original.toml" "$config"; echo "$?")"
+        check "$phase preserves the original config" 0 "$(files_equal "$work/original.toml" "$config")"
     fi
-    check "$phase restores the original plist" 0 "$(cmp -s "$work/original.plist" "$plist"; echo "$?")"
+    check "$phase restores the original plist" 0 "$(files_equal "$work/original.plist" "$plist")"
     case $original_state in running) expected=4242 ;; *) expected= ;; esac
     check "$phase restores the original service state" "$expected" "$(cat "$work/mac-loaded" 2>/dev/null)"
     check "$phase cleans backups and staging files" "" "$(find "$root" \( -name '*.old.*' -o -name '*.new.*' \))"

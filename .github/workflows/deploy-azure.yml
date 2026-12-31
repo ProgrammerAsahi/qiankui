@@ -13,11 +13,11 @@ permissions:
 env:
   BASE_NAME: qiankui
   IMAGE_REPOSITORY: qiankui-relay
-  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  TRIGGER_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
-  # Run freshness checks outside the deployment concurrency group so a late-finishing
-  # CI run for an older commit cannot evict a queued deployment of the latest main HEAD.
+  # Gate outside the production concurrency group so non-main runs and stale runs
+  # exit quickly without contending for the serialized rollout slot.
   gate:
     if: >-
       github.event_name == 'workflow_dispatch' ||
@@ -25,55 +25,77 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      should_deploy: ${{ steps.freshness.outputs.should_deploy }}
+      should_deploy: ${{ steps.eligibility.outputs.should_deploy }}
     steps:
-      - name: Check that DEPLOY_SHA is still main HEAD
-        id: freshness
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ env.TRIGGER_SHA }}
+      - name: Verify release eligibility and mandatory CI jobs
+        id: eligibility
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
-            echo "should_deploy=true" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
-            printf 'Skipping stale CI run for %s because main is now at %s\n' "$DEPLOY_SHA" "$main_sha"
-            echo "should_deploy=false" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+          python3 deploy/azure/deploy_decision.py gate \
+            --repo "${GITHUB_REPOSITORY}" \
+            --event "${{ github.event_name }}" \
+            --trigger-sha "${TRIGGER_SHA}"
 
-  publish:
+  # Serialized production rollout: resolves the latest verified main HEAD inside
+  # the concurrency group so pending-job eviction can never strand a newer verified SHA.
+  rollout:
     needs: gate
     if: success() && needs.gate.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: production
-    outputs:
-      should_deploy: ${{ steps.post_freshness.outputs.should_deploy }}
-      image: ${{ steps.registry.outputs.image }}
-      matrix: ${{ steps.regions.outputs.matrix }}
+    concurrency:
+      group: qiankui-azure-production
+      cancel-in-progress: false
     steps:
-      - name: Check out verified revision
+      - name: Check out decision script
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ env.DEPLOY_SHA }}
+          ref: ${{ env.TRIGGER_SHA }}
 
-      - name: Resolve regional deployment matrix
+      - name: Resolve latest verified rollout target SHA
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 deploy/azure/deploy_decision.py resolve \
+            --repo "${GITHUB_REPOSITORY}" \
+            --event "${{ github.event_name }}" \
+            --trigger-sha "${TRIGGER_SHA}"
+
+      - name: Check out resolved verified revision
+        if: steps.target.outputs.should_deploy == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ steps.target.outputs.target_sha }}
+
+      - name: Resolve regional deployment list
+        if: steps.target.outputs.should_deploy == 'true'
         id: regions
         shell: bash
         run: |
-          matrix="$(jq -c '{include: [.regions[] | {slug: .slug, location: .location}]}' deploy/azure/regions.json)"
-          if [[ "$(jq '.include | length' <<<"$matrix")" -eq 0 ]]; then
+          set -euo pipefail
+          slugs="$(jq -r '.regions[].slug' deploy/azure/regions.json)"
+          if [[ -z "$slugs" ]]; then
             printf 'No Azure regions are configured\n' >&2
             exit 1
           fi
-          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+          {
+            echo "slugs<<EOF"
+            echo "$slugs"
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
 
       - name: Sign in to Azure with OIDC
+        if: steps.target.outputs.should_deploy == 'true'
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -81,23 +103,27 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Resolve registry
+        if: steps.target.outputs.should_deploy == 'true'
         id: registry
         shell: bash
         run: |
+          set -euo pipefail
           registry_name="${{ vars.AZURE_ACR_NAME }}"
           if [[ ! "$registry_name" =~ ^[a-z0-9]{5,50}$ ]]; then
             printf 'AZURE_ACR_NAME is missing or invalid\n' >&2
             exit 1
           fi
           login_server="$registry_name.azurecr.io"
-          image="$login_server/$IMAGE_REPOSITORY:$DEPLOY_SHA"
+          image="$login_server/$IMAGE_REPOSITORY:${{ steps.target.outputs.target_sha }}"
           echo "image=$image" >>"$GITHUB_OUTPUT"
           az acr login --name "$registry_name"
 
       - name: Set up Docker Buildx
+        if: steps.target.outputs.should_deploy == 'true'
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Build and push relay image once
+        if: steps.target.outputs.should_deploy == 'true'
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -109,143 +135,75 @@ jobs:
           provenance: mode=max
           sbom: true
 
-      - name: Re-check main HEAD before queueing regional rollout
-        id: post_freshness
+      - name: Deploy immutable image to every configured region
+        if: steps.target.outputs.should_deploy == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+          EXPECTED_IMAGE: ${{ steps.registry.outputs.image }}
+          REGIONS: ${{ steps.regions.outputs.slugs }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
-            echo "should_deploy=true" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
-            printf 'Skipping stale rollout for %s because main moved to %s during image build\n' "$DEPLOY_SHA" "$main_sha"
-            echo "should_deploy=false" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
-
-  deploy:
-    needs: publish
-    if: success() && needs.publish.outputs.should_deploy == 'true'
-    runs-on: ubuntu-latest
-    environment: production
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.publish.outputs.matrix || '{"include":[]}') }}
-    concurrency:
-      group: qiankui-azure-production-${{ matrix.slug }}
-      cancel-in-progress: false
-    steps:
-      - name: Re-verify DEPLOY_SHA is still main HEAD
-        id: deploy_freshness
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
-            echo "should_deploy=true" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-          if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
-            printf 'Skipping stale rollout for %s in ${{ matrix.slug }} because main is now at %s\n' "$DEPLOY_SHA" "$main_sha"
-            echo "should_deploy=false" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
-
-      - name: Sign in to Azure with OIDC
-        if: steps.deploy_freshness.outputs.should_deploy == 'true'
-        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      # The app name is configurable at bootstrap, so look it up. Keep the query
-      # in step with deploy/azure/app-name.sh.
-      - name: Find the relay app in ${{ matrix.slug }}
-        if: steps.deploy_freshness.outputs.should_deploy == 'true'
-        shell: bash
-        run: |
-          app_name="$(az containerapp list \
-            --resource-group "$BASE_NAME-${{ matrix.slug }}" \
-            --query "[?name=='$BASE_NAME-relay-${{ matrix.slug }}' || (tags.project=='$BASE_NAME' && tags.region=='${{ matrix.slug }}')].name" \
-            --output tsv)"
-          if [[ ! "$app_name" =~ ^[a-z][a-z0-9-]+$ ]]; then
-            printf 'Expected exactly one relay Container App in %s\n' "$BASE_NAME-${{ matrix.slug }}" >&2
-            exit 1
-          fi
-          echo "APP_NAME=$app_name" >>"$GITHUB_ENV"
-
-      - name: Deploy immutable image to ${{ matrix.slug }}
-        id: deploy_update
-        if: steps.deploy_freshness.outputs.should_deploy == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
-            main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-            if [[ "$main_sha" != "$DEPLOY_SHA" ]]; then
-              printf 'Skipping stale update for %s in ${{ matrix.slug }} because main moved to %s before update\n' "$DEPLOY_SHA" "$main_sha"
-              echo "deployed=false" >>"$GITHUB_OUTPUT"
-              exit 0
+          while IFS= read -r slug; do
+            [[ -n "$slug" ]] || continue
+            if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
+              main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+              if [[ "$main_sha" != "$TARGET_SHA" ]]; then
+                printf 'Stopping rollout of %s before %s because main moved to %s\n' "$TARGET_SHA" "$slug" "$main_sha"
+                exit 0
+              fi
             fi
-          fi
-          resource_group="$BASE_NAME-${{ matrix.slug }}"
-          REV_SUFFIX="${DEPLOY_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          az containerapp update \
-            --resource-group "$resource_group" \
-            --name "$APP_NAME" \
-            --image "${{ needs.publish.outputs.image }}" \
-            --revision-suffix "$REV_SUFFIX" \
-            --output none
-          echo "REV_SUFFIX=$REV_SUFFIX" >>"$GITHUB_ENV"
-          echo "deployed=true" >>"$GITHUB_OUTPUT"
-
-      - name: Verify active revision in ${{ matrix.slug }}
-        if: steps.deploy_update.outputs.deployed == 'true'
-        shell: bash
-        env:
-          EXPECTED_IMAGE: ${{ needs.publish.outputs.image }}
-        run: |
-          resource_group="$BASE_NAME-${{ matrix.slug }}"
-          expected_revision="${APP_NAME}--${REV_SUFFIX}"
-          for attempt in $(seq 1 30); do
-            if ! details="$(az containerapp revision show \
+            resource_group="$BASE_NAME-$slug"
+            app_name="$(az containerapp list \
               --resource-group "$resource_group" \
-              --name "$APP_NAME" \
-              --revision "$expected_revision" \
-              --query '[[name, properties.healthState, properties.runningState, properties.template.containers[0].image]]' \
-              --output tsv)"; then
-              sleep 10
-              continue
-            fi
-            IFS=$'\t' read -r revision health state image <<<"$details"
-            if [[ "$revision" == "$expected_revision" && "$state" == "Failed" ]]; then
-              printf 'Revision %s failed\n' "$expected_revision" >&2
+              --query "[?name=='$BASE_NAME-relay-$slug' || (tags.project=='$BASE_NAME' && tags.region=='$slug')].name" \
+              --output tsv)"
+            if [[ ! "$app_name" =~ ^[a-z][a-z0-9-]+$ ]]; then
+              printf 'Expected exactly one relay Container App in %s\n' "$resource_group" >&2
               exit 1
             fi
-            if [[ "$revision" == "$expected_revision" && "$health" == "Healthy" \
-              && ( "$state" == "Running" || "$state" == "RunningAtMaxScale" ) \
-              && "$image" == "$EXPECTED_IMAGE" ]] \
-              && ready_revision="$(az containerapp show \
+            rev_suffix="${TARGET_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            az containerapp update \
+              --resource-group "$resource_group" \
+              --name "$app_name" \
+              --image "$EXPECTED_IMAGE" \
+              --revision-suffix "$rev_suffix" \
+              --output none
+            expected_revision="${app_name}--${rev_suffix}"
+            healthy=false
+            for _attempt in $(seq 1 30); do
+              if ! details="$(az containerapp revision show \
                 --resource-group "$resource_group" \
-                --name "$APP_NAME" \
-                --query properties.latestReadyRevisionName \
-                --output tsv)" \
-              && [[ "$ready_revision" == "$expected_revision" ]]; then
-              printf 'Revision %s is healthy and ready\n' "$expected_revision"
-              exit 0
+                --name "$app_name" \
+                --revision "$expected_revision" \
+                --query '[[name, properties.healthState, properties.runningState, properties.template.containers[0].image]]' \
+                --output tsv)"; then
+                sleep 10
+                continue
+              fi
+              IFS=$'\t' read -r revision health state image <<<"$details"
+              if [[ "$revision" == "$expected_revision" && "$state" == "Failed" ]]; then
+                printf 'Revision %s failed\n' "$expected_revision" >&2
+                exit 1
+              fi
+              if [[ "$revision" == "$expected_revision" && "$health" == "Healthy" \
+                && ( "$state" == "Running" || "$state" == "RunningAtMaxScale" ) \
+                && "$image" == "$EXPECTED_IMAGE" ]] \
+                && ready_revision="$(az containerapp show \
+                  --resource-group "$resource_group" \
+                  --name "$app_name" \
+                  --query properties.latestReadyRevisionName \
+                  --output tsv)" \
+                && [[ "$ready_revision" == "$expected_revision" ]]; then
+                printf 'Revision %s is healthy and ready\n' "$expected_revision"
+                healthy=true
+                break
+              fi
+              sleep 10
+            done
+            if [[ "$healthy" != true ]]; then
+              printf 'Revision %s did not become healthy and ready with the expected image in time\n' "$expected_revision" >&2
+              exit 1
             fi
-            sleep 10
-          done
-          printf 'Revision %s did not become healthy and ready with the expected image in time\n' "$expected_revision" >&2
-          exit 1
+          done <<<"$REGIONS"

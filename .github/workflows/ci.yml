@@ -8,16 +8,77 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
+  scripts:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Check deployment script syntax
+        run: |
+          for f in deploy/azure/*.sh; do bash -n "$f"; done
+          for f in deploy/merlin/*.sh deploy/macos/*.sh; do sh -n "$f"; done
+      - name: Run ShellCheck on deployment scripts
+        run: |
+          shellcheck -S warning \
+            deploy/azure/*.sh \
+            deploy/merlin/*.sh \
+            deploy/macos/*.sh
+      - name: Validate GitHub Actions workflows with actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          version=1.7.12
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            --output actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -shellcheck= "$GITHUB_WORKSPACE"/.github/workflows/*.yml
+      - name: Test Merlin, probe, and macOS scripts
+        run: |
+          sh deploy/merlin/test-update-rules.sh
+          sh deploy/merlin/test-gateway.sh
+          sh deploy/merlin/test-probe-m0.sh
+          sh deploy/macos/test-macos.sh
       - name: Test Azure token rotation without Azure access
         run: python3 deploy/azure/test_rotate_token.py
+      - name: Test CI deployment ordering and release eligibility logic
+        run: python3 -m unittest discover -s tests/ci -v
+      - name: Validate Azure region manifest
+        run: |
+          jq -e '
+            .schemaVersion == 1
+            and (.sharedLocation | type == "string" and length > 0)
+            and (.regions | type == "array" and length > 0)
+            and ([.regions[].slug] | length == (unique | length))
+            and all(.regions[];
+              (.slug | type == "string" and test("^[a-z0-9][a-z0-9-]*$"))
+              and (.location | type == "string" and length > 0)
+              and (.networkAddressPrefix | type == "string" and length > 0)
+              and (.infrastructureSubnetAddressPrefix | type == "string" and length > 0)
+            )
+          ' deploy/azure/regions.json
+      - name: Compile Azure Bicep
+        run: |
+          az bicep build --file deploy/azure/shared.bicep --outfile /tmp/qiankui-shared.json
+          az bicep build --file deploy/azure/region.bicep --outfile /tmp/qiankui-region.json
+          az bicep build --file deploy/azure/secret-access.bicep --outfile /tmp/qiankui-secret-access.json
+          az bicep build --file deploy/azure/app.bicep --outfile /tmp/qiankui-app.json
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
       - name: Check formatting
@@ -32,6 +93,8 @@ jobs:
         run: cargo test --all-targets --locked
       - name: Run router feature tests
         run: cargo test --no-default-features --features router --locked
+      - name: Run lean relay binary tests
+        run: cargo test --no-default-features --bin qiankui-relay --locked
       - name: Install musl toolchain
         run: |
           rustup target add x86_64-unknown-linux-musl
@@ -72,38 +135,10 @@ jobs:
             echo "the router client contains the WebSocket compatibility code" >&2
             exit 1
           fi
-      - name: Check deployment script syntax
-        run: |
-          for f in deploy/azure/*.sh; do bash -n "$f"; done
-          for f in deploy/merlin/*.sh deploy/macos/*.sh; do sh -n "$f"; done
-      - name: Test Merlin scripts
-        run: |
-          sh deploy/merlin/test-update-rules.sh
-          sh deploy/merlin/test-gateway.sh
-      - name: Validate Azure region manifest
-        run: |
-          jq -e '
-            .schemaVersion == 1
-            and (.sharedLocation | type == "string" and length > 0)
-            and (.regions | type == "array" and length > 0)
-            and ([.regions[].slug] | length == (unique | length))
-            and all(.regions[];
-              (.slug | type == "string" and test("^[a-z0-9][a-z0-9-]*$"))
-              and (.location | type == "string" and length > 0)
-              and (.networkAddressPrefix | type == "string" and length > 0)
-              and (.infrastructureSubnetAddressPrefix | type == "string" and length > 0)
-            )
-          ' deploy/azure/regions.json
-      - name: Compile Azure Bicep
-        run: |
-          az bicep build --file deploy/azure/shared.bicep --outfile /tmp/qiankui-shared.json
-          az bicep build --file deploy/azure/region.bicep --outfile /tmp/qiankui-region.json
-          az bicep build --file deploy/azure/secret-access.bicep --outfile /tmp/qiankui-secret-access.json
-          az bicep build --file deploy/azure/app.bicep --outfile /tmp/qiankui-app.json
 
   netns:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -126,20 +161,10 @@ jobs:
       - name: Test the kernel gateway
         run: sudo env QK_TEST_REQUIRE_ALL=1 QK_TEST_BIN="$PWD/target/debug/qiankui" sh deploy/merlin/test-netns.sh ${{ matrix.mode }}
 
-  macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain
-      - name: Run tests
-        run: cargo test --all-targets --locked
-      - name: Build release client
-        run: cargo build --release --locked --bin qiankui
-
   router-arm64:
     name: router build (aarch64-unknown-linux-musl)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - name: Install pinned Rust toolchain
@@ -174,3 +199,43 @@ jobs:
             printf 'Router binary is %s bytes, over the 10 MiB budget\n' "$size" >&2
             exit 1
           fi
+
+  compat-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Build client and relay
+        run: cargo build --locked --bin qiankui --bin qiankui-relay
+      - name: Install pinned Xray-core and Caddy release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --output Xray-linux-64.zip \
+            https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --output caddy_2.11.9_linux_amd64.tar.gz \
+            https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz
+          sha256sum --check <<'SUMS'
+          70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e  Xray-linux-64.zip
+          5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb  caddy_2.11.9_linux_amd64.tar.gz
+          SUMS
+          unzip -p Xray-linux-64.zip xray > xray
+          tar -xOzf caddy_2.11.9_linux_amd64.tar.gz caddy > caddy
+          chmod +x xray caddy
+      - name: Verify real Caddy + Qiankui native and Xray-core interoperability
+        run: |
+          python3 tests/xray_caddy_interop.py \
+            --client target/debug/qiankui \
+            --relay target/debug/qiankui-relay \
+            --xray "$RUNNER_TEMP/xray" \
+            --caddy "$RUNNER_TEMP/caddy"
+      - name: Run Rust E2E Xray interoperability test
+        env:
+          XRAY_BIN: ${{ runner.temp }}/xray
+        run: |
+          cargo test --locked --test e2e_binaries -- --ignored interop_a_real_xray_client_transfers_data
