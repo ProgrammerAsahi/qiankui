@@ -153,10 +153,25 @@ barrier() {
         command sleep 1
     done
 }
-sleep() { [ "\$1" = 2 ] || command sleep "\$@"; }
+sleep() {
+    if [ "\$1" = 1 ]; then
+        barrier lock_stale
+    fi
+    [ "\$1" = 2 ] || command sleep "\$@"
+}
 launchctl() {
     case \$1 in
         print)
+            if [ -f "$work/mac-stopping" ]; then
+                left=\$(cat "$work/mac-stopping" 2>/dev/null)
+                if [ "\${left:-0}" -gt 0 ]; then
+                    echo "\$((left - 1))" >"$work/mac-stopping"
+                    echo "pid = 4242"
+                    return 0
+                fi
+                rm -f "$work/mac-stopping" "$work/mac-loaded" "$work/mac-job"
+                return 1
+            fi
             if [ -f "$work/mac-loaded" ]; then
                 echo "pid = \$(cat "$work/mac-loaded")"
             else
@@ -165,7 +180,12 @@ launchctl() {
             ;;
         enable) return 0 ;;
         bootout)
-            rm -f "$work/mac-loaded" "$work/mac-job"
+            if [ -f "$work/mac-async-bootout" ]; then
+                rm -f "$work/mac-async-bootout"
+                echo 2 >"$work/mac-stopping"
+            else
+                rm -f "$work/mac-loaded" "$work/mac-job" "$work/mac-stopping"
+            fi
             barrier bootout
             ;;
         bootstrap)
@@ -174,6 +194,7 @@ launchctl() {
                 rm -f "$work/mac-fail-bootstrap"
                 return 1
             fi
+            rm -f "$work/mac-stopping"
             if [ -f "$work/mac-unhealthy" ]; then
                 rm -f "$work/mac-unhealthy"
                 : >"$work/mac-job"
@@ -273,8 +294,33 @@ os.execv("/bin/sh", ["/bin/sh", *sys.argv[1:]])
     fi
 }
 
+wait_pid_bounded() {
+    target_pid=$1
+    limit=$2
+    waited=0
+    while kill -0 "$target_pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+            kill -TERM "$target_pid" 2>/dev/null || :
+            kill -KILL "$target_pid" 2>/dev/null || :
+            wait "$target_pid" 2>/dev/null || :
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$target_pid"
+}
+
+run_contender_bounded() {
+    contender_rc=0
+    QK_LOCK_GRACE_SECS=1 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/contender" 2>&1 &
+    contender_pid=$!
+    wait_pid_bounded "$contender_pid" 15 || contender_rc=$?
+    echo "$contender_rc" >"$work/contender-status"
+}
+
 echo "== L5 / N1: interrupted installation =="
-for interruption in 'bootout INT running' 'bootstrap TERM stopped' 'bootstrap HUP fresh-config'; do
+for interruption in 'bootout INT running' 'bootout TERM async-stopping' 'bootstrap TERM stopped' 'bootstrap HUP fresh-config'; do
     # shellcheck disable=SC2086
     set -- $interruption
     phase=$1 signal=$2 original_state=$3
@@ -285,9 +331,12 @@ for interruption in 'bootout INT running' 'bootstrap TERM stopped' 'bootstrap HU
     if [ "$original_state" = fresh-config ]; then
         rm -f "$config"
     fi
-    rm -f "$work/mac-loaded" "$work/mac-ready" "$work/mac-release"
-    if [ "$original_state" = running ]; then
+    rm -f "$work/mac-loaded" "$work/mac-ready" "$work/mac-release" "$work/mac-stopping" "$work/mac-async-bootout" "$work/mac-launched"
+    if [ "$original_state" = running ] || [ "$original_state" = async-stopping ]; then
         echo 4242 >"$work/mac-loaded"
+    fi
+    if [ "$original_state" = async-stopping ]; then
+        : >"$work/mac-async-bootout"
     fi
     echo "$phase" >"$work/mac-block"
     (
@@ -298,35 +347,39 @@ for interruption in 'bootout INT running' 'bootstrap TERM stopped' 'bootstrap HU
             sleep 1
         done
         installer=$(cat "$work/mac-ready")
-        QK_LOCK_GRACE_SECS=1 sh "$work/macos-install.sh" --binary "$work/mac-v2-good" >"$work/contender" 2>&1
-        echo "$?" >"$work/contender-status"
+        run_contender_bounded
         kill -s "$signal" "$installer" || exit 1
         : >"$work/mac-release"
     ) &
     driver=$!
     run_install --binary "$work/mac-v2-good" --config "$work/mac-cfg.toml"
-    wait "$driver" || exit 1
+    wait_pid_bounded "$driver" 20 || exit 1
     case $signal in
         HUP) expected=129 ;;
         INT) expected=130 ;;
         TERM) expected=143 ;;
     esac
-    check "$phase exits on $signal" "$expected" "$install_rc"
-    check "$phase rejects a second live installer" 1 "$(cat "$work/contender-status")"
-    check "$phase explains lock contention" 1 "$(grep -c 'another install is already running' "$work/contender")"
-    check "$phase restores the original binary" 'qiankui mac-v1' "$("$root/bin/qiankui" --version)"
+    label="$phase/$original_state"
+    check "$label exits on $signal" "$expected" "$install_rc"
+    check "$label rejects a second live installer" 1 "$(cat "$work/contender-status")"
+    check "$label explains lock contention" 1 "$(grep -c 'another install is already running' "$work/contender")"
+    check "$label restores the original binary" 'qiankui mac-v1' "$("$root/bin/qiankui" --version)"
     if [ "$original_state" = fresh-config ]; then
-        check "$phase removes a newly committed config" 1 "$(path_exists "$config")"
+        check "$label removes a newly committed config" 1 "$(path_exists "$config")"
     else
-        check "$phase preserves the original config" 0 "$(files_equal "$work/original.toml" "$config")"
+        check "$label preserves the original config" 0 "$(files_equal "$work/original.toml" "$config")"
     fi
-    check "$phase restores the original plist" 0 "$(files_equal "$work/original.plist" "$plist")"
-    case $original_state in running) expected=4242 ;; *) expected= ;; esac
-    check "$phase restores the original service state" "$expected" "$(cat "$work/mac-loaded" 2>/dev/null)"
-    check "$phase cleans backups and staging files" "" "$(find "$root" \( -name '*.old.*' -o -name '*.new.*' \))"
-    check "$phase releases the install lock" "" "$(find "$root/run" -name 'install.lock*')"
+    check "$label restores the original plist" 0 "$(files_equal "$work/original.plist" "$plist")"
+    case $original_state in running | async-stopping) expected=4242 ;; *) expected= ;; esac
+    check "$label restores the original service state" "$expected" "$(cat "$work/mac-loaded" 2>/dev/null)"
+    if [ "$original_state" = async-stopping ]; then
+        check "$label settles pending bootout before restarting" 1 "$(path_exists "$work/mac-stopping")"
+        check "$label restarts the restored v1 binary" 'qiankui mac-v1' "$(cat "$work/mac-launched" 2>/dev/null)"
+    fi
+    check "$label cleans backups and staging files" "" "$(find "$root" \( -name '*.old.*' -o -name '*.new.*' \))"
+    check "$label releases the install lock" "" "$(find "$root/run" -name 'install.lock*')"
     run_install --binary "$work/mac-v2-good" --config "$work/mac-cfg.toml"
-    check "$phase permits a follow-up install" 0 "$install_rc"
+    check "$label permits a follow-up install" 0 "$install_rc"
     # Isolate cases even if the script under test leaked its transaction.
     find "$root" -name '*.old.*' -exec rm -f {} \;
 done
@@ -351,6 +404,37 @@ for stale in empty corrupt reaper-dead reaper-empty; do
     check "$stale recovery leaves no lock directories" "" "$(find "$root/run" -name 'install.lock*')"
     rm -rf "$lock" "$lock.reap"
 done
+
+# Interrupted contending recovery: installer A is paused mid-recovery of a stale empty
+# lock while contender B competes; A is killed with TERM, cleans its reaper/candidate
+# state, and a subsequent installer C succeeds cleanly.
+lock=$root/run/install.lock
+mkdir "$lock" || exit 1
+: >"$lock/pid"
+rm -f "$work/mac-ready" "$work/mac-release" "$work/contender-status" "$work/contender"
+echo lock_stale >"$work/mac-block"
+(
+    remaining=15
+    until [ -s "$work/mac-ready" ]; do
+        [ "$remaining" -gt 0 ] || exit 1
+        remaining=$((remaining - 1))
+        sleep 1
+    done
+    installer=$(cat "$work/mac-ready")
+    run_contender_bounded
+    kill -s TERM "$installer" || exit 1
+    : >"$work/mac-release"
+) &
+driver=$!
+run_install --binary "$work/mac-v2-good"
+wait_pid_bounded "$driver" 20 || exit 1
+check "interrupted contending recovery exits on TERM" 143 "$install_rc"
+check "contending installer is rejected during stale-lock recovery" 1 "$(cat "$work/contender-status")"
+check "contending installer reports lock contention" 1 "$(grep -c 'another install is already running' "$work/contender")"
+check "interrupted recovery cleans reaper and candidate dirs" "" "$(find "$root/run" -name 'install.lock.reap*')"
+run_install --binary "$work/mac-v2-good"
+check "follow-up install recovers after interrupted contending recovery" 0 "$install_rc"
+check "follow-up install leaves no lock directories" "" "$(find "$root/run" -name 'install.lock*')"
 
 echo "== Opus #7: bootstrap succeeds but the client dies =="
 cp "$work/mac-v1" "$root/bin/qiankui"

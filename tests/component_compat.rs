@@ -1460,6 +1460,11 @@ async fn a_client_removed_from_the_clients_file_is_refused_after_a_restart() {
         0x0f, 0x9e, 0x8d, 0x7c, 0x6b, 0x5a, 0x49, 0x38, 0x87, 0x16, 0x05, 0xf4, 0xe3, 0xd2, 0xc1,
         0xb0,
     ];
+    const CAROL_TEXT: &str = "2a3b4c5d-6e7f-4890-9abc-def012345678";
+    const CAROL: [u8; 16] = [
+        0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x48, 0x90, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56,
+        0x78,
+    ];
     let directory = tempfile::tempdir().unwrap();
     let clients = directory.path().join("compat-clients.toml");
     let entry = |id: &str, uuid: &str| format!("[[clients]]\nid = \"{id}\"\nuuid = \"{uuid}\"\n");
@@ -1470,39 +1475,60 @@ async fn a_client_removed_from_the_clients_file_is_refused_after_a_restart() {
     let (port, accepted) = echo().await;
     let (forbidden, forbidden_port) = untouched();
     let from_bob = |port| [vless(BOB, TCP, &LOOPBACK, port), b"bob".to_vec()].concat();
+    let from_carol = |port| [vless(CAROL, TCP, &LOOPBACK, port), b"carol".to_vec()].concat();
 
     let relay = start(Setup {
-        credentials: load(entry("alice", UUID_TEXT) + &entry("bob", BOB_TEXT)),
+        credentials: load(
+            entry("alice", UUID_TEXT) + &entry("bob", BOB_TEXT) + &entry("carol", CAROL_TEXT),
+        ),
         ..setup(&[port, forbidden_port])
     })
     .await;
-    // Both are open at once, and each gets its own bytes back.
+    // All three are open at once, and each gets its own bytes back.
     let mut alice = Ws::request(relay.compat, &[tcp_to(port), b"alice".to_vec()].concat()).await;
     let mut bob = Ws::request(relay.compat, &from_bob(port)).await;
+    let mut carol = Ws::request(relay.compat, &from_carol(port)).await;
     assert_eq!(bob.data(5).await, b"\0\0bob");
+    assert_eq!(carol.data(7).await, b"\0\0carol");
     assert_eq!(alice.data(7).await, b"\0\0alice");
     alice.send(b"again").await;
     bob.send(b"more").await;
+    carol.send(b"keep").await;
     assert_eq!(alice.data(5).await, b"again");
     assert_eq!(bob.data(4).await, b"more");
-    for client in [&mut alice, &mut bob] {
+    assert_eq!(carol.data(4).await, b"keep");
+    for client in [&mut alice, &mut bob, &mut carol] {
         client.close().await;
         let (data, code) = client.closing().await;
         assert_eq!((data.len(), code), (0, 1000));
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
     drop(relay);
 
+    // After restart with Bob removed, Alice and Carol still transfer simultaneously while
+    // Bob is refused without touching the target.
     let relay = start(Setup {
-        credentials: load(entry("alice", UUID_TEXT)),
+        credentials: load(entry("alice", UUID_TEXT) + &entry("carol", CAROL_TEXT)),
         ..setup(&[port, forbidden_port])
     })
     .await;
-    assert_served(relay.compat, port).await;
+    let mut alice = Ws::request(relay.compat, &[tcp_to(port), b"a2".to_vec()].concat()).await;
+    let mut carol = Ws::request(relay.compat, &from_carol(port)).await;
+    assert_eq!(carol.data(7).await, b"\0\0carol");
+    assert_eq!(alice.data(4).await, b"\0\0a2");
+    alice.send(b"post-a").await;
+    carol.send(b"post-c").await;
+    assert_eq!(carol.data(6).await, b"post-c");
+    assert_eq!(alice.data(6).await, b"post-a");
+    for client in [&mut alice, &mut carol] {
+        client.close().await;
+        let (data, code) = client.closing().await;
+        assert_eq!((data.len(), code), (0, 1000));
+    }
     let mut bob = Ws::request(relay.compat, &from_bob(forbidden_port)).await;
     assert_refused(&mut bob).await;
     assert_untouched(&forbidden);
-    assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    assert_eq!(accepted.load(Ordering::SeqCst), 5);
 }
 
 /// Answers every query with `length` bytes: truncated over UDP, so that the relay fetches

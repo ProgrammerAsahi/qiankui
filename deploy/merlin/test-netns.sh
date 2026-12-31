@@ -589,6 +589,35 @@ test_strict_first_apply() {
         printf '%s\n' "$LISTED" >"$work/domestic.txt"
         unset relay_ips
     done
+
+    # Astra P1-3: an existing guard covering only one source (or missing its non-TCP reject)
+    # must still be rebuilt before load_sets dies when a new strict source is added or a
+    # rule is missing.
+    strict_src=$STRICT
+    expect_success apply
+    strict_src="$STRICT $ORDINARY"
+    relay_ips="$RELAY invalid"
+    expect_failure apply
+    check "P1-3: newly added strict source TCP is refused after failed apply" refused \
+        "$(ask tcp "$OVERSEAS" 22 "$ORDINARY")"
+    check "P1-3: newly added strict source UDP is refused after failed apply" refused \
+        "$(ask udp "$OVERSEAS" 1234 "$ORDINARY")"
+    check "P1-3: original strict source stays refused" refused \
+        "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    unset relay_ips
+
+    # Remove only the non-TCP REJECT rule for $STRICT (leaving TCP REJECT intact) and verify
+    # a failing apply still detects the partial chain and restores UDP protection.
+    strict_src=$STRICT
+    expect_success apply
+    in_router iptables -t filter -D QIANKUI_STRICT -s "$STRICT" \
+        -j REJECT --reject-with icmp-port-unreachable || exit 1
+    relay_ips="$RELAY invalid"
+    expect_failure apply
+    check "P1-3: partial chain missing UDP REJECT is rebuilt before failing" refused \
+        "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
+    unset relay_ips
+
     expect_success remove
     strict_src=
 }

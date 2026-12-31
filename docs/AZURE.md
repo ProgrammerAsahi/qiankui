@@ -160,7 +160,7 @@ On every push to `main`:
 2. Only a successful `CI` run triggers `Deploy Azure`.
 3. GitHub Actions exchanges an OIDC token for short-lived Azure credentials.
 4. BuildKit builds the relay image once, tagged with the full Git commit SHA, and pushes it to ACR.
-5. The workflow expands `deploy/azure/regions.json` into a matrix and updates every regional Container App in parallel.
+5. Inside a serialized production rollout group, the workflow resolves the latest verified `main` HEAD, builds the image once, and updates every regional Container App from `deploy/azure/regions.json` sequentially (re-checking `main` HEAD before each update so a superseded commit never overwrites a newer one).
 6. Every region must report `Healthy` and `Running` (or `RunningAtMaxScale`) for the workflow to succeed.
 
 The pipeline never deploys a mutable `latest` tag and never reads the relay token or TLS private keys.

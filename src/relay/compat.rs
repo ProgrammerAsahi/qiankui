@@ -701,4 +701,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn compat_config_defaults_to_max_handshakes_and_allows_override() {
+        let policy =
+            crate::policy::Policy::new([443].into(), false, Duration::from_secs(5)).unwrap();
+        let token = crate::auth::Token::parse("test-token-0123456789abcdef").unwrap();
+        let relay = Arc::new(crate::relay::RelayConfig::h2c(token, policy));
+        let creds = CompatCredentials::single("11111111-1111-1111-1111-111111111111").unwrap();
+        let default_cfg = CompatRelayConfig::new(relay.clone(), "/compat", creds.clone()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_HANDSHAKES {
+            held.push(default_cfg.handshakes.try_acquire().unwrap());
+        }
+        assert!(default_cfg.handshakes.try_acquire().is_err());
+        drop(held);
+
+        let clamped = CompatRelayConfig::new(relay, "/compat", creds)
+            .unwrap()
+            .with_max_handshakes(0);
+        let one = clamped.handshakes.try_acquire().unwrap();
+        assert!(clamped.handshakes.try_acquire().is_err());
+        drop(one);
+    }
 }

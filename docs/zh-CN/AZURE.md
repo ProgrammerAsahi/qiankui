@@ -160,7 +160,7 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.com
 2. 只有 `CI` 通过后才会触发 `Deploy Azure`。
 3. GitHub Actions 通过 OIDC 换取短期 Azure 访问凭证。
 4. BuildKit 使用完整 Git Commit SHA 作为镜像标签构建一次并推送到共享 ACR。
-5. 工作流读取 `deploy/azure/regions.json` 生成矩阵，并行更新所有区域的 Container App。
+5. 在串行化的生产发布并发组内，工作流先收敛到已通过全部必选检查的最新 `main` HEAD，构建一次镜像后按 `deploy/azure/regions.json` 顺序逐一更新各区域的 Container App（每次更新前复核 `main` HEAD，确保旧提交不会覆盖新提交）。
 6. 所有区域的新 revision 均达到 `Healthy` 且 `Running`（或 `RunningAtMaxScale`）后才视为部署成功。
 
 流水线不使用 `latest` 标签，也不读取中继 Token 或 TLS 私钥。

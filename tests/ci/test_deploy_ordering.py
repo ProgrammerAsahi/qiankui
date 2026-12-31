@@ -78,7 +78,7 @@ class ProductionGroupSimulator:
             self.evicted_triggers.append(self.pending.trigger_sha)
         self.pending = run
 
-    def complete_current_rollout(self) -> str | None:
+    def complete_current_rollout(self, *, advance_during_lookup_to: str | None = None) -> str | None:
         assert self.running is not None
         current = self.running
         self.running = None
@@ -90,10 +90,20 @@ class ProductionGroupSimulator:
         )
         deployed = None
         if decision.should_deploy:
-            # Re-verify immediately before `az containerapp update` for workflow_run.
-            if current.event_name != "workflow_run" or decision.target_sha == self.main_head:
-                self.deployed_shas.append(decision.target_sha)
-                deployed = decision.target_sha
+            # Step 1: initial pre-lookup freshness check.
+            still_current = (
+                current.event_name != "workflow_run" or decision.target_sha == self.main_head
+            )
+            if still_current:
+                # Step 2: simulate slow `az containerapp list` lookup window during which
+                # `main` may advance to a newer commit.
+                if advance_during_lookup_to is not None:
+                    self.push_main(advance_during_lookup_to)
+                # Step 3: final freshness check AFTER app discovery and IMMEDIATELY BEFORE
+                # `az containerapp update` (Astra P1-4).
+                if current.event_name != "workflow_run" or decision.target_sha == self.main_head:
+                    self.deployed_shas.append(decision.target_sha)
+                    deployed = decision.target_sha
         if self.pending is not None:
             self.running = self.pending
             self.pending = None
@@ -189,6 +199,31 @@ class DeployOrderingTests(unittest.TestCase):
         self.assertEqual(sim.deployed_shas[-1], "sha-C")
         self.assertNotIn("sha-A", sim.deployed_shas)
         self.assertNotIn("sha-B", sim.deployed_shas)
+
+    def test_head_advancing_during_containerapp_lookup_aborts_before_update(self) -> None:
+        """Astra P1-4: main moving A -> B during `az containerapp list` must stop A before update."""
+        sim = ProductionGroupSimulator("sha-A")
+        sim.finish_ci("sha-A", green_ci("sha-A"))
+        self.assertTrue(sim.gate_and_enqueue("sha-A"))
+
+        # `main` advances to B while A is performing `az containerapp list`.
+        deployed = sim.complete_current_rollout(advance_during_lookup_to="sha-B")
+        self.assertIsNone(deployed)
+        self.assertEqual(sim.deployed_shas, [])
+
+        # Once B's CI finishes, B rolls out cleanly.
+        sim.finish_ci("sha-B", green_ci("sha-B"))
+        self.assertTrue(sim.gate_and_enqueue("sha-B"))
+        self.assertEqual(sim.complete_current_rollout(), "sha-B")
+        self.assertEqual(sim.deployed_shas, ["sha-B"])
+
+    def test_deploy_workflow_checks_main_head_between_lookup_and_update(self) -> None:
+        deploy_text = (ROOT / ".github/workflows/deploy-azure.yml").read_text(encoding="utf-8")
+        lookup_pos = deploy_text.index("az containerapp list")
+        update_pos = deploy_text.index("az containerapp update")
+        between = deploy_text[lookup_pos:update_pos]
+        self.assertIn("git/ref/heads/main", between)
+        self.assertIn('"$main_sha" != "$TARGET_SHA"', between)
 
 
 if __name__ == "__main__":

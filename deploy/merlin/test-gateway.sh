@@ -49,6 +49,30 @@ iptables() {
         *'-t filter -S' | *'-t filter -S FORWARD')
             if [ -e "$work/strict-recovery" ]; then
                 echo '-A FORWARD -i br0 -j QIANKUI_STRICT_NEW'
+            elif [ -e "$work/strict-wrong-lan" ]; then
+                echo '-A FORWARD -i br1 -j QIANKUI_STRICT'
+            elif [ -e "$work/strict-partial-src" ] || [ -e "$work/strict-partial-proto" ] || [ -e "$work/strict-complete" ]; then
+                echo '-A FORWARD -i br0 -j QIANKUI_STRICT'
+            fi
+            ;;
+        *'-t filter -S QIANKUI_STRICT'*)
+            if [ -e "$work/strict-partial-src" ]; then
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -j REJECT --reject-with icmp-port-unreachable'
+            elif [ -e "$work/strict-partial-proto" ]; then
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -p tcp -j REJECT --reject-with tcp-reset'
+            elif [ -e "$work/strict-complete" ] || [ -e "$work/strict-wrong-lan" ]; then
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_bypass dst -j RETURN'
+                echo '-A QIANKUI_STRICT -m set --match-set qiankui_cn dst -j RETURN'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.20/32 -j REJECT --reject-with icmp-port-unreachable'
+                echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -p tcp -j REJECT --reject-with tcp-reset'
+                echo '-A QIANKUI_STRICT -s 192.168.50.64/27 -j REJECT --reject-with icmp-port-unreachable'
             fi
             ;;
         *REDIRECT*) [ ! -e "$work/no-redirect" ] ;;
@@ -179,6 +203,26 @@ check "IPv6 refusal restores the strict guard with missing sets" 1     "$(grep -
 check "recovered guard rejects strict foreign traffic" REJECT "$(strict_verdict tcp)"
 rm -f "$work/lan-ipv6"
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
+unset relay_ips
+
+echo "== P1-3: incomplete strict guard triggers rebuild even on invalid input =="
+for case_flag in strict-partial-src strict-partial-proto strict-wrong-lan; do
+    : >"$work/$case_flag"
+    relay_ips='20.40.60.80 invalid'
+    expect_failure apply
+    check "$case_flag rebuilds QIANKUI_STRICT for second strict source" 2 \
+        "$(rules '-A QIANKUI_STRICT_NEW -s 192\.168\.50\.64/27.* -j REJECT' | grep -c .)"
+    check "$case_flag hooks QIANKUI_STRICT_NEW on br0" 1 \
+        "$(rules '-I FORWARD -i br0 -j QIANKUI_STRICT_NEW' | grep -c .)"
+    rm -f "$work/$case_flag"
+    unset relay_ips
+done
+: >"$work/strict-complete"
+relay_ips='20.40.60.80 invalid'
+expect_failure apply
+check "complete strict guard on br0 is not rebuilt unnecessarily before failing" "" \
+    "$(rules '-I FORWARD .*STRICT')"
+rm -f "$work/strict-complete"
 unset relay_ips
 
 expect_success apply

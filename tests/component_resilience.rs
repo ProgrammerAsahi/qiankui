@@ -908,6 +908,155 @@ async fn c20_monitor_keeps_beating_for_a_saturated_relay_and_stops_once_it_is_go
     monitor.stop();
 }
 
+#[tokio::test]
+async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_dead_backup() {
+    const FAIL_THRESHOLD: u32 = 3;
+    const RELAY_SLOTS: usize = 2;
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = backend.local_addr().unwrap().port();
+    let mut primary = RealRelay::start(RELAY_SLOTS, port).await;
+
+    // A backup that accepts TCP and stalls silently so its probe always times out AFTER
+    // the saturated primary returns authenticated RelayOverloaded.
+    let silent_backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = silent_backup.local_addr().unwrap();
+    let silent_task = tokio::spawn(async move {
+        let mut parked = Vec::new();
+        while let Ok((stream, _)) = silent_backup.accept().await {
+            parked.push(stream);
+        }
+    });
+
+    let primary_transport = transport(primary.addr, RELAY_SLOTS * 4, &primary.ca);
+    let backup_transport = transport(backup_addr, 4, &primary.ca);
+    let group = Arc::new(
+        RelayGroup::new(
+            "auto",
+            vec![
+                (
+                    "primary".to_owned(),
+                    Carrier::from(primary_transport.clone()),
+                ),
+                ("backup".to_owned(), Carrier::from(backup_transport)),
+            ],
+            SelectorPolicy {
+                suspect_threshold: 1,
+                open_threshold: 2,
+                base_cooldown: Duration::from_secs(30),
+                max_cooldown: Duration::from_secs(60),
+                ..selector_policy()
+            },
+            GroupFailurePolicy::Reject,
+        )
+        .unwrap(),
+    );
+
+    // Fill every slot on the primary relay with live transfers.
+    let target = Target::new("127.0.0.1", port).unwrap();
+    let mut live = Vec::new();
+    for marker in 0..RELAY_SLOTS as u8 {
+        let mut client = timeout(WAIT, group.open_tcp(target.clone(), &context()))
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut server, _) = timeout(WAIT, backend.accept()).await.unwrap().unwrap();
+        timeout(WAIT, client.write_all(&[marker]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            timeout(WAIT, server.read_u8()).await.unwrap().unwrap(),
+            marker
+        );
+        live.push((client, server));
+    }
+
+    // Overflowing opens hit RelayOverloaded on primary (tripping its breaker to Open) and
+    // time out on the silent backup.
+    for _ in 0..2 {
+        let short_ctx = OpenContext::with_timeout(Duration::from_millis(120));
+        let err = timeout(WAIT, group.open_tcp(target.clone(), &short_ctx))
+            .await
+            .unwrap()
+            .err()
+            .expect("saturated primary + dead backup must fail new opens");
+        assert!(!matches!(err, TransportError::TlsIdentityFailed(_)));
+    }
+    assert_eq!(
+        group.health("primary"),
+        Some(HealthState::Open),
+        "primary breaker must actually be Open during overload before probing"
+    );
+
+    // Direct group probe must preserve RelayOverloaded even though backup times out later
+    // and primary's breaker is Open.
+    let probe_err = timeout(
+        WAIT,
+        group.probe(&OpenContext::with_timeout(Duration::from_millis(250))),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(probe_err, TransportError::RelayOverloaded);
+
+    let (beat, mut beats) = mpsc::unbounded_channel();
+    let monitor = HealthMonitor::start(
+        HealthOptions {
+            interval: Duration::from_millis(20),
+            probe_timeout: Duration::from_millis(300),
+            fail_threshold: FAIL_THRESHOLD,
+            recover_threshold: 1,
+            ..HealthOptions::default()
+        },
+        group.clone(),
+        Handle::current(),
+        Heartbeat::Callback(Box::new(move || {
+            let (continue_rounds, acknowledged) = std::sync::mpsc::channel::<()>();
+            if beat.send(continue_rounds).is_ok() {
+                let _ = acknowledged.recv_timeout(WAIT * 2);
+            }
+        })),
+        None,
+    )
+    .unwrap();
+    let mut held = heartbeat(&mut beats, &monitor).await;
+    for round in 1..=FAIL_THRESHOLD * 2 {
+        drop(held);
+        held = heartbeat(&mut beats, &monitor).await;
+        assert_eq!(monitor.phase(), HealthPhase::Healthy, "round {round}");
+    }
+
+    // Once primary genuinely dies, the monitor must still detect RelayDown and stop beating.
+    primary.kill().await;
+    timeout(WAIT, async {
+        while !primary_transport.sessions().await[0].closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(live);
+    drop(held);
+    for failure in 1..FAIL_THRESHOLD {
+        let beat = heartbeat(&mut beats, &monitor).await;
+        assert_eq!(monitor.phase(), HealthPhase::Healthy, "failure {failure}");
+        drop(beat);
+    }
+    timeout(WAIT, async {
+        while monitor.phase() != HealthPhase::RelayDown {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        beats.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    monitor.stop();
+    silent_task.abort();
+}
+
 /// A stream that reached a [`ScriptedRelay`]: answered with `200`, preamble read, and
 /// nothing else sent.
 struct Handed {
@@ -1044,15 +1193,25 @@ async fn c21_cutting_a_shared_session_fails_tcp_retries_dns_and_counts_one_fault
 
     // An established TCP stream that has carried data both ways.
     let ctx = context();
-    let (tcp, far) = tokio::join!(group.open_tcp(target(), &ctx), async {
-        let mut handed = event(&mut relay.streams).await;
-        handed.stream.write_all(&[0]).await.unwrap();
-        handed
-    });
+    let (tcp, far) = timeout(WAIT, async {
+        tokio::join!(group.open_tcp(target(), &ctx), async {
+            let mut handed = event(&mut relay.streams).await;
+            timeout(WAIT, handed.stream.write_all(&[0]))
+                .await
+                .unwrap()
+                .unwrap();
+            handed
+        })
+    })
+    .await
+    .unwrap();
     let (mut tcp, mut far) = (tcp.unwrap(), far);
     assert_eq!(far.command, Command::Tcp(target()));
-    tcp.write_all(b"u").await.unwrap();
-    assert_eq!(far.stream.read_u8().await.unwrap(), b'u');
+    timeout(WAIT, tcp.write_all(b"u")).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(WAIT, far.stream.read_u8()).await.unwrap().unwrap(),
+        b'u'
+    );
 
     // A DNS query that the relay has received and not answered.
     let query = example_query(0x1234);
@@ -1060,14 +1219,25 @@ async fn c21_cutting_a_shared_session_fails_tcp_retries_dns_and_counts_one_fault
     let dns_stream = async {
         let mut handed = event(&mut relay.streams).await;
         assert_eq!((handed.connection, &handed.command), (1, &Command::Dns));
-        handed.stream.write_all(&[0]).await.unwrap();
-        read_dns_frame(&mut handed.stream).await.unwrap().unwrap();
+        timeout(WAIT, handed.stream.write_all(&[0]))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(WAIT, read_dns_frame(&mut handed.stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         handed
     };
-    let _dns_stream = tokio::select! {
-        early = &mut answer => panic!("answered without the relay: {early:?}"),
-        handed = dns_stream => handed,
-    };
+    let _dns_stream = timeout(WAIT, async {
+        tokio::select! {
+            early = &mut answer => panic!("answered without the relay: {early:?}"),
+            handed = dns_stream => handed,
+        }
+    })
+    .await
+    .unwrap();
 
     // TCP opens that wait for their status, on the same session.
     let mut opens = JoinSet::new();
@@ -1082,14 +1252,23 @@ async fn c21_cutting_a_shared_session_fails_tcp_retries_dns_and_counts_one_fault
         unanswered.push(handed);
     }
     // Data queued after their response headers proves that those have arrived.
-    far.stream.write_all(b"d").await.unwrap();
+    timeout(WAIT, far.stream.write_all(b"d"))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(timeout(WAIT, tcp.read_u8()).await.unwrap().unwrap(), b'd');
     wait_for_session(&transport, 1, PENDING + 2, false).await;
     assert_eq!(group.health("primary"), Some(HealthState::Healthy));
 
     let first = event(&mut relay.connections).await;
     first.abort();
-    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(
+        timeout(WAIT, first)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled()
+    );
 
     // The established stream reports an error, never a clean end of stream.
     let read = timeout(WAIT, tcp.read(&mut [0])).await.unwrap();

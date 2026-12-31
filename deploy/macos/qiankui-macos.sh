@@ -303,8 +303,10 @@ acquire_install_lock() {
 }
 
 rollback_install() {
+    if [ "$installed_new_plist" = 1 ] || [ "$bootout_started" = 1 ]; then
+        unload_service || say "warning: could not stop the service during rollback" >&2
+    fi
     if [ "$installed_new_plist" = 1 ]; then
-        unload_service || say "warning: could not stop the replacement service" >&2
         if [ "$have_old_plist" = 1 ]; then
             mv -f "$PLIST_OLD" "$PLIST" || {
                 keep_plist_backup=1
@@ -380,6 +382,7 @@ cmd_install() {
     installed_new_config=0
     installed_new_binary=0
     installed_new_plist=0
+    bootout_started=0
     have_old_binary=0
     have_old_plist=0
     was_loaded=0
@@ -412,6 +415,7 @@ cmd_install() {
         say "installed $BINARY"
     fi
 
+    bootout_started=1
     unload_service || exit 1
     installed_new_plist=1
     # launchd ignores property lists that other users could change.

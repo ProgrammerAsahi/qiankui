@@ -146,7 +146,8 @@ def caddyfile(
     compat_port: int,
     site_dir: Path,
     admin_port: int,
-    revision_comment: str = "rev-1",
+    reload_marker: str = "rev-1",
+    strip_stream_close_delay: bool = False,
 ) -> str:
     template = (ROOT / "deploy/caddy/Caddyfile.example").read_text(encoding="utf-8")
     before, marker, tail = template.partition("\t# @compat {")
@@ -154,22 +155,30 @@ def caddyfile(
     if not marker or not blank or "\t# handle @compat {" not in compat:
         raise RuntimeError("Caddy template no longer contains the expected @compat blocks")
     enabled = "\n".join(line.replace("\t# ", "\t", 1) for line in compat.splitlines())
+    if strip_stream_close_delay:
+        enabled = "\n".join(
+            line for line in enabled.splitlines() if "stream_close_delay" not in line
+        )
     body = (
         (before + enabled + blank + after)
         .replace(
             "relay.example.com {",
             f"https://{PUBLIC_NAME}:{https_port} {{\n"
-            f"\t# {revision_comment}\n"
             f"\tbind {LOOPBACK}\n"
-            f"\ttls leaf.pem leaf.key",
+            f"\ttls leaf.pem leaf.key\n"
+            f"\thandle /__interop_reload_probe {{\n"
+            f"\t\trespond \"{reload_marker}\" 200\n"
+            f"\t}}",
             1,
         )
         .replace("/replace-with-random-path", NATIVE_PATH)
         .replace("/replace-with-compat-path", WS_PATH)
         .replace("127.0.0.1:8443", f"{LOOPBACK}:{native_port}", 1)
         .replace("127.0.0.1:8444", f"{LOOPBACK}:{compat_port}", 1)
-        .replace("/var/www/qiankui-site", str(site_dir), 1)
+        .replace("/var/www/qiankui-site", str(site_dir))
     )
+    if "/var/www/qiankui-site" in body:
+        raise RuntimeError("failed to substitute static site directory in Caddyfile")
     return (
         "{\n"
         f"\tadmin {LOOPBACK}:{admin_port}\n"
@@ -229,6 +238,28 @@ class TcpEchoServer:
         self._sock.close()
 
 
+def build_dns_response(query: bytes, answer_ip: bytes) -> bytes:
+    """Builds a deterministic A-record DNS response for `query`."""
+    pos = 12
+    while pos < len(query):
+        length = query[pos]
+        pos += 1
+        if length == 0:
+            break
+        pos += length
+    q_end = pos + 4
+    if q_end > len(query):
+        return b""
+    question = query[12:q_end]
+    txid = query[:2]
+    # QR=1, AA=1, RD=copied, RA=1, RCODE=0; QDCOUNT=1, ANCOUNT=1
+    flags = 0x8580 if (query[2] & 0x01) else 0x8480
+    header = txid + struct.pack("!HHHHH", flags, 1, 1, 0, 0)
+    # Compression pointer 0xC00C -> QNAME, TYPE A (1), CLASS IN (1), TTL 60, RDLEN 4
+    answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + answer_ip
+    return header + question + answer
+
+
 class MockDnsServer:
     """Minimal authoritative UDP DNS responder returning deterministic A records."""
 
@@ -256,30 +287,9 @@ class MockDnsServer:
                 continue
             with self._lock:
                 self.queries += 1
-            resp = self._build_response(packet)
+            resp = build_dns_response(packet, self.answer_ip)
             if resp:
                 self._sock.sendto(resp, addr)
-
-    def _build_response(self, query: bytes) -> bytes:
-        # Locate end of first question (QNAME + QTYPE(2) + QCLASS(2)).
-        pos = 12
-        while pos < len(query):
-            length = query[pos]
-            pos += 1
-            if length == 0:
-                break
-            pos += length
-        q_end = pos + 4
-        if q_end > len(query):
-            return b""
-        question = query[12:q_end]
-        txid = query[:2]
-        # QR=1, AA=1, RD=copied, RA=1, RCODE=0; QDCOUNT=1, ANCOUNT=1
-        flags = 0x8580 if (query[2] & 0x01) else 0x8480
-        header = txid + struct.pack("!HHHHH", flags, 1, 1, 0, 0)
-        # Compression pointer 0xC00C -> QNAME, TYPE A (1), CLASS IN (1), TTL 60, RDLEN 4
-        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + self.answer_ip
-        return header + question + answer
 
     def count(self) -> int:
         with self._lock:
@@ -334,21 +344,40 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def socks5_bulk_echo(proxy_port: int, echo_port: int, total_bytes: int, label: str) -> None:
-    """Streams `total_bytes` upload and verifies SHA-256 of echoed download."""
+def socks5_bulk_echo(
+    proxy_port: int,
+    echo_port: int,
+    total_bytes: int,
+    label: str,
+    *,
+    sync_barrier: threading.Barrier | None = None,
+    concurrency_state: tuple[threading.Lock, list[int]] | None = None,
+) -> None:
+    """Streams `total_bytes` upload, verifies SHA-256 of echoed download, and checks EOF."""
     seed = os.urandom(32)
     expected = hashlib.sha256()
     received = hashlib.sha256()
     received_bytes = [0]
+    saw_eof = [False]
     err: list[BaseException] = []
 
     sock = socks5_connect(proxy_port, LOOPBACK, echo_port, timeout=30.0)
+    entered_concurrency = False
     try:
+        if concurrency_state is not None:
+            lock, counters = concurrency_state
+            with lock:
+                counters[0] += 1
+                if counters[0] > counters[1]:
+                    counters[1] = counters[0]
+            entered_concurrency = True
+
         def reader() -> None:
             try:
-                while received_bytes[0] < total_bytes:
+                while True:
                     chunk = sock.recv(65536)
                     if not chunk:
+                        saw_eof[0] = True
                         break
                     received.update(chunk)
                     received_bytes[0] += len(chunk)
@@ -362,6 +391,7 @@ def socks5_bulk_echo(proxy_port: int, echo_port: int, total_bytes: int, label: s
         base_block = (seed * 2048)[:65532]
         sent = 0
         seq = 0
+        synced = False
         while sent < total_bytes:
             want = min(65536, total_bytes - sent)
             block = struct.pack("!I", seq) + base_block
@@ -370,20 +400,29 @@ def socks5_bulk_echo(proxy_port: int, echo_port: int, total_bytes: int, label: s
             sock.sendall(piece)
             sent += want
             seq += 1
+            if sync_barrier is not None and not synced:
+                synced = True
+                sync_barrier.wait(timeout=15.0)
         try:
             sock.shutdown(socket.SHUT_WR)
         except OSError:
             pass
         t.join(timeout=30.0)
         if t.is_alive():
-            raise RuntimeError(f"{label}: timed out waiting for echoed bytes ({received_bytes[0]}/{total_bytes})")
+            raise RuntimeError(f"{label}: timed out waiting for echoed bytes/EOF ({received_bytes[0]}/{total_bytes})")
         if err:
             raise RuntimeError(f"{label}: reader error: {err[0]}") from err[0]
         if received_bytes[0] != total_bytes:
-            raise RuntimeError(f"{label}: truncated echo ({received_bytes[0]}/{total_bytes} bytes)")
+            raise RuntimeError(f"{label}: byte count mismatch ({received_bytes[0]}/{total_bytes} bytes)")
+        if not saw_eof[0]:
+            raise RuntimeError(f"{label}: peer did not close cleanly after half-close")
         if received.digest() != expected.digest():
             raise RuntimeError(f"{label}: SHA-256 mismatch across {total_bytes} bytes")
     finally:
+        if entered_concurrency and concurrency_state is not None:
+            lock, counters = concurrency_state
+            with lock:
+                counters[0] -= 1
         sock.close()
 
 
@@ -404,7 +443,8 @@ def socks5_udp_dns(proxy_port: int, domain: str, expected_ip: bytes) -> None:
         relay_ip = socket.inet_ntoa(recv_exact(ctrl, 4))
         relay_port = struct.unpack("!H", recv_exact(ctrl, 2))[0]
 
-        txid, query = build_dns_query(domain)
+        _txid, query = build_dns_query(domain)
+        expected_resp = build_dns_response(query, expected_ip)
         # RFC 1928 UDP header: RSV(2) FRAG(1) ATYP=1 DST.ADDR(127.0.0.1) DST.PORT(53)
         udp_frame = b"\x00\x00\x00\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", 53) + query
         udp.sendto(udp_frame, (relay_ip, relay_port))
@@ -412,29 +452,30 @@ def socks5_udp_dns(proxy_port: int, domain: str, expected_ip: bytes) -> None:
         if len(packet) < 10 or packet[:4] != b"\x00\x00\x00\x01":
             raise RuntimeError(f"unexpected SOCKS5 UDP reply header: {packet[:10]!r}")
         dns_resp = packet[10:]
-        if dns_resp[:2] != txid:
-            raise RuntimeError("Xray UDP/53 DNS txid mismatch")
-        if dns_resp[-4:] != expected_ip:
-            raise RuntimeError(f"Xray UDP/53 DNS answer IP mismatch: {dns_resp[-4:]!r} != {expected_ip!r}")
+        if dns_resp != expected_resp:
+            raise RuntimeError(f"Xray UDP/53 DNS response mismatch: {dns_resp.hex()} != {expected_resp.hex()}")
     finally:
         udp.close()
         ctrl.close()
 
 
 def direct_udp_dns(dns_port: int, domain: str, expected_ip: bytes) -> None:
-    txid, query = build_dns_query(domain)
+    _txid, query = build_dns_query(domain)
+    expected_resp = build_dns_response(query, expected_ip)
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.settimeout(10.0)
     try:
         udp.sendto(query, (LOOPBACK, dns_port))
         resp, _ = udp.recvfrom(4096)
-        if resp[:2] != txid or resp[-4:] != expected_ip:
-            raise RuntimeError(f"native DNS answer mismatch: txid={resp[:2]!r} tail={resp[-4:]!r}")
+        if resp != expected_resp:
+            raise RuntimeError(f"native DNS response mismatch: {resp.hex()} != {expected_resp.hex()}")
     finally:
         udp.close()
 
 
-def raw_tls_http(https_port: int, ca_file: Path, req_bytes: bytes, sni: str = PUBLIC_NAME) -> tuple[str, list[str], bytes]:
+def raw_tls_http(
+    https_port: int, ca_file: Path, req_bytes: bytes, sni: str = PUBLIC_NAME
+) -> tuple[str, list[tuple[str, str]], bytes]:
     ctx = ssl.create_default_context(cafile=str(ca_file))
     ctx.set_alpn_protocols(["http/1.1"])
     with socket.create_connection((LOOPBACK, https_port), timeout=10.0) as raw:
@@ -442,40 +483,61 @@ def raw_tls_http(https_port: int, ca_file: Path, req_bytes: bytes, sni: str = PU
             tls.settimeout(5.0)
             tls.sendall(req_bytes)
             chunks = bytearray()
+            content_length: int | None = None
+            header_end: int | None = None
             while True:
                 try:
                     data = tls.recv(4096)
                 except socket.timeout:
-                    break
+                    if header_end is not None and content_length is not None and len(chunks) - header_end == content_length:
+                        break
+                    raise RuntimeError(f"timed out reading HTTP response after {len(chunks)} bytes")
                 if not data:
                     break
                 chunks.extend(data)
-                if b"\r\n\r\n" in chunks:
-                    head_b, body_b = bytes(chunks).split(b"\r\n\r\n", 1)
-                    cl = None
-                    for line in head_b.split(b"\r\n")[1:]:
-                        if line.lower().startswith(b"content-length:"):
-                            cl = int(line.split(b":", 1)[1].strip())
-                    if cl is not None and len(body_b) >= cl:
-                        body_b = body_b[:cl]
+                if header_end is None:
+                    sep = chunks.find(b"\r\n\r\n")
+                    if sep != -1:
+                        header_end = sep + 4
+                        head_lines = bytes(chunks[:sep]).decode("latin1").split("\r\n")[1:]
+                        for line in head_lines:
+                            if ":" in line:
+                                k, v = line.split(":", 1)
+                                if k.strip().lower() == "content-length":
+                                    if content_length is not None:
+                                        raise RuntimeError("duplicate Content-Length header")
+                                    content_length = int(v.strip())
+                if header_end is not None and content_length is not None:
+                    if len(chunks) - header_end >= content_length:
                         break
             raw_resp = bytes(chunks)
-    if b"\r\n\r\n" not in raw_resp:
-        raise RuntimeError(f"malformed HTTP response: {raw_resp!r}")
-    head_b, body_b = raw_resp.split(b"\r\n\r\n", 1)
+    if header_end is None:
+        raise RuntimeError(f"malformed HTTP response without header terminator: {raw_resp!r}")
+    head_b = raw_resp[: header_end - 4]
+    body_b = raw_resp[header_end:]
+    if content_length is not None and len(body_b) != content_length:
+        raise RuntimeError(
+            f"HTTP framing length mismatch: got {len(body_b)} body bytes, Content-Length={content_length}"
+        )
     lines = head_b.decode("latin1").split("\r\n")
     status = lines[0]
-    headers = sorted(
-        ln.split(":", 1)[0].strip().lower()
-        for ln in lines[1:]
-        if ":" in ln and ln.split(":", 1)[0].strip().lower() not in ("date", "connection")
-    )
-    return status, headers, body_b
+    header_pairs: list[tuple[str, str]] = []
+    for ln in lines[1:]:
+        if ":" not in ln:
+            raise RuntimeError(f"malformed HTTP header line: {ln!r}")
+        name, value = ln.split(":", 1)
+        key = name.strip().lower()
+        if key in ("date", "connection"):
+            continue
+        header_pairs.append((key, value.strip()))
+    header_pairs.sort()
+    return status, header_pairs, body_b
 
 
-def assert_no_proxy_headers(label: str, headers: list[str]) -> None:
+def assert_no_proxy_headers(label: str, headers: list[tuple[str, str]]) -> None:
+    names = {name for name, _value in headers}
     for forbidden in ("server", "via"):
-        if forbidden in headers:
+        if forbidden in names:
             raise RuntimeError(f"{label}: leaked forbidden header {forbidden!r} in {headers}")
 
 
@@ -599,6 +661,7 @@ def check_xray_mode(
     xray: Path,
     caddy: Path,
     caddy_config: Path,
+    caddy_log: Path,
     admin_port: int,
     https_port: int,
     native_port: int,
@@ -612,6 +675,7 @@ def check_xray_mode(
     echo_port: int,
     dns_server: MockDnsServer,
     mode: str,
+    strip_stream_close_delay: bool = False,
 ) -> None:
     config_file = work / f"xray-{mode}.json"
     log = work / f"xray-{mode}.log"
@@ -652,11 +716,20 @@ def check_xray_mode(
         before_dns = dns_server.count()
         socks5_udp_dns(socks_port, "interop-xray.test", dns_server.answer_ip)
         after_dns = dns_server.count()
-        if after_dns <= before_dns:
-            raise RuntimeError("Xray UDP/53 DNS did not reach relay --dns-upstream")
-        print(f"ok    Xray Caddy WSS relays UDP/53 DNS (upstream queries {before_dns} -> {after_dns})")
+        if after_dns != before_dns + 1:
+            raise RuntimeError(
+                f"Xray UDP/53 DNS expected exactly +1 upstream query, got {before_dns} -> {after_dns}"
+            )
+        print(f"ok    Xray Caddy WSS relays UDP/53 DNS byte-for-byte (upstream queries {before_dns} -> {after_dns})")
 
-        # Astra N7: Hold an active WSS transfer across a real `caddy reload`.
+        # Astra N7 + Opus P1: Hold an active WSS transfer across an effective `caddy reload`
+        # with an observable semantic route change and confirm the new config actually loaded.
+        probe_req = f"GET /__interop_reload_probe HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nConnection: close\r\n\r\n".encode()
+        pre_status, pre_hdrs, pre_body = raw_tls_http(https_port, work / "ca.pem", probe_req)
+        assert_no_proxy_headers("reload-probe-pre", pre_hdrs)
+        if not pre_status.startswith("HTTP/1.1 200") or pre_body != b"rev-1":
+            raise RuntimeError(f"unexpected pre-reload probe response: {pre_status!r} {pre_body!r}")
+
         sock = socks5_connect(socks_port, LOOPBACK, echo_port, timeout=20.0)
         try:
             chunk1 = os.urandom(64 * 1024)
@@ -664,32 +737,62 @@ def check_xray_mode(
             if recv_exact(sock, len(chunk1)) != chunk1:
                 raise RuntimeError("pre-reload WSS chunk mismatch")
 
+            log_offset = caddy_log.stat().st_size if caddy_log.exists() else 0
             caddy_config.write_text(
-                caddyfile(https_port, native_port, compat_port, site_dir, admin_port, revision_comment="rev-2-reloaded")
+                caddyfile(
+                    https_port, native_port, compat_port, site_dir, admin_port,
+                    reload_marker="rev-2",
+                    strip_stream_close_delay=strip_stream_close_delay,
+                ),
+                encoding="utf-8",
             )
             subprocess.run(
                 [str(caddy), "validate", "--adapter", "caddyfile", "--config", str(caddy_config)],
                 cwd=work, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
             )
             subprocess.run(
-                [str(caddy), "reload", "--adapter", "caddyfile", "--config", str(caddy_config),
-                 "--address", f"{LOOPBACK}:{admin_port}"],
+                [
+                    str(caddy), "reload", "--force", "--adapter", "caddyfile",
+                    "--config", str(caddy_config), "--address", f"{LOOPBACK}:{admin_port}",
+                ],
                 cwd=work, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
             )
+
+            post_status, post_hdrs, post_body = raw_tls_http(https_port, work / "ca.pem", probe_req)
+            assert_no_proxy_headers("reload-probe-post", post_hdrs)
+            if not post_status.startswith("HTTP/1.1 200") or post_body != b"rev-2":
+                raise RuntimeError(
+                    f"Caddy reload did not activate new config: got {post_status!r} {post_body!r}"
+                )
+            reload_log = caddy_log.read_text(errors="replace")[log_offset:]
+            if "config is unchanged" in reload_log:
+                raise RuntimeError("Caddy skipped reload ('config is unchanged')")
+            if "load complete" not in reload_log:
+                raise RuntimeError(f"Caddy log did not confirm config load complete: {reload_log[-400:]!r}")
 
             chunk2 = os.urandom(64 * 1024)
             sock.sendall(chunk2)
             if recv_exact(sock, len(chunk2)) != chunk2:
                 raise RuntimeError("post-reload active WSS chunk mismatch")
+            sock.shutdown(socket.SHUT_WR)
+            if sock.recv(1) != b"":
+                raise RuntimeError("post-reload active WSS stream did not end cleanly after half-close")
         finally:
             sock.close()
 
         # Fresh connection AFTER reload must also succeed.
         socks5_bulk_echo(socks_port, echo_port, 64 * 1024, "xray-wss-post-reload")
-        print("ok    Active Xray WSS transfer survives real `caddy reload` and new connections succeed")
+        print("ok    Active Xray WSS transfer survives effective `caddy reload` (rev-1 -> rev-2) and new connections succeed")
 
 
-def test_interop(client: Path, relay: Path, xray: Path, caddy: Path) -> None:
+def test_interop(
+    client: Path,
+    relay: Path,
+    xray: Path,
+    caddy: Path,
+    *,
+    strip_stream_close_delay: bool = False,
+) -> None:
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="qiankui-interop-")))
         client_id = str(uuid.uuid4())
@@ -733,12 +836,20 @@ def test_interop(client: Path, relay: Path, xray: Path, caddy: Path) -> None:
         )
         native_port, compat_port = wait_ready(relay_child, "qiankui-relay", lambda: relay_ports(relay_log))
 
+        site_body = b"<!doctype html><title>qiankui-interop-site</title>\n"
+        (site_dir / "index.html").write_bytes(site_body)
         caddy_config = work / "Caddyfile"
+        caddy_log = work / "caddy.log"
         admin_port = available_port()
 
         def caddy_command(port: int):
             caddy_config.write_text(
-                caddyfile(port, native_port, compat_port, site_dir, admin_port, revision_comment="rev-1")
+                caddyfile(
+                    port, native_port, compat_port, site_dir, admin_port,
+                    reload_marker="rev-1",
+                    strip_stream_close_delay=strip_stream_close_delay,
+                ),
+                encoding="utf-8",
             )
             subprocess.run(
                 [str(caddy), "validate", "--adapter", "caddyfile", "--config", str(caddy_config)],
@@ -748,11 +859,22 @@ def test_interop(client: Path, relay: Path, xray: Path, caddy: Path) -> None:
 
         _, https_port = stack.enter_context(
             listening_process(
-                caddy_command, work / "caddy.log", env, redact,
+                caddy_command, caddy_log, env, redact,
                 lambda _port: "serving initial configuration",
             )
         )
         print("ok    Caddyfile.example validated and started with Caddy")
+
+        # Verify static site root substitution is genuinely active (Opus P2-3).
+        root_status, root_hdrs, root_body = raw_tls_http(
+            https_port,
+            work / "ca.pem",
+            f"GET / HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nConnection: close\r\n\r\n".encode(),
+        )
+        assert_no_proxy_headers("static-root", root_hdrs)
+        if not root_status.startswith("HTTP/1.1 200") or root_body != site_body:
+            raise RuntimeError(f"static site root did not serve site_dir/index.html: {root_status!r} {root_body!r}")
+        print("ok    Caddy static site root serves site_dir/index.html with zero Server/Via")
 
         # --- P0 (Opus #9): Native qiankui client -> real Caddy @tunnel -> --h2c relay ---
         client_toml = work / "client.toml"
@@ -778,21 +900,35 @@ def test_interop(client: Path, relay: Path, xray: Path, caddy: Path) -> None:
         socks5_bulk_echo(native_socks_port, echo.port, BULK_BYTES, "native-caddy-8mib")
         print("ok    Native qiankui -> real Caddy @tunnel -> h2c relays 8 MiB upload+download with exact SHA-256")
 
+        conc_barrier = threading.Barrier(4)
+        conc_state = (threading.Lock(), [0, 0])
         with ThreadPoolExecutor(max_workers=4) as pool:
             futs = [
-                pool.submit(socks5_bulk_echo, native_socks_port, echo.port, 512 * 1024, f"native-concurrent-{i}")
+                pool.submit(
+                    socks5_bulk_echo,
+                    native_socks_port,
+                    echo.port,
+                    512 * 1024,
+                    f"native-concurrent-{i}",
+                    sync_barrier=conc_barrier,
+                    concurrency_state=conc_state,
+                )
                 for i in range(4)
             ]
             for f in futs:
                 f.result()
-        print("ok    Native qiankui -> real Caddy handles 4 concurrent streams cleanly")
+        if conc_state[1][1] != 4:
+            raise RuntimeError(f"expected 4 simultaneously active streams, observed peak={conc_state[1][1]}")
+        print("ok    Native qiankui -> real Caddy handles 4 simultaneously overlapping streams cleanly")
 
         before_native_dns = dns_server.count()
         direct_udp_dns(native_dns_port, "interop-native.test", dns_server.answer_ip)
         after_native_dns = dns_server.count()
-        if after_native_dns <= before_native_dns:
-            raise RuntimeError("Native encrypted DNS did not reach relay --dns-upstream")
-        print(f"ok    Native qiankui -> real Caddy relays encrypted DNS (upstream queries {before_native_dns} -> {after_native_dns})")
+        if after_native_dns != before_native_dns + 1:
+            raise RuntimeError(
+                f"Native encrypted DNS expected exactly +1 upstream query, got {before_native_dns} -> {after_native_dns}"
+            )
+        print(f"ok    Native qiankui -> real Caddy relays encrypted DNS byte-for-byte (upstream queries {before_native_dns} -> {after_native_dns})")
 
         # --- Exported URI validation ---
         exported = subprocess.run(
@@ -829,8 +965,9 @@ def test_interop(client: Path, relay: Path, xray: Path, caddy: Path) -> None:
         # --- Real Xray-core WS, WSS (8 MiB + UDP/53 + reload), untrusted WSS ---
         for mode in ("ws", "wss", "untrusted-wss"):
             check_xray_mode(
-                xray, caddy, caddy_config, admin_port, https_port, native_port, compat_port,
+                xray, caddy, caddy_config, caddy_log, admin_port, https_port, native_port, compat_port,
                 site_dir, work, env, redact, share, options, echo.port, dns_server, mode,
+                strip_stream_close_delay=strip_stream_close_delay,
             )
 
         # --- Separate 502 assertion with relay stopped (Opus #12) ---
@@ -843,12 +980,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for binary in ("client", "relay", "xray", "caddy"):
         parser.add_argument(f"--{binary}", type=Path, required=True)
+    parser.add_argument(
+        "--strip-stream-close-delay",
+        action="store_true",
+        help="Negative-control mode: strip stream_close_delay from @compat to prove reload drops active WSS.",
+    )
     args = parser.parse_args()
     test_interop(
         args.client.resolve(),
         args.relay.resolve(),
         args.xray.resolve(),
         args.caddy.resolve(),
+        strip_stream_close_delay=args.strip_stream_close_delay,
     )
 
 

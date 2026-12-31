@@ -550,22 +550,72 @@ ensure_strict_sets() {
         ipset -exist create "$SET_CN" hash:net family inet hashsize 1024 maxelem 262144
 }
 
-# Succeeds only when FORWARD jumps to a strict chain that still holds at least one REJECT rule.
+# Succeeds only when FORWARD jumps on QK_LAN_IF to a strict chain that holds both bypass
+# RETURN rules and both required REJECT rules for every currently configured QK_STRICT_SRC
+# entry (with no missing or stale sources).
 strict_guard_intact() {
     strict_hooks=$(ipt -t filter -S FORWARD 2>/dev/null) || return 1
-    strict_hooked=$(printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" '
+    strict_hooked=$(printf '%s\n' "$strict_hooks" | awk -v c="$STRICT_CHAIN" -v lan="$QK_LAN_IF" '
         $1 == "-A" && $2 == "FORWARD" && $(NF - 1) == "-j" &&
-            ($NF == c || $NF == c "_NEW" || $NF == c "_TMP") { print $NF; exit }
+            ($NF == c || $NF == c "_NEW" || $NF == c "_TMP") {
+            for (i = 3; i < NF - 1; i++) {
+                if ($i == "-i" && $(i + 1) == lan) { print $NF; exit }
+            }
+        }
     ')
     [ -n "$strict_hooked" ] || return 1
     strict_rules=$(ipt -t filter -S "$strict_hooked" 2>/dev/null) || return 1
-    printf '%s\n' "$strict_rules" | awk -v c="$strict_hooked" '
+    printf '%s\n' "$strict_rules" | awk \
+        -v c="$strict_hooked" \
+        -v bypass="$SET_BYPASS" \
+        -v cn="$SET_CN" \
+        -v sources="$QK_STRICT_SRC" '
+        function norm(addr) {
+            return index(addr, "/") ? addr : addr "/32"
+        }
+        BEGIN {
+            n = split(sources, raw, /[[:space:]]+/)
+            want_count = 0
+            for (i = 1; i <= n; i++) {
+                if (raw[i] != "") {
+                    key = norm(raw[i])
+                    if (!(key in want)) {
+                        want[key] = 1
+                        want_count++
+                    }
+                }
+            }
+            if (want_count == 0) exit 1
+        }
         $1 == "-A" && $2 == c {
-            for (i = 3; i < NF; i++) {
-                if ($i == "-j" && $(i + 1) == "REJECT") { found = 1; exit }
+            set_name = ""; set_dir = ""; src = ""; proto = ""; target = ""; reject_with = ""
+            for (i = 3; i <= NF; i++) {
+                if ($i == "--match-set" && i + 2 <= NF) { set_name = $(i + 1); set_dir = $(i + 2); i += 2 }
+                else if ($i == "-s" && i + 1 <= NF) { src = norm($(i + 1)); i++ }
+                else if ($i == "-p" && i + 1 <= NF) { proto = $(i + 1); i++ }
+                else if ($i == "-j" && i + 1 <= NF) { target = $(i + 1); i++ }
+                else if ($i == "--reject-with" && i + 1 <= NF) { reject_with = $(i + 1); i++ }
+            }
+            if (target == "RETURN" && set_dir == "dst") {
+                if (set_name == bypass) has_bypass = 1
+                else if (set_name == cn) has_cn = 1
+            } else if (target == "REJECT" && src != "") {
+                reject_total++
+                if (proto == "tcp" && reject_with == "tcp-reset") {
+                    tcp_reject[src] = 1
+                } else if (proto == "" && reject_with == "icmp-port-unreachable") {
+                    other_reject[src] = 1
+                }
             }
         }
-        END { exit !found }
+        END {
+            if (!has_bypass || !has_cn) exit 1
+            if (reject_total != want_count * 2) exit 1
+            for (key in want) {
+                if (!(key in tcp_reject) || !(key in other_reject)) exit 1
+            }
+            exit 0
+        }
     '
 }
 

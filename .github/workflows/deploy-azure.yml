@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 env:
@@ -162,6 +163,14 @@ jobs:
             if [[ ! "$app_name" =~ ^[a-z][a-z0-9-]+$ ]]; then
               printf 'Expected exactly one relay Container App in %s\n' "$resource_group" >&2
               exit 1
+            fi
+            # Re-verify main HEAD after Container App discovery and immediately before update.
+            if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
+              main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+              if [[ "$main_sha" != "$TARGET_SHA" ]]; then
+                printf 'Stopping rollout of %s immediately before updating %s because main moved to %s\n' "$TARGET_SHA" "$slug" "$main_sha"
+                exit 0
+              fi
             fi
             rev_suffix="${TARGET_SHA:0:8}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             az containerapp update \

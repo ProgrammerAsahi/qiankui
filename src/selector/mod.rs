@@ -165,6 +165,8 @@ pub struct HealthTracker {
     failed_epochs: Vec<u64>,
     jitter_seed: u64,
     identity_failed: bool,
+    overload_only_failures: bool,
+    opened_by_overload: bool,
 }
 
 impl HealthTracker {
@@ -180,6 +182,8 @@ impl HealthTracker {
             failed_epochs: Vec::new(),
             jitter_seed,
             identity_failed: false,
+            overload_only_failures: true,
+            opened_by_overload: false,
         }
     }
 
@@ -194,6 +198,13 @@ impl HealthTracker {
 
     pub fn is_identity_failed(&self) -> bool {
         self.identity_failed
+    }
+
+    /// Whether the breaker opened solely because the authenticated relay reported
+    /// saturation (`RelayOverloaded`). Such a member is still probed for liveness so the
+    /// health monitor does not fail open while traffic is actively being served.
+    pub fn is_overload_open(&self) -> bool {
+        self.state == HealthState::Open && self.opened_by_overload && !self.identity_failed
     }
 
     fn enter(&mut self, state: HealthState, now: Instant) {
@@ -241,6 +252,8 @@ impl HealthTracker {
         self.consecutive_failures = 0;
         self.failed_epochs.clear();
         self.identity_failed = false;
+        self.overload_only_failures = true;
+        self.opened_by_overload = false;
         match self.state {
             HealthState::Healthy => {
                 // A long healthy stretch forgets earlier openings.
@@ -316,11 +329,21 @@ impl HealthTracker {
         if matches!(error, TransportError::TlsIdentityFailed(_)) {
             self.identity_failed = true;
         }
+        let is_overload = matches!(error, TransportError::RelayOverloaded);
+        if self.consecutive_failures == 0 || self.state == HealthState::HalfOpen {
+            self.overload_only_failures = is_overload;
+        } else if !is_overload {
+            self.overload_only_failures = false;
+        }
         self.consecutive_successes = 0;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         match self.state {
             HealthState::HalfOpen => self.open(policy, now),
-            HealthState::Open => {}
+            HealthState::Open => {
+                if !is_overload {
+                    self.opened_by_overload = false;
+                }
+            }
             HealthState::Healthy | HealthState::Suspect => {
                 if self.consecutive_failures >= policy.open_threshold {
                     self.open(policy, now);
@@ -339,6 +362,7 @@ impl HealthTracker {
         let cooldown = self.cooldown(policy).max(policy.min_state_hold);
         self.open_until = now + cooldown;
         self.probes_in_flight = 0;
+        self.opened_by_overload = self.overload_only_failures && !self.identity_failed;
         self.enter(HealthState::Open, now);
     }
 
@@ -708,12 +732,20 @@ impl RelayGroup {
     }
 
     /// Checks end to end that at least one member that new streams may use right now
-    /// answers. Never affects the circuit breakers.
+    /// (or a member whose breaker opened solely from authenticated saturation) answers.
+    /// Never affects the circuit breakers.
     ///
     /// Members are probed in priority order with a staggered start, so an unresponsive
-    /// primary leaves enough time for its backup.
+    /// primary leaves enough time for its backup. Authenticated overload evidence is
+    /// preserved even if another member fails afterwards.
     pub async fn probe(&self, ctx: &OpenContext) -> Result<Duration, TransportError> {
-        let candidates = self.plan(Instant::now());
+        let now = Instant::now();
+        let mut candidates = self.plan(now);
+        for (index, member) in self.members.iter().enumerate() {
+            if !candidates.contains(&index) && member.tracker().is_overload_open() {
+                candidates.push(index);
+            }
+        }
         let stagger = ctx.remaining() / (candidates.len() as u32 + 1);
         let mut attempts = JoinSet::new();
         for (position, index) in candidates.into_iter().enumerate() {
@@ -725,14 +757,22 @@ impl RelayGroup {
             });
         }
         let mut last_error = None;
+        let mut overloaded = None;
         while let Some(finished) = attempts.join_next().await {
             match finished {
                 Ok(Ok(elapsed)) => return Ok(elapsed),
+                Ok(Err(
+                    error @ (TransportError::LocalOverloaded(_) | TransportError::RelayOverloaded),
+                )) => {
+                    overloaded.get_or_insert(error);
+                }
                 Ok(Err(error)) => last_error = Some(error),
                 Err(_) => last_error = Some(TransportError::Cancelled),
             }
         }
-        Err(last_error.unwrap_or_else(|| self.unavailable()))
+        Err(overloaded
+            .or(last_error)
+            .unwrap_or_else(|| self.unavailable()))
     }
 
     fn unavailable(&self) -> TransportError {
@@ -1395,5 +1435,52 @@ mod tests {
         let probe = tracker.try_admit(&p, later).unwrap();
         tracker.record_success(probe, &p, later);
         assert!(tracker.failed_epochs.is_empty());
+    }
+
+    #[test]
+    fn overload_only_open_is_distinguished_from_mixed_and_fault_open() {
+        let p = SelectorPolicy {
+            suspect_threshold: 1,
+            open_threshold: 2,
+            min_state_hold: Duration::ZERO,
+            ..policy()
+        };
+        let now = Instant::now();
+
+        // Pure RelayOverloaded opening sets is_overload_open().
+        let mut pure = HealthTracker::new(1, now);
+        assert!(pure.record_failure(
+            Admission::Normal,
+            &TransportError::RelayOverloaded,
+            None,
+            &p,
+            now
+        ));
+        assert!(!pure.is_overload_open());
+        assert!(pure.record_failure(
+            Admission::Normal,
+            &TransportError::RelayOverloaded,
+            None,
+            &p,
+            now
+        ));
+        assert_eq!(pure.state(), HealthState::Open);
+        assert!(pure.is_overload_open());
+        // A late real connection fault revokes overload-only status.
+        assert!(pure.record_failure(Admission::Normal, &relay_error(), None, &p, now));
+        assert!(!pure.is_overload_open());
+
+        // Mixed overload + real fault opening must NOT be treated as overload-only.
+        let mut mixed = HealthTracker::new(2, now);
+        assert!(mixed.record_failure(
+            Admission::Normal,
+            &TransportError::RelayOverloaded,
+            None,
+            &p,
+            now
+        ));
+        assert!(mixed.record_failure(Admission::Normal, &relay_error(), None, &p, now));
+        assert_eq!(mixed.state(), HealthState::Open);
+        assert!(!mixed.is_overload_open());
     }
 }
