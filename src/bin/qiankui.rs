@@ -344,6 +344,7 @@ struct StatusReporter {
     rules_generation: u64,
     rules_reload_attempts: u64,
     rules_reload_error: Option<&'static str>,
+    rules_digest: Option<String>,
     last_groups: Vec<GroupStatus>,
     last_error: Option<String>,
 }
@@ -371,6 +372,7 @@ impl StatusReporter {
             rules_reload_attempts: self.rules_reload_attempts,
             rules_reload_ok: self.rules_reload_error.is_none(),
             rules_reload_error: self.rules_reload_error.map(str::to_owned),
+            rules_digest: self.rules_digest.clone(),
             health_phase: self.health.as_ref().map(SharedPhase::get),
             groups,
             inbounds: self.inbounds.clone(),
@@ -414,19 +416,19 @@ fn reload_rules(
     config: &ResolvedConfig,
     router: Option<&Router>,
     log: &RingLog,
-) -> Result<(), &'static str> {
+) -> Result<Option<String>, &'static str> {
     let rule_files = config
         .routing
         .as_ref()
         .is_some_and(|routing| routing.has_rule_files());
     let Some(router) = router.filter(|_| rule_files) else {
         log.info("SIGHUP: no rule files to reload");
-        return Ok(());
+        return Ok(None);
     };
-    match config.reload_router(router) {
-        Ok(()) => {
+    match config.reload_router_with_digest(router) {
+        Ok(digest) => {
             log.info(&format!("reloaded {}", describe_table(&router.snapshot())));
-            Ok(())
+            Ok(digest)
         }
         Err(_) => {
             // Parser errors can contain file contents and paths.
@@ -489,10 +491,12 @@ async fn run_proxy(
     let mark = config.outbound_mark();
     socket::check_mark(mark)
         .context("could not set outbound_mark (CAP_NET_ADMIN is required on Linux)")?;
-    let router = config
-        .uses_routing()
-        .then(|| config.build_router())
-        .transpose()?;
+    let (router, initial_rules_digest) = if config.uses_routing() {
+        let (router, digest) = config.build_router_with_digest()?;
+        (Some(router), digest)
+    } else {
+        (None, None)
+    };
     // Bind every listener before serving any, so a bad address fails the whole start.
     let mut listeners = Vec::with_capacity(config.inbounds.len());
     for inbound in &config.inbounds {
@@ -599,6 +603,7 @@ async fn run_proxy(
             rules_generation: 1,
             rules_reload_attempts: 0,
             rules_reload_error: None,
+            rules_digest: initial_rules_digest,
             last_groups: Vec::new(),
             last_error: None,
         }
@@ -714,10 +719,16 @@ async fn run_proxy(
                 let result = reload_rules(&config, router.as_ref(), &log);
                 if let Some(reporter) = &mut reporter {
                     reporter.rules_reload_attempts += 1;
-                    if result.is_ok() {
-                        reporter.rules_generation += 1;
+                    match result {
+                        Ok(digest) => {
+                            reporter.rules_generation += 1;
+                            reporter.rules_digest = digest;
+                            reporter.rules_reload_error = None;
+                        }
+                        Err(error) => {
+                            reporter.rules_reload_error = Some(error);
+                        }
                     }
-                    reporter.rules_reload_error = result.err();
                     reporter.write(true);
                 }
             }

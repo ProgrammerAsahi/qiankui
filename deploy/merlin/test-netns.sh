@@ -590,18 +590,21 @@ test_strict_first_apply() {
         unset relay_ips
     done
 
-    # Astra P1-3: an existing guard covering only one source (or missing its non-TCP reject)
-    # must still be rebuilt before load_sets dies when a new strict source is added or a
-    # rule is missing.
+    # Astra P1-3 + P2-2: an existing guard covering only one source (or missing its non-TCP
+    # reject) must still be rebuilt before load_sets dies when a new strict source is added
+    # or a rule is missing. Probe the listening UDP/3478 responder with positive controls
+    # before each negative assertion.
     strict_src=$STRICT
     expect_success apply
+    check "P2-2: ordinary source reaches UDP/3478 directly before strict applies" direct-udp \
+        "$(ask udp "$OVERSEAS" 3478 "$ORDINARY")"
     strict_src="$STRICT $ORDINARY"
     relay_ips="$RELAY invalid"
     expect_failure apply
     check "P1-3: newly added strict source TCP is refused after failed apply" refused \
         "$(ask tcp "$OVERSEAS" 22 "$ORDINARY")"
-    check "P1-3: newly added strict source UDP is refused after failed apply" refused \
-        "$(ask udp "$OVERSEAS" 1234 "$ORDINARY")"
+    check "P1-3: newly added strict source UDP/3478 is refused after failed apply" refused \
+        "$(ask udp "$OVERSEAS" 3478 "$ORDINARY")"
     check "P1-3: original strict source stays refused" refused \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
     unset relay_ips
@@ -612,10 +615,12 @@ test_strict_first_apply() {
     expect_success apply
     in_router iptables -t filter -D QIANKUI_STRICT -s "$STRICT" \
         -j REJECT --reject-with icmp-port-unreachable || exit 1
+    check "P2-2: removing non-TCP REJECT lets strict reach UDP/3478 directly" direct-udp \
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     relay_ips="$RELAY invalid"
     expect_failure apply
     check "P1-3: partial chain missing UDP REJECT is rebuilt before failing" refused \
-        "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     unset relay_ips
 
     # Prepend a firmware LAN ACCEPT rule ahead of an otherwise complete QIANKUI_STRICT
@@ -624,14 +629,16 @@ test_strict_first_apply() {
     strict_src=$STRICT
     expect_success apply
     in_router iptables -t filter -I FORWARD 1 -i br0 -m comment --comment 'firmware shadow' -j ACCEPT || exit 1
-    check "P1-3: firmware rule ahead of QIANKUI_STRICT shadows strict guard" direct \
+    check "P1-3: firmware rule ahead of QIANKUI_STRICT shadows strict guard (TCP)" direct \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    check "P2-2: firmware rule ahead of QIANKUI_STRICT shadows strict guard (UDP/3478)" direct-udp \
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     relay_ips="$RELAY invalid"
     expect_failure apply
     check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (TCP)" refused \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
-    check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (UDP)" refused \
-        "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
+    check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (UDP/3478)" refused \
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     in_router iptables -t filter -D FORWARD -i br0 -m comment --comment 'firmware shadow' -j ACCEPT || exit 1
     unset relay_ips
 
@@ -908,15 +915,22 @@ CONF
     check "N2: the strict guard survives restart" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
 
     echo "== $mode: N3 real rule reloads =="
-    # Distinct lists let us observe both routing decisions. The kernel always sends the
-    # probe for OVERSEAS to the client while its heartbeat is alive.
-    printf '%s\n' "$DOMESTIC/32" >"$work/domestic.txt"
+    # Distinct lists let us observe both routing decisions. Include duplicate, bare IP,
+    # /32-equivalent, and non-zero host-bit CIDRs to verify exact canonicalized kernel
+    # cardinality (P2-6) against real `ipset save` output.
+    before_digest=$(sed -n 's/^rules_digest = "\([0-9a-f]*\)"$/\1/p' "$work/run/status.toml")
+    printf '%s\n%s/32\n%s/32\n198.18.10.7/24\n198.18.10.0/24\n' \
+        "$DOMESTIC" "$DOMESTIC" "$DOMESTIC" >"$work/domestic.txt"
     printf '%s\n' "$LISTED" "$OVERSEAS/32" >"$work/client-cidrs.txt"
     expect_success reload
+    after_digest=$(sed -n 's/^rules_digest = "\([0-9a-f]*\)"$/\1/p' "$work/run/status.toml")
     check "N3: valid reload advances the client's generation" \
         "$(printf 'rules_generation = 2\nrules_reload_attempts = 1')" "$(rule_counters)"
-    check "N3: valid reload replaces the kernel set" "add qiankui_cn $DOMESTIC" \
-        "$(in_router ipset save qiankui_cn | sed -n '/^add /p' | sed 's|/32$||')"
+    check "N3: valid reload updates rules_digest in status.toml" 1 \
+        "$([ -n "$before_digest" ] && [ -n "$after_digest" ] && [ "$before_digest" != "$after_digest" ] && echo 1 || echo 0)"
+    check "N3: valid reload replaces the kernel set with exact deduplicated canonical entries" \
+        "$(printf 'add qiankui_cn %s\nadd qiankui_cn 198.18.10.0/24' "$DOMESTIC")" \
+        "$(in_router ipset save qiankui_cn | sed -n '/^add /p' | sed 's|/32$||' | LC_ALL=C sort)"
     check "N3: the new client table sends overseas TCP directly" direct "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
 
     old_set=$(in_router ipset save qiankui_cn)

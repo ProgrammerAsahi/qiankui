@@ -76,6 +76,8 @@ pub struct CheckReport {
     probes: Vec<Option<ProbeReport>>,
     /// `None` when the configuration does not route, or when its rules are broken.
     routing: Option<RoutingStats>,
+    /// SHA-256 hex digest of the validated rule files, or `None` when none are configured.
+    rules_digest: Option<String>,
     errors: Vec<String>,
     warnings: Vec<String>,
 }
@@ -88,6 +90,7 @@ pub async fn check(path: &Path, options: &CheckOptions) -> CheckReport {
         endpoints: Vec::new(),
         probes: Vec::new(),
         routing: None,
+        rules_digest: None,
         errors: Vec::new(),
         warnings: Vec::new(),
     };
@@ -207,10 +210,11 @@ impl CheckReport {
             ));
         }
         if config.uses_routing() {
-            match config.build_router() {
-                Ok(router) => {
+            match config.build_router_with_digest() {
+                Ok((router, digest)) => {
                     let table = router.snapshot();
                     self.routing = Some(RoutingStats::new(&table));
+                    self.rules_digest = digest;
                     if let Err(error) = config.check_direct_cidrs(&table) {
                         self.warnings.push(format!(
                             "{error:#}; this is expected only if the list is for another region"
@@ -376,6 +380,9 @@ impl CheckReport {
             None if config.uses_routing() => writeln!(out, "Routing table: invalid"),
             None => writeln!(out, "Routing table: not used"),
         };
+        if let Some(digest) = &self.rules_digest {
+            let _ = writeln!(out, "Rules digest: {digest}");
+        }
     }
 
     /// The same report as one JSON object, followed by a line break.
@@ -442,6 +449,7 @@ impl CheckReport {
                         ("domain_rules", Json::count(stats.domain_rules)),
                         ("source_rules", Json::count(stats.source_rules)),
                         ("approx_bytes", Json::count(stats.approx_bytes)),
+                        ("rules_digest", Json::optional(self.rules_digest.as_ref())),
                     ])
                 }),
             ),
@@ -664,5 +672,34 @@ mod tests {
         assert!(listen.contains("host:port"));
         assert!(relay.contains("must use https"));
         assert!(report.render().ends_with("Result: FAILED (3 problems)\n"));
+    }
+
+    #[tokio::test]
+    async fn check_reports_rules_digest_when_rule_files_exist() {
+        let directory = tempfile::tempdir().unwrap();
+        let cidrs = directory.path().join("direct-cidrs.txt");
+        fs::write(&cidrs, "114.114.114.114/32\n223.5.5.5/32\n").unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                "[[relays]]\nname = \"r\"\nendpoint = \"https://192.0.2.1\"\ntoken = \"{TOKEN}\"\n\
+                 [[groups]]\nname = \"g\"\nmembers = [\"r\"]\n\
+                 [[inbounds]]\nname = \"lan\"\nkind = \"socks5\"\nlisten = \"127.0.0.1:1080\"\ngroup = \"g\"\n\
+                 [routing]\ndirect_cidr_file = \"{}\"\n",
+                cidrs.display()
+            ),
+        )
+        .unwrap();
+        let report = check(&path, &CheckOptions::default()).await;
+        assert!(report.is_ok(), "{:?}", report.errors());
+        let digest = report.rules_digest.as_deref().expect("rules digest");
+        assert_eq!(digest.len(), 64);
+        assert!(report.render().contains(&format!("Rules digest: {digest}")));
+        assert!(
+            report
+                .to_json()
+                .contains(&format!("\"rules_digest\":\"{digest}\""))
+        );
     }
 }

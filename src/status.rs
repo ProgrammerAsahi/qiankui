@@ -217,6 +217,9 @@ pub struct StatusSnapshot {
     pub rules_reload_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_reload_error: Option<String>,
+    /// SHA-256 hex digest of the loaded rule files, or absent when no rule files are used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_digest: Option<String>,
     /// `None` when health monitoring is not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_phase: Option<HealthPhase>,
@@ -419,6 +422,7 @@ mod tests {
             rules_reload_attempts: 0,
             rules_reload_ok: true,
             rules_reload_error: None,
+            rules_digest: None,
             health_phase: Some(HealthPhase::Healthy),
             groups: vec![GroupStatus {
                 name: "default".to_owned(),
@@ -584,11 +588,13 @@ mod tests {
         status.rules_reload_attempts = 3;
         status.rules_reload_ok = false;
         status.rules_reload_error = Some("Rule files failed validation".to_owned());
+        status.rules_digest = Some("a".repeat(64));
         let text = toml::to_string(&status).unwrap();
         assert!(text.contains("rules_generation = 2"));
         assert!(text.contains("rules_reload_attempts = 3"));
         assert!(text.contains("rules_reload_ok = false"));
         assert!(text.contains("rules_reload_error = \"Rule files failed validation\""));
+        assert!(text.contains(&format!("rules_digest = \"{}\"", "a".repeat(64))));
         assert_eq!(toml::from_str::<StatusSnapshot>(&text).unwrap(), status);
 
         let rendered = status.render(1_100);
@@ -614,6 +620,7 @@ mod tests {
         assert_eq!(status.rules_reload_attempts, 0);
         assert!(status.rules_reload_ok);
         assert_eq!(status.rules_reload_error, None);
+        assert_eq!(status.rules_digest, None);
         assert!(!status.render(1_100).contains("Rules generation:"));
     }
 
