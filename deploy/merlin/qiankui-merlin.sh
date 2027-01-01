@@ -100,6 +100,10 @@ PEND_GEN=
 PEND_ATT=
 PEND_NF_TIME=
 PEND_NF_COUNT=
+PEND_PHASE=
+PEND_CN_FP=
+PEND_TARGET_DIGEST=
+PEND_OLD_DIGEST=
 
 say() {
     echo "qiankui: $*"
@@ -198,6 +202,14 @@ dir_owned_by_me() {
     [ "${3:-}" = "$dom_me" ]
 }
 
+file_inode() {
+    fi_info=$(ls -idn "$1" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    set -- $fi_info
+    is_number "${1:-}" || return 1
+    echo "$1"
+}
+
 make_run_dir() {
     [ ! -L "$QK_RUN" ] || die "$QK_RUN must not be a symbolic link"
     if [ ! -e "$QK_RUN" ]; then
@@ -222,9 +234,61 @@ restore_signal_traps() {
 }
 
 unlock() {
+    rm -f "$LOCK.pid.$$"
     [ "$LOCK_HELD" = 1 ] || return 0
-    rm -rf "$LOCK.d"
+    if [ "$(cat "$LOCK.d/pid" 2>/dev/null)" = "$$" ]; then
+        rel_dir=$LOCK.rel.$$
+        rm -rf "$rel_dir"
+        if mv "$LOCK.d" "$rel_dir" 2>/dev/null; then
+            rm -rf "$rel_dir"
+        else
+            rm -rf "$LOCK.d"
+        fi
+    fi
     LOCK_HELD=0
+}
+
+# claim_stale_pid_file <lock_dir> <pid_tmp> <expected_inode> <dead|empty>
+# Serializes stale-lock takeover using atomic link(2) EEXIST per-inode claim slots and
+# atomic rename of pid, avoiding any rm -rf on a shared lock directory path.
+claim_stale_pid_file() {
+    csp_dir=$1
+    csp_tmp=$2
+    csp_ino=$3
+    csp_mode=$4
+    csp_k=0
+    while [ "$csp_k" -lt 64 ]; do
+        csp_slot=$csp_dir/claim.$csp_ino.$csp_k
+        if ln "$csp_tmp" "$csp_slot" 2>/dev/null; then
+            csp_cur_ino=$(file_inode "$csp_dir/pid") || return 1
+            [ "$csp_cur_ino" = "$csp_ino" ] || return 1
+            csp_cur_owner=$(cat "$csp_dir/pid" 2>/dev/null)
+            if [ "$csp_mode" = dead ]; then
+                is_number "$csp_cur_owner" && [ "$csp_cur_owner" -ge 1 ] &&
+                    ! kill -0 "$csp_cur_owner" 2>/dev/null || return 1
+            else
+                if is_number "$csp_cur_owner" && [ "$csp_cur_owner" -ge 1 ]; then
+                    return 1
+                fi
+            fi
+            csp_next=$csp_dir/pid.next.$$
+            rm -f "$csp_next"
+            if ln "$csp_tmp" "$csp_next" 2>/dev/null && mv -f "$csp_next" "$csp_dir/pid"; then
+                return 0
+            fi
+            rm -f "$csp_next"
+            return 1
+        fi
+        [ -f "$csp_slot" ] || return 1
+        csp_claimer=$(cat "$csp_slot" 2>/dev/null)
+        if is_number "$csp_claimer" && [ "$csp_claimer" -ge 1 ] &&
+            ! kill -0 "$csp_claimer" 2>/dev/null; then
+            csp_k=$((csp_k + 1))
+            continue
+        fi
+        return 1
+    done
+    return 1
 }
 
 # Serializes every command that changes something. Background processes must close
@@ -246,41 +310,72 @@ lock_within() {
         done
         return 0
     fi
+    lock_tmp=$LOCK.pid.$$
+    rm -f "$lock_tmp"
+    printf '%s\n' "$$" >"$lock_tmp" || die "cannot write lock pid temp file $lock_tmp"
+    trap unlock EXIT
+    trap 'exit 1' HUP INT TERM
     empty_pid_tries=0
-    until mkdir "$LOCK.d" 2>/dev/null; do
-        [ -d "$LOCK.d" ] || die "cannot create lock $LOCK.d"
+    while :; do
+        if mkdir "$LOCK.d" 2>/dev/null; then
+            if ln "$lock_tmp" "$LOCK.d/pid" 2>/dev/null; then
+                rm -f "$lock_tmp"
+                LOCK_HELD=1
+                return 0
+            fi
+        fi
+        if [ ! -e "$LOCK.d" ]; then
+            continue
+        fi
+        [ -d "$LOCK.d" ] || {
+            rm -f "$lock_tmp"
+            die "cannot create lock $LOCK.d"
+        }
         lock_owner=$(cat "$LOCK.d/pid" 2>/dev/null)
         lock_tries=$((lock_tries + 1))
         if is_number "$lock_owner" && [ "$lock_owner" -ge 1 ]; then
             empty_pid_tries=0
             if ! kill -0 "$lock_owner" 2>/dev/null; then
-                rm -rf "$LOCK.d"
-                continue
+                lock_ino=$(file_inode "$LOCK.d/pid") || lock_ino=
+                if [ -n "$lock_ino" ] &&
+                    claim_stale_pid_file "$LOCK.d" "$lock_tmp" "$lock_ino" dead; then
+                    rm -f "$lock_tmp"
+                    LOCK_HELD=1
+                    return 0
+                fi
             fi
         else
             # Reclaim an empty/malformed PID only after three consecutive 1-second checks,
-            # so a brand-new holder writing its PID is never preempted.
+            # so a brand-new holder linking its PID is never preempted.
             empty_pid_tries=$((empty_pid_tries + 1))
             if [ "$empty_pid_tries" -ge 3 ]; then
                 lock_owner=$(cat "$LOCK.d/pid" 2>/dev/null)
                 if ! is_number "$lock_owner" || [ "$lock_owner" -lt 1 ]; then
-                    rm -rf "$LOCK.d"
-                    empty_pid_tries=0
-                    continue
+                    if [ ! -e "$LOCK.d/pid" ]; then
+                        if ln "$lock_tmp" "$LOCK.d/pid" 2>/dev/null; then
+                            rm -f "$lock_tmp"
+                            LOCK_HELD=1
+                            return 0
+                        fi
+                    else
+                        lock_ino=$(file_inode "$LOCK.d/pid") || lock_ino=
+                        if [ -n "$lock_ino" ] &&
+                            claim_stale_pid_file "$LOCK.d" "$lock_tmp" "$lock_ino" empty; then
+                            rm -f "$lock_tmp"
+                            LOCK_HELD=1
+                            return 0
+                        fi
+                    fi
                 fi
                 empty_pid_tries=0
             fi
         fi
-        [ "$lock_tries" -lt "$1" ] || return 1
+        if [ "$lock_tries" -ge "$1" ]; then
+            rm -f "$lock_tmp"
+            return 1
+        fi
         sleep 1
     done
-    if ! printf '%s\n' "$$" >"$LOCK.d/pid"; then
-        rm -rf "$LOCK.d"
-        die "cannot write lock pid in $LOCK.d"
-    fi
-    LOCK_HELD=1
-    trap unlock EXIT
-    trap 'exit 1' HUP INT TERM
 }
 
 # ----- Firewall -----
@@ -398,6 +493,37 @@ count_networks() {
     echo $((count_val))
 }
 
+stream_fingerprint() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{ print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{ print $1 }'
+    else
+        cksum | awk '{ print $1 ":" $2 }'
+    fi
+}
+
+# Prints a deterministic fingerprint of the canonical sorted IPv4 CIDR set in <file>.
+cn_fingerprint() {
+    [ -r "$1" ] || return 1
+    cf_rc_file=$QK_RUN/cn-fp.$$.rc
+    rm -f "$cf_rc_file"
+    cf_val=$(
+        (
+            rc=0
+            read_networks "$1" || rc=$?
+            printf '%d\n' "$rc" >"$cf_rc_file"
+        ) | LC_ALL=C sort | stream_fingerprint
+    ) || {
+        rm -f "$cf_rc_file"
+        return 1
+    }
+    cf_rc=$(cat "$cf_rc_file" 2>/dev/null)
+    rm -f "$cf_rc_file"
+    [ "$cf_rc" = 0 ] && [ -n "$cf_val" ] || return 1
+    echo "$cf_val"
+}
+
 # replace_set <name> <file with canonical networks> <expected count> [snapshot_name]
 # Swaps in a complete new set, or changes nothing.
 # Returns 0 on success; 1 on pre-swap failure; 2 if snapshot rename failed and rollback
@@ -504,7 +630,8 @@ load_domestic_set() {
 }
 
 own_addresses() {
-    ip -4 -o addr show "$@" 2>/dev/null |
+    oa_raw=$(ip -4 -o addr show "$@" 2>/dev/null) || return 1
+    printf '%s\n' "$oa_raw" |
         awk '{ for (i = 1; i < NF; i++) if ($i == "inet") { sub(/\/.*/, "", $(i + 1)); print $(i + 1) } }'
 }
 
@@ -526,7 +653,8 @@ read_relay_ips() {
 }
 
 lan_networks() {
-    ip -4 -o addr show dev "$QK_LAN_IF" 2>/dev/null |
+    ln_raw=$(ip -4 -o addr show dev "$QK_LAN_IF" 2>/dev/null) || return 1
+    printf '%s\n' "$ln_raw" |
         awk '{ for (i = 1; i < NF; i++) if ($i == "inet" && $(i + 1) !~ /\/0+$/) print $(i + 1) }'
 }
 
@@ -534,25 +662,34 @@ lan_networks() {
 load_bypass_set() {
     bypass_list=$QK_RUN/bypass.$$
     rm -f "$bypass_list" "$bypass_list.raw"
-    # Check each append individually so a full /tmp cannot silently truncate the raw list.
-    # shellcheck disable=SC2086
-    if ! printf '%s\n' $RESERVED_NETS $1 >"$bypass_list.raw" ||
-        ! lan_networks >>"$bypass_list.raw" ||
-        ! own_addresses >>"$bypass_list.raw"; then
+    # Collect interface addresses first so any `ip` failure aborts immediately instead of
+    # being masked by a downstream pipe, then verify the raw file byte length before parsing.
+    bypass_lan=$(lan_networks) || return 1
+    bypass_own=$(own_addresses) || return 1
+    bypass_raw_content=$(
+        # shellcheck disable=SC2086
+        printf '%s\n' $RESERVED_NETS $1
+        [ -z "$bypass_lan" ] || printf '%s\n' "$bypass_lan"
+        [ -z "$bypass_own" ] || printf '%s\n' "$bypass_own"
+        if [ "${2:-}" != fallback ] && [ -n "$QK_BYPASS_NETS" ]; then
+            # shellcheck disable=SC2086
+            printf '%s\n' $QK_BYPASS_NETS
+        fi
+    ) || return 1
+    bypass_raw_expected=$(($(printf '%s\n' "$bypass_raw_content" | wc -c)))
+    if ! printf '%s\n' "$bypass_raw_content" >"$bypass_list.raw"; then
         rm -f "$bypass_list" "$bypass_list.raw"
         return 1
     fi
-    if [ "${2:-}" != fallback ] && [ -n "$QK_BYPASS_NETS" ]; then
-        # shellcheck disable=SC2086
-        if ! printf '%s\n' $QK_BYPASS_NETS >>"$bypass_list.raw"; then
-            rm -f "$bypass_list" "$bypass_list.raw"
-            return 1
-        fi
+    bypass_raw_written=$(($(wc -c <"$bypass_list.raw" 2>/dev/null || echo 0)))
+    if [ "$bypass_raw_written" -ne "$bypass_raw_expected" ]; then
+        rm -f "$bypass_list" "$bypass_list.raw"
+        return 1
     fi
     if read_networks "$bypass_list.raw" >"$bypass_list" &&
         bypass_expected=$(count_networks "$bypass_list.raw") &&
-        bypass_lines=$(wc -l <"$bypass_list" 2>/dev/null) &&
-        is_number "$bypass_lines" && [ "$bypass_lines" -eq "$bypass_expected" ] &&
+        bypass_lines=$(($(wc -l <"$bypass_list" 2>/dev/null || echo 0))) &&
+        [ "$bypass_lines" -eq "$bypass_expected" ] &&
         replace_set "$SET_BYPASS" "$bypass_list" "$bypass_expected"; then
         rm -f "$bypass_list" "$bypass_list.raw"
         return 0
@@ -616,7 +753,8 @@ intercept_tcp() {
 add_dns_rules() {
     new_chain nat QIANKUI_DNS || return 1
     # Devices usually ask the router itself, whose address is in the bypass set.
-    for address in $(own_addresses dev "$QK_LAN_IF"); do
+    dns_own=$(own_addresses dev "$QK_LAN_IF") || return 1
+    for address in $dns_own; do
         for protocol in udp tcp; do
             ipt -t nat -A QIANKUI_DNS -d "$address" -p "$protocol" --dport 53 \
                 -j REDIRECT --to-ports "$QK_DNS_PORT" || return 1
@@ -941,6 +1079,7 @@ cmd_apply() {
         say "warning: QK_RELAY_IPS is empty; LAN devices cannot reach the relay directly" >&2
     reconcile_pending_reload watchdog
     apply_skip_cn=0
+    apply_clear_stale_rejected=0
     if [ "$RELOAD_STILL_PENDING" = 1 ] && set_exists "$SET_CN"; then
         apply_skip_cn=1
         say "warning: rule reload reconciliation is pending; keeping current $SET_CN" >&2
@@ -948,7 +1087,7 @@ cmd_apply() {
         apply_skip_cn=1
         say "warning: client pid $REJ_PID rejected the on-disk rules (generation $REJ_GEN); keeping current $SET_CN" >&2
     elif [ -f "$RELOAD_REJECTED_FILE" ]; then
-        rm -f "$RELOAD_REJECTED_FILE"
+        apply_clear_stale_rejected=1
     fi
     STRICT_GUARD_RESTORED=0
     if [ -n "$QK_STRICT_SRC" ]; then
@@ -956,6 +1095,9 @@ cmd_apply() {
             die "could not install the rules for QK_STRICT_SRC; interception was not changed"
     fi
     load_sets "$apply_skip_cn"
+    if [ "$apply_clear_stale_rejected" = 1 ] && [ "$apply_skip_cn" = 0 ]; then
+        rm -f "$RELOAD_REJECTED_FILE"
+    fi
     if [ -n "$QK_STRICT_SRC" ]; then
         if [ "$STRICT_GUARD_RESTORED" != 1 ]; then
             apply_strict_rules ||
@@ -1103,6 +1245,35 @@ write_state() {
     echo "$2" >"$1.tmp" && mv "$1.tmp" "$1" && sync
 }
 
+# Restores <backup> onto <target> atomically without consuming <backup>, so recovery can
+# be re-run idempotently after any crash and handles same-inode hard links on GNU mv.
+restore_backup_idempotent() {
+    rbi_backup=$1
+    rbi_target=$2
+    rbi_tmp=$2.restore.$$
+    [ -f "$rbi_backup" ] || return 1
+    if [ -f "$rbi_target" ]; then
+        rbi_bi=$(file_inode "$rbi_backup") || rbi_bi=
+        rbi_ti=$(file_inode "$rbi_target") || rbi_ti=
+        if [ -n "$rbi_bi" ] && [ "$rbi_bi" = "$rbi_ti" ]; then
+            return 0
+        fi
+    fi
+    rm -f "$rbi_tmp"
+    if ! ln -f "$rbi_backup" "$rbi_tmp" 2>/dev/null; then
+        { cat "$rbi_backup" >"$rbi_tmp" && chmod 644 "$rbi_tmp" && sync; } || {
+            rm -f "$rbi_tmp"
+            return 1
+        }
+    fi
+    if ! mv -f "$rbi_tmp" "$rbi_target"; then
+        rm -f "$rbi_tmp"
+        return 1
+    fi
+    sync
+    return 0
+}
+
 # Recovers an interrupted paired rule commit left by update-rules.sh in <rules_dir>.
 # Only reverts direct-domains.txt when the staged CIDRs file still exists (meaning the
 # second mv never happened); if restore fails, preserves backup and marker and returns 1.
@@ -1142,7 +1313,7 @@ recover_interrupted_rules_pair() {
     fi
     if [ -e "$rp_dir/$rp_cid" ]; then
         if [ "$rp_state" = existed ]; then
-            if [ ! -f "$rp_backup" ] || ! mv -f "$rp_backup" "$rp_dir/direct-domains.txt"; then
+            if ! restore_backup_idempotent "$rp_backup" "$rp_dir/direct-domains.txt"; then
                 say "warning: could not restore $rp_dir/direct-domains.txt from interrupted update" >&2
                 return 1
             fi
@@ -1151,8 +1322,10 @@ recover_interrupted_rules_pair() {
                 say "warning: could not remove partial $rp_dir/direct-domains.txt from interrupted update" >&2
                 return 1
             fi
+            sync
         fi
-        rm -f "$rp_dir/$rp_dom" "$rp_dir/$rp_cid" "$rp_backup" "$rp_marker"
+        rm -f "$rp_dir/$rp_cid" "$rp_dir/$rp_dom"
+        rm -f "$rp_backup" "$rp_marker"
         sync
         say "recovered interrupted rule update in $rp_dir"
     else
@@ -1180,10 +1353,13 @@ start_daemon() {
     if daemon_running; then
         say "started slot $slot"
         if [ -f "$RELOAD_REJECTED_FILE" ]; then
-            rm -f "$RELOAD_REJECTED_FILE"
-            if command -v ipset >/dev/null 2>&1 && set_exists "$SET_CN"; then
-                load_domestic_set
+            if ! command -v ipset >/dev/null 2>&1 || ! set_exists "$SET_CN"; then
+                rm -f "$RELOAD_REJECTED_FILE"
+            elif load_domestic_set reload-retry-helper; then
                 flush_flow_cache
+                rm -f "$RELOAD_REJECTED_FILE"
+            else
+                say "warning: could not resync $SET_CN after start ($LOAD_DOMESTIC_ERR); keeping $RELOAD_REJECTED_FILE" >&2
             fi
         fi
         return 0
@@ -1243,17 +1419,24 @@ cmd_start() {
     start_daemon
 }
 
-# Read the reload fields and latest no-file acknowledgement from one atomic snapshot
-# for the running process. No-file acknowledgements leave the generation unchanged.
+# Read the reload fields, latest no-file acknowledgement, and rules digest from one
+# atomic snapshot for the running process. No-file acknowledgements leave the generation
+# unchanged; legacy snapshots without rules_digest print "-".
 reload_status() {
     [ -r "$STATUS_FILE" ] || return 1
     awk -v pid="$1" '
+        BEGIN { digest = "-" }
         /^\[/ { section = $0 }
         !section && $1 == "pid" && $2 == "=" { snapshot_pid = $3 }
         !section && $1 == "running" && $2 == "=" { running = $3 }
         !section && $1 == "rules_generation" && $2 == "=" { generation = $3 }
         !section && $1 == "rules_reload_attempts" && $2 == "=" { attempts = $3 }
         !section && $1 == "rules_reload_ok" && $2 == "=" { ok = $3 }
+        !section && $1 == "rules_digest" && $2 == "=" {
+            d = $3
+            gsub(/^"|"$/, "", d)
+            if (d ~ /^[0-9a-f]+$/ && length(d) == 64) digest = d
+        }
         section == "[[recent_events]]" && $1 == "at_unix" && $2 == "=" { event_time = $3 }
         section == "[[recent_events]]" && $0 == "message = \"SIGHUP: no rule files to reload\"" {
             if (event_time != no_files_time) no_files_count = 0
@@ -1264,12 +1447,44 @@ reload_status() {
             if (snapshot_pid != pid || running != "true" ||
                 generation !~ /^[1-9][0-9]*$/ || attempts !~ /^[0-9]+$/ ||
                 (ok != "true" && ok != "false")) exit 1
-            printf "%s %s %s %.0f %d\n", generation, attempts, ok, no_files_time, no_files_count
+            printf "%s %s %s %.0f %d %s\n", generation, attempts, ok, no_files_time, no_files_count, digest
         }' "$STATUS_FILE"
 }
 
 supports_offline_check() {
     "$1" --help 2>/dev/null | grep -q '^[[:space:]]*check[[:space:]]'
+}
+
+extract_check_digest() {
+    awk '
+        /^Rules digest: [0-9a-f]+$/ && length($3) == 64 { print $3; found = 1; exit 0 }
+        END { if (!found) print "-" }
+    '
+}
+
+probe_disk_rules_digest() {
+    if [ -n "${1:-}" ] && [ -x "$1" ] && supports_offline_check "$1"; then
+        pdrd_out=$("$1" --config "$QK_CONFIG" check 2>/dev/null) || return 1
+        printf '%s\n' "$pdrd_out" | extract_check_digest
+        return 0
+    fi
+    echo "-"
+    return 0
+}
+
+is_valid_digest_token() {
+    [ "$1" = "-" ] && return 0
+    [ "${#1}" -eq 64 ] || return 1
+    case $1 in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+}
+
+is_valid_fp_token() {
+    [ -n "$1" ] || return 1
+    case $1 in
+        *[!0-9a-fA-F:]*) return 1 ;;
+    esac
 }
 
 write_run_state() {
@@ -1293,7 +1508,7 @@ reload_rejected_check() {
         return
     fi
     if cur_rej_status=$(reload_status "$REJ_PID"); then
-        read -r cur_rej_gen _ _ _ _ <<EOF
+        read -r cur_rej_gen _ _ _ _ _ <<EOF
 $cur_rej_status
 EOF
         if [ "$cur_rej_gen" -gt "$REJ_GEN" ]; then
@@ -1311,24 +1526,33 @@ commit_reload_pending() {
     rm -f "$RELOAD_PENDING_FILE" "$RELOAD_REJECTED_FILE"
 }
 
-# rollback_reload_pending <client_pid> <generation>
-# Shielded from HUP/INT/TERM so a signal between swap and cleanup cannot leave an
-# inverted snapshot in qiankui_cn_old. Writes reload-rejected BEFORE removing pending.
+# rollback_reload_pending <client_pid> <generation> [latch|no-latch]
+# Shielded from HUP/INT/TERM. Persists reload-rejected BEFORE swapping or removing
+# recovery state so a full /tmp cannot leave an unprotected rollback for a later apply.
 rollback_reload_pending() {
     rb_pid=$1
     rb_gen=$2
+    rb_latch=${3:-latch}
     command -v ipset >/dev/null 2>&1 || return 1
     set_exists "$SET_CN_OLD" && set_exists "$SET_CN" || return 1
     trap '' HUP INT TERM
+    if [ "$rb_latch" != no-latch ]; then
+        if ! write_run_state "$RELOAD_REJECTED_FILE" "$rb_pid $rb_gen"; then
+            restore_signal_traps
+            say "warning: could not write $RELOAD_REJECTED_FILE; preserving $SET_CN_OLD for reconciliation" >&2
+            return 1
+        fi
+    fi
     if ! ipset swap "$SET_CN_OLD" "$SET_CN"; then
         restore_signal_traps
         return 1
     fi
     flush_flow_cache
     ipset destroy "$SET_CN_OLD" 2>/dev/null || true
-    write_run_state "$RELOAD_REJECTED_FILE" "$rb_pid $rb_gen" ||
-        say "warning: could not write $RELOAD_REJECTED_FILE" >&2
     rm -f "$RELOAD_PENDING_FILE"
+    if [ "$rb_latch" = no-latch ]; then
+        rm -f "$RELOAD_REJECTED_FILE"
+    fi
     restore_signal_traps
     return 0
 }
@@ -1370,14 +1594,26 @@ classify_reload_reply() {
 reconcile_pending_reload() {
     RELOAD_STILL_PENDING=0
     PEND_PID='' PEND_GEN='' PEND_ATT='' PEND_NF_TIME='' PEND_NF_COUNT=''
+    PEND_PHASE='' PEND_CN_FP='' PEND_TARGET_DIGEST='' PEND_OLD_DIGEST=''
     [ -f "$RELOAD_PENDING_FILE" ] || return 0
     if [ "$1" = cleanup ]; then
         commit_reload_pending
         return 0
     fi
-    read -r PEND_PID PEND_GEN PEND_ATT PEND_NF_TIME PEND_NF_COUNT <"$RELOAD_PENDING_FILE" 2>/dev/null || true
-    if ! is_number "$PEND_PID" || ! is_number "$PEND_GEN" || ! is_number "$PEND_ATT" ||
-        ! is_number "$PEND_NF_TIME" || ! is_number "$PEND_NF_COUNT"; then
+    pend_extra=''
+    read -r PEND_PID PEND_GEN PEND_ATT PEND_NF_TIME PEND_NF_COUNT PEND_PHASE \
+        PEND_CN_FP PEND_TARGET_DIGEST PEND_OLD_DIGEST pend_extra \
+        <"$RELOAD_PENDING_FILE" 2>/dev/null || true
+    pend_valid=1
+    is_number "$PEND_PID" && is_number "$PEND_GEN" && is_number "$PEND_ATT" &&
+        is_number "$PEND_NF_TIME" && is_number "$PEND_NF_COUNT" || pend_valid=0
+    case $PEND_PHASE in
+        need-rollback | await-reply) ;;
+        *) pend_valid=0 ;;
+    esac
+    is_valid_fp_token "$PEND_CN_FP" && is_valid_digest_token "$PEND_TARGET_DIGEST" &&
+        is_valid_digest_token "$PEND_OLD_DIGEST" && [ -z "$pend_extra" ] || pend_valid=0
+    if [ "$pend_valid" != 1 ]; then
         rm -f "$RELOAD_PENDING_FILE"
         say "warning: removed malformed $RELOAD_PENDING_FILE" >&2
         return 0
@@ -1400,16 +1636,103 @@ reconcile_pending_reload() {
             return 0
         fi
     fi
-    if ! daemon_running || [ "$running_pid" != "$PEND_PID" ]; then
+    if ! daemon_running; then
         commit_reload_pending
-        say "reconciled pending reload after client exit or restart; kept updated kernel set"
+        say "reconciled pending reload after client exit; kept updated kernel set"
         return 0
     fi
+    rec_slot=$(current_slot) || rec_slot=
+    rec_client=
+    [ -z "$rec_slot" ] || rec_client=$QK_DIR/slot-$rec_slot/qiankui
+    if [ "$running_pid" != "$PEND_PID" ]; then
+        new_after=$(reload_status "$running_pid") || {
+            RELOAD_STILL_PENDING=1
+            return 0
+        }
+        read -r new_gen _ _ _ _ new_digest <<EOF
+$new_after
+EOF
+        if [ "$PEND_TARGET_DIGEST" != "-" ] && [ "$new_digest" != "-" ]; then
+            if [ "$new_digest" = "$PEND_TARGET_DIGEST" ]; then
+                commit_reload_pending
+                say "reconciled pending reload after client restart (pid $running_pid loaded matching rules)"
+                return 0
+            fi
+            if [ "$new_digest" = "$PEND_OLD_DIGEST" ]; then
+                disk_digest=$(probe_disk_rules_digest "$rec_client") || disk_digest=
+                rb_mode=latch
+                [ "$disk_digest" != "$new_digest" ] || rb_mode=no-latch
+                if rollback_reload_pending "$running_pid" "$new_gen" "$rb_mode"; then
+                    say "reconciled pending reload after client restart (pid $running_pid loaded previous rules); restored previous kernel set"
+                    return 0
+                fi
+                say "warning: rollback after client restart failed; preserving $SET_CN_OLD for next retry" >&2
+                RELOAD_STILL_PENDING=1
+                return 0
+            fi
+            disk_digest=$(probe_disk_rules_digest "$rec_client") || disk_digest=
+            if [ "$disk_digest" = "$new_digest" ]; then
+                if load_domestic_set reload-retry-helper; then
+                    flush_flow_cache
+                    commit_reload_pending
+                    say "reconciled pending reload after client restart (pid $running_pid); resynced kernel set to current rules"
+                    return 0
+                fi
+                say "warning: could not resync kernel set after client restart ($LOAD_DOMESTIC_ERR); keeping reload pending" >&2
+                RELOAD_STILL_PENDING=1
+                return 0
+            fi
+            say "warning: restarted client pid $running_pid loaded rules digest $new_digest matching neither pending nor on-disk rules; keeping reload pending" >&2
+            RELOAD_STILL_PENDING=1
+            return 0
+        fi
+        # Legacy client without rules_digest: verify on-disk CIDR fingerprint matches what
+        # is in qiankui_cn, or resync qiankui_cn from disk before committing.
+        cur_cn_fp=$(cn_fingerprint "$QK_CN_FILE") || cur_cn_fp=
+        if [ -n "$cur_cn_fp" ] && [ "$cur_cn_fp" = "$PEND_CN_FP" ]; then
+            commit_reload_pending
+            say "reconciled pending reload after client restart; kept updated kernel set"
+            return 0
+        fi
+        if load_domestic_set reload-retry-helper; then
+            flush_flow_cache
+            commit_reload_pending
+            say "reconciled pending reload after client restart; resynced kernel set to on-disk rules"
+            return 0
+        fi
+        say "warning: could not resync kernel set after client restart ($LOAD_DOMESTIC_ERR); keeping reload pending" >&2
+        RELOAD_STILL_PENDING=1
+        return 0
+    fi
+
+    # Same live PID. If SIGHUP was never delivered (rename+swap-back failed or kill -HUP
+    # failed), roll back directly instead of waiting indefinitely for a reply.
+    if [ "$PEND_PHASE" = need-rollback ]; then
+        if rec_after=$(reload_status "$PEND_PID"); then
+            read -r rec_gen _ _ _ _ rec_digest <<EOF
+$rec_after
+EOF
+            if [ "$rec_gen" -gt "$PEND_GEN" ] &&
+                { [ "$PEND_TARGET_DIGEST" = "-" ] || [ "$rec_digest" = "$PEND_TARGET_DIGEST" ]; }; then
+                commit_reload_pending
+                say "reconciled pending reload (rules generation $rec_gen)"
+                return 0
+            fi
+        fi
+        if rollback_reload_pending "$PEND_PID" "$PEND_GEN"; then
+            say "reconciled undelivered rule reload; restored previous kernel set"
+        else
+            say "warning: undelivered reload rollback failed; preserving $SET_CN_OLD for next retry" >&2
+            RELOAD_STILL_PENDING=1
+        fi
+        return 0
+    fi
+
     rec_after=$(reload_status "$PEND_PID") || {
         RELOAD_STILL_PENDING=1
         return 0
     }
-    read -r rec_gen rec_att _ rec_nf_time rec_nf_count <<EOF
+    read -r rec_gen rec_att _ rec_nf_time rec_nf_count rec_digest <<EOF
 $rec_after
 EOF
     rec_state=$(classify_reload_reply \
@@ -1417,6 +1740,28 @@ EOF
         "$rec_gen" "$rec_att" "$rec_nf_time" "$rec_nf_count")
     case $rec_state in
         confirmed)
+            if [ "$PEND_TARGET_DIGEST" != "-" ] && [ "$rec_digest" != "-" ] &&
+                [ "$rec_digest" != "$PEND_TARGET_DIGEST" ]; then
+                if [ "$rec_digest" = "$PEND_OLD_DIGEST" ]; then
+                    if rollback_reload_pending "$PEND_PID" "$rec_gen"; then
+                        say "reconciled late rule reload that kept previous rules; restored previous kernel set"
+                    else
+                        say "warning: late reload rollback failed; preserving $SET_CN_OLD for next retry" >&2
+                        RELOAD_STILL_PENDING=1
+                    fi
+                    return 0
+                fi
+                disk_digest=$(probe_disk_rules_digest "$rec_client") || disk_digest=
+                if [ "$disk_digest" = "$rec_digest" ] && load_domestic_set reload-retry-helper; then
+                    flush_flow_cache
+                    commit_reload_pending
+                    say "reconciled late rule reload (resynced kernel set to rules generation $rec_gen)"
+                    return 0
+                fi
+                say "warning: client rules generation $rec_gen loaded digest $rec_digest instead of pending $PEND_TARGET_DIGEST; keeping reload pending" >&2
+                RELOAD_STILL_PENDING=1
+                return 0
+            fi
             commit_reload_pending
             say "reconciled late rule reload (rules generation $rec_gen)"
             ;;
@@ -1444,23 +1789,37 @@ cmd_reload() {
         die "could not recover interrupted rule update; the kernel set was left unchanged"
     reconcile_pending_reload reload
     if ! daemon_running; then
-        rm -f "$RELOAD_REJECTED_FILE"
         load_domestic_set required
         flush_flow_cache
+        rm -f "$RELOAD_REJECTED_FILE"
         return 0
     fi
     reload_pid=$running_pid
     slot=$(current_slot) || die "could not find the installed client for reload"
     client=$QK_DIR/slot-$slot/qiankui
     # Older binaries may not offer an offline check.
+    target_digest=-
     if supports_offline_check "$client"; then
-        "$client" --config "$QK_CONFIG" check >/dev/null 2>&1 ||
+        if ! check_out=$("$client" --config "$QK_CONFIG" check 2>&1); then
             die "client pre-check failed; run \"$0 check\" for details. The kernel set was left unchanged"
+        fi
+        target_digest=$(printf '%s\n' "$check_out" | extract_check_digest)
     fi
+    cur_cn_fp=$(cn_fingerprint "$QK_CN_FILE") ||
+        die "$QK_CN_FILE is missing or invalid; client rules were not reloaded"
     was_retry=0
     if [ "$RELOAD_STILL_PENDING" = 1 ]; then
         if ! set_exists "$SET_CN_OLD"; then
             die "previous kernel snapshot is locked in ${SET_CN}_new; refusing to overwrite it"
+        fi
+        if [ "$PEND_PID" != "$reload_pid" ]; then
+            die "previous rule reload for pid $PEND_PID could not be reconciled against running pid $reload_pid; previous kernel snapshot remains preserved"
+        fi
+        if [ "$PEND_PHASE" = need-rollback ]; then
+            die "previous rule reload requires rollback before loading new rules; previous kernel snapshot remains preserved"
+        fi
+        if [ "$cur_cn_fp" != "$PEND_CN_FP" ] || [ "$target_digest" != "$PEND_TARGET_DIGEST" ]; then
+            die "a previous rule reload is still pending for different rules; wait for client reconciliation before loading new rules"
         fi
         was_retry=1
         previous_generation=$PEND_GEN
@@ -1470,23 +1829,20 @@ cmd_reload() {
     else
         before=$(reload_status "$reload_pid") ||
             die "the running client has no usable rule reload status at $STATUS_FILE; the kernel set was left unchanged"
-        read -r previous_generation previous_attempts _ previous_no_files_time previous_no_files_count <<EOF
+        read -r previous_generation previous_attempts _ previous_no_files_time previous_no_files_count previous_digest <<EOF
 $before
 EOF
+        # Persist need-rollback BEFORE swapping so rename+swap-back or HUP failures are
+        # immediately recoverable by watchdog even if /tmp fills up afterward.
         write_run_state "$RELOAD_PENDING_FILE" \
-            "$reload_pid $previous_generation $previous_attempts $previous_no_files_time $previous_no_files_count" ||
+            "$reload_pid $previous_generation $previous_attempts $previous_no_files_time $previous_no_files_count need-rollback $cur_cn_fp $target_digest $previous_digest" ||
             die "cannot write $RELOAD_PENDING_FILE; the kernel set was left unchanged"
     fi
 
     # Shield swap -> rename -> flush -> SIGHUP from HUP/INT/TERM so the kernel and pending
     # state cannot be torn apart before the signal is sent.
     trap '' HUP INT TERM
-    if [ "$was_retry" = 1 ]; then
-        if ! load_domestic_set reload-retry-helper; then
-            restore_signal_traps
-            die "$LOAD_DOMESTIC_ERR; previous kernel snapshot remains preserved"
-        fi
-    else
+    if [ "$was_retry" = 0 ]; then
         if ! load_domestic_set reload-staged; then
             load_rc=$LOAD_DOMESTIC_RC
             if [ "$load_rc" -ne 3 ]; then
@@ -1513,12 +1869,24 @@ EOF
             sig_state=gone
         fi
     fi
+    if [ "$sig_state" = ok ] && [ "$was_retry" = 0 ]; then
+        write_run_state "$RELOAD_PENDING_FILE" \
+            "$reload_pid $previous_generation $previous_attempts $previous_no_files_time $previous_no_files_count await-reply $cur_cn_fp $target_digest $previous_digest" ||
+            say "warning: could not advance $RELOAD_PENDING_FILE to await-reply" >&2
+    fi
     restore_signal_traps
 
     if [ "$sig_state" = gone ]; then
-        commit_reload_pending
-        die "client exited or restarted during reload; kept the updated kernel set so the next start loads the same list"
+        if ! daemon_running; then
+            commit_reload_pending
+            die "client exited during reload; kept the updated kernel set so the next start loads the same list"
+        fi
+        reconcile_pending_reload reload
+        die "client restarted during reload (pid $reload_pid -> $running_pid); reconciled against new process"
     elif [ "$sig_state" = failed-alive ]; then
+        if [ "$was_retry" = 1 ]; then
+            die "could not signal the running client during retry reload; $SET_CN_OLD preserved for reconciliation"
+        fi
         if rollback_reload_pending "$reload_pid" "$previous_generation"; then
             die "could not signal the running client; the kernel set was restored"
         fi
@@ -1529,7 +1897,7 @@ EOF
     for delay in 0 1 1 1 1 1; do
         [ "$delay" -eq 0 ] || sleep "$delay"
         after=$(reload_status "$reload_pid") || continue
-        read -r generation attempts _ no_files_time no_files_count <<EOF
+        read -r generation attempts _ no_files_time no_files_count after_digest <<EOF
 $after
 EOF
         reply=$(classify_reload_reply \
@@ -1542,6 +1910,10 @@ EOF
                 return 0
                 ;;
             confirmed)
+                if [ "$target_digest" != "-" ] && [ "$after_digest" != "-" ] &&
+                    [ "$after_digest" != "$target_digest" ]; then
+                    continue
+                fi
                 commit_reload_pending
                 say "lists reloaded (rules generation $generation)"
                 return 0

@@ -915,15 +915,22 @@ CONF
     check "N2: the strict guard survives restart" refused "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
 
     echo "== $mode: N3 real rule reloads =="
-    # Distinct lists let us observe both routing decisions. The kernel always sends the
-    # probe for OVERSEAS to the client while its heartbeat is alive.
-    printf '%s\n' "$DOMESTIC/32" >"$work/domestic.txt"
+    # Distinct lists let us observe both routing decisions. Include duplicate, bare IP,
+    # /32-equivalent, and non-zero host-bit CIDRs to verify exact canonicalized kernel
+    # cardinality (P2-6) against real `ipset save` output.
+    before_digest=$(sed -n 's/^rules_digest = "\([0-9a-f]*\)"$/\1/p' "$work/run/status.toml")
+    printf '%s\n%s/32\n%s/32\n198.18.10.7/24\n198.18.10.0/24\n' \
+        "$DOMESTIC" "$DOMESTIC" "$DOMESTIC" >"$work/domestic.txt"
     printf '%s\n' "$LISTED" "$OVERSEAS/32" >"$work/client-cidrs.txt"
     expect_success reload
+    after_digest=$(sed -n 's/^rules_digest = "\([0-9a-f]*\)"$/\1/p' "$work/run/status.toml")
     check "N3: valid reload advances the client's generation" \
         "$(printf 'rules_generation = 2\nrules_reload_attempts = 1')" "$(rule_counters)"
-    check "N3: valid reload replaces the kernel set" "add qiankui_cn $DOMESTIC" \
-        "$(in_router ipset save qiankui_cn | sed -n '/^add /p' | sed 's|/32$||')"
+    check "N3: valid reload updates rules_digest in status.toml" 1 \
+        "$([ -n "$before_digest" ] && [ -n "$after_digest" ] && [ "$before_digest" != "$after_digest" ] && echo 1 || echo 0)"
+    check "N3: valid reload replaces the kernel set with exact deduplicated canonical entries" \
+        "$(printf 'add qiankui_cn %s\nadd qiankui_cn 198.18.10.0/24' "$DOMESTIC")" \
+        "$(in_router ipset save qiankui_cn | sed -n '/^add /p' | sed 's|/32$||' | LC_ALL=C sort)"
     check "N3: the new client table sends overseas TCP directly" direct "$(ask tcp "$OVERSEAS" 80 "$STRICT")"
 
     old_set=$(in_router ipset save qiankui_cn)

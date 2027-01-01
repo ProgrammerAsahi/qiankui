@@ -334,14 +334,33 @@ def socks5_connect(proxy_port: int, target_host: str, target_port: int, timeout:
     return sock
 
 
-def recv_exact(sock: socket.socket, n: int) -> bytes:
+def recv_exact(sock: socket.socket, n: int, *, deadline: float | None = None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"deadline exceeded after {len(buf)}/{n} bytes")
+            sock.settimeout(min(1.0, remaining))
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise EOFError(f"EOF after {len(buf)}/{n} bytes")
         buf.extend(chunk)
     return bytes(buf)
+
+
+def sendall_until(sock: socket.socket, data: bytes, deadline: float) -> None:
+    view = memoryview(data)
+    sent = 0
+    while sent < len(view):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"send deadline exceeded after {sent}/{len(view)} bytes")
+        sock.settimeout(min(1.0, remaining))
+        written = sock.send(view[sent:])
+        if written <= 0:
+            raise BrokenPipeError("socket send returned 0 bytes")
+        sent += written
 
 
 def socks5_bulk_echo(
@@ -774,21 +793,32 @@ def check_xray_mode(
 
             if expect_reload_drop:
                 # Negative control (Opus P2-2): with stream_close_delay stripped, Caddy
-                # must drop the active WSS stream promptly on reload (loop up to 5s to
-                # absorb async shutdown propagation without racing a single write).
+                # must drop the active WSS stream promptly on reload. A single absolute
+                # 5-second deadline bounds every send, recv, and sleep so slow echoes or
+                # post-deadline EOFs can never slip past the window.
                 dropped = False
                 deadline = time.monotonic() + 5.0
-                sock.settimeout(1.0)
-                while time.monotonic() < deadline:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
                     try:
                         chunk2 = os.urandom(64 * 1024)
-                        sock.sendall(chunk2)
-                        if recv_exact(sock, len(chunk2)) != chunk2:
+                        sendall_until(sock, chunk2, deadline)
+                        if recv_exact(sock, len(chunk2), deadline=deadline) != chunk2:
                             raise RuntimeError("negative-control active WSS stream returned corrupted bytes")
                     except (EOFError, ConnectionResetError, BrokenPipeError):
-                        dropped = True
+                        if time.monotonic() <= deadline:
+                            dropped = True
                         break
-                    time.sleep(0.1)
+                    except (TimeoutError, socket.timeout):
+                        if time.monotonic() >= deadline:
+                            break
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.1, remaining))
                 if not dropped:
                     raise RuntimeError(
                         "negative-control failed: active Xray WSS stream survived 5s after reload without stream_close_delay"

@@ -97,8 +97,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -e "$(dirname "$0")/../curl-oversize" ]; then
-    # Stream > 32 MiB in 64 KiB chunks; cap_stream must stop us early via SIGPIPE.
-    dd if=/dev/zero bs=65536 count=520 2>/dev/null | tr '\0' 'a'
+    # Attempt to stream 40 MiB (640 x 64 KiB); cap_stream must stop us at 32 MiB + 1 byte.
+    dd if=/dev/zero bs=65536 count=640 2>/dev/null | tr '\0' 'a'
     exit 0
 fi
 [ -f "$response" ] || exit 22
@@ -333,27 +333,52 @@ check "symlink local file is accepted" update --rules-dir "$rules" --min-domains
     --domains-file "$work/domains-link"
 rm -f "$work/domains-link"
 
-# Streaming oversize curl (no Content-Length) aborts cleanly without filling TMPDIR.
+# Streaming oversize curl (no Content-Length) aborts at exactly 32 MiB + 1 byte without
+# writing all 40 MiB into TMPDIR.
 reset_rules
-rm -f "$work/stub-hits"
+rm -f "$work/stub-hits" "$work/peak-source-bytes"
+cat >"$work/qiankui.conf" <<STUB
+rm() {
+    for _f in "\$@"; do
+        if [ -d "\$_f" ]; then
+            for _s in "\$_f"/*.source; do
+                [ -f "\$_s" ] && wc -c <"\$_s" >>"$work/peak-source-bytes"
+            done
+        fi
+    done
+    command rm "\$@"
+}
+STUB
 : >"$work/curl-oversize"
 check "streaming oversize curl is refused" refused --rules-dir "$rules" --min-domains 1 \
     --domains-url https://lists.example/huge
 check "curl stub was actually called" grep -q '^curl-stub$' "$work/stub-hits"
 check "streaming oversize curl names too large" logged "source is too large"
+check "streaming oversize curl capped disk write at exactly 32 MiB + 1 byte" sh -c \
+    '[ "$(($(cat "$1/peak-source-bytes" 2>/dev/null || echo 0)))" -eq 33554433 ]' _ "$work"
 check "no temporary files remain after streaming curl oversize" no_leftovers
-rm -f "$work/curl-oversize"
+rm -f "$work/curl-oversize" "$work/qiankui.conf" "$work/peak-source-bytes"
 
-# Streaming oversize wget (when curl is absent) aborts cleanly.
+# Streaming oversize wget (when curl is absent) aborts at exactly 32 MiB + 1 byte.
 # Inject via $QK_CONF shell function so BusyBox ash (CONFIG_FEATURE_SH_STANDALONE)
 # invokes the stub instead of its built-in wget applet.
 cat >"$work/qiankui.conf" <<STUB
 wget() {
     echo wget-stub >>"$work/stub-hits"
-    dd if=/dev/zero bs=65536 count=520 2>/dev/null | tr '\0' 'b'
+    dd if=/dev/zero bs=65536 count=640 2>/dev/null | tr '\0' 'b'
+}
+rm() {
+    for _f in "\$@"; do
+        if [ -d "\$_f" ]; then
+            for _s in "\$_f"/*.source; do
+                [ -f "\$_s" ] && wc -c <"\$_s" >>"$work/peak-source-bytes"
+            done
+        fi
+    done
+    command rm "\$@"
 }
 STUB
-rm -f "$work/stub-hits"
+rm -f "$work/stub-hits" "$work/peak-source-bytes"
 check "streaming oversize wget is refused" sh -c '
     ! QK_RULES_DIR="" QK_CONF="$1/qiankui.conf" QK_RUN="$1/run" QK_DISABLE_CURL=1 TMPDIR="$1/tmp" \
         PATH="$1/bin:${QK_TEST_BIN_DIR:+$QK_TEST_BIN_DIR:}$PATH" "$2" "$3" \
@@ -363,22 +388,31 @@ check "streaming oversize wget is refused" sh -c '
 rm -f "$work/qiankui.conf"
 check "wget stub was actually called" grep -q '^wget-stub$' "$work/stub-hits"
 check "streaming oversize wget names too large" logged "source is too large"
+check "streaming oversize wget capped disk write at exactly 32 MiB + 1 byte" sh -c \
+    '[ "$(($(cat "$1/peak-source-bytes" 2>/dev/null || echo 0)))" -eq 33554433 ]' _ "$work"
 check "no temporary files remain after streaming wget oversize" no_leftovers
+rm -f "$work/peak-source-bytes"
 
-# Sequential downloads: 1st succeeds, 2nd fails -> never reuses stale dl.rc = 0.
+# Sequential downloads: 1st succeeds (dl.rc=0), 2nd emits valid CIDRs then kills its
+# producer subshell before dl.rc can be rewritten. Removing `rm -f "$dl_rc_file"` would
+# inherit the stale 0 from the 1st download and falsely install the partial list.
 cat >"$work/bin/curl" <<'STUB'
 #!/bin/sh
 echo curl-seq-stub >>"$(dirname "$0")/../stub-hits"
 case "$*" in
     *good-seq*) printf 'a.example\nb.example\n' ;;
-    *) exit 22 ;;
+    *)
+        printf '1.0.1.0/24\n1.0.2.0/24\n'
+        kill -9 "$PPID" 2>/dev/null || exit 1
+        ;;
 esac
 STUB
 chmod +x "$work/bin/curl"
-check "second failing download does not inherit first dl.rc" refused --rules-dir "$rules" \
+check "second abruptly-killed download with valid output does not inherit stale dl.rc=0" refused \
+    --rules-dir "$rules" \
     --domains-url https://lists.example/good-seq --min-domains 2 \
-    --cidrs-url https://lists.example/bad-seq --min-cidrs 1
-check "files untouched when second download fails" untouched
+    --cidrs-url https://lists.example/bad-seq --min-cidrs 2
+check "files untouched when second download dies before writing dl.rc" untouched
 
 # Restore normal curl stub for any subsequent checks.
 cat >"$work/bin/curl" <<'STUB'
@@ -397,6 +431,38 @@ check "pre-sort > 8 MiB duplicate expansion is refused mid-parse" refused --rule
 check "pre-sort cap reports exceed the limit" logged "exceed the limit"
 check "no temporary files remain after pre-sort refusal" no_leftovers
 rm -f "$work/dup-huge"
+
+# Pre-sort parser line cap: < 8 MiB (~2 MiB) but > 500,000 lines rejected mid-parse.
+awk 'BEGIN { for (i = 0; i < 500001; i++) print "a.b" }' >"$work/lines-huge"
+check "pre-sort > 500000 lines (< 8 MiB) is refused mid-parse" refused --rules-dir "$rules" \
+    --domains-file "$work/lines-huge" --min-domains 1
+check "pre-sort line cap reports exceed the limit" logged "exceed the limit"
+check "no temporary files remain after pre-sort line cap refusal" no_leftovers
+rm -f "$work/lines-huge"
+
+# P2-4: BusyBox awk silently ignoring stdout ENOSPC (exits 0 with truncated .parsed while
+# recording full totals in stats_file) must be caught and refused before sorting.
+reset_rules
+cat >"$work/qiankui.conf" <<STUB
+awk() {
+    case "\$*" in
+        *'stats_file='*)
+            command awk "\$@" >"$work/awk-full.tmp"
+            awk_rc=\$?
+            head -n 1 "$work/awk-full.tmp"
+            rm -f "$work/awk-full.tmp"
+            return "\$awk_rc"
+            ;;
+        *) command awk "\$@" ;;
+    esac
+}
+STUB
+check "truncated awk output (BusyBox ENOSPC simulation) is refused" refused --rules-dir "$rules" \
+    --domains-file "$work/good-domains" --min-domains 1
+check "truncated awk output reports truncation" logged "parsed output was truncated"
+check "files untouched after truncated awk output" untouched
+check "no temporary files remain after truncated awk output" no_leftovers
+rm -f "$work/qiankui.conf"
 
 echo "== P2-07 unchanged skip, paired commit rollback & 3-point crash recovery"
 reset_rules
@@ -424,9 +490,13 @@ mv() {
                 fi
                 ;;
             */direct-domains.txt)
-                if [ -e "$work/fail-mv-restore" ] && [ "\${2:-}" = "$rules/.direct-domains.txt.prev" ]; then
-                    return 1
-                fi
+                case "\${2:-}" in
+                    */direct-domains.txt.restore.* | */.direct-domains.txt.prev)
+                        if [ -e "$work/fail-mv-restore" ]; then
+                            return 1
+                        fi
+                        ;;
+                esac
                 ;;
         esac
     done
@@ -441,43 +511,103 @@ check "mv stub was actually called" grep -q '^mv-stub$' "$work/stub-hits"
 check "2nd mv failure rolls back direct-domains.txt" untouched
 check "2nd mv rollback leaves no leftovers" no_leftovers
 
-# R3 P2-3: 2nd mv fails AND restore mv fails -> backup & marker preserved for recovery.
+# P1-2: 2nd mv fails AND restore mv fails -> backup, marker, AND staged CIDRs preserved;
+# clearing the fault and running a CIDR-only update must roll back direct-domains.txt to
+# old.example instead of misclassifying the mismatched pair as committed.
 : >"$work/fail-mv-restore"
-check "double mv failure refuses and keeps backup+marker" refused --rules-dir "$rules" \
+check "double mv failure refuses and keeps backup, marker, and staged cidrs" refused \
+    --rules-dir "$rules" \
     --domains-file "$work/good-domains" --min-domains 2 \
     --cidrs-file "$work/good-cidrs" --min-cidrs 2
-check "backup and marker preserved when restore mv fails" sh -c \
-    '[ -f "$1/.direct-domains.txt.prev" ] && [ -f "$1/.qiankui-pair-commit" ]' _ "$rules"
+check "backup, marker, and staged cidrs preserved when restore mv fails" sh -c '
+    [ -f "$1/.direct-domains.txt.prev" ] && [ -f "$1/.qiankui-pair-commit" ] &&
+    set -- "$1"/.direct-cidrs.txt.[0-9]* && [ -f "$1" ]
+' _ "$rules"
 rm -f "$work/fail-mv-cidrs" "$work/fail-mv-restore" "$work/qiankui.conf"
+check "CIDR-only rerun after double mv failure recovers old domains instead of keeping mismatch" \
+    update --rules-dir "$rules" --cidrs-file "$work/good-cidrs" --min-cidrs 2
+check "old.example was restored after double mv failure" \
+    same "$rules/direct-domains.txt" old.example
+check "new cidrs installed after double mv failure recovery" \
+    same "$rules/direct-cidrs.txt" 1.0.1.0/24 1.0.2.0/24
+check "no leftovers remain after double mv failure recovery" no_leftovers
 
-# Crash recovery at all 3 crash points:
-# Point 1: crashed BEFORE 1st mv (old files still in place, staged + marker + backup present).
+# P1-1: an exiting updater that does NOT own the pair marker (lock timeout or download
+# failure) must NEVER delete another transaction's backup and pair-commit marker.
 reset_rules
 printf 'old.example\n' >"$rules/.direct-domains.txt.prev"
+printf 'one.example\ntwo.example\n' >"$rules/direct-domains.txt"
+printf '1.0.1.0/24\n1.0.2.0/24\n' >"$rules/.direct-cidrs.txt.555"
+printf 'existed .direct-domains.txt.555 .direct-cidrs.txt.555\n' >"$rules/.qiankui-pair-commit"
+# Case 1a: download failure before acquiring merlin lock leaves pair recovery intact.
+check "download failure exits without touching existing pair recovery files" refused \
+    --rules-dir "$rules" --domains-file "$work/missing" --min-domains 1
+check "pair backup and marker survive another run's download failure" sh -c \
+    '[ -f "$1/.direct-domains.txt.prev" ] && [ -f "$1/.qiankui-pair-commit" ] && [ -f "$1/.direct-cidrs.txt.555" ]' \
+    _ "$rules"
+# Case 1b: lock timeout on outer update lock leaves pair recovery intact.
+disable_flock=1
+mkdir -p "$work/run/update-rules.lock.d"
+echo "$$" >"$work/run/update-rules.lock.d/pid"
+check "outer lock timeout exits without touching another run's pair recovery files" refused \
+    --rules-dir "$rules" --domains-file "$work/good-domains" --min-domains 2
+check "pair backup, marker, and staged cidrs survive lock timeout" sh -c \
+    '[ -f "$1/.direct-domains.txt.prev" ] && [ -f "$1/.qiankui-pair-commit" ] && [ -f "$1/.direct-cidrs.txt.555" ]' \
+    _ "$rules"
+rm -rf "$work/run/update-rules.lock.d"
+unset disable_flock
+
+# Crash recovery at all 3 crash points (P1-3: real hard links and idempotent re-run):
+# Point 1: crashed BEFORE 1st mv (backup is a REAL hard link to direct-domains.txt, same inode).
+reset_rules
+ln "$rules/direct-domains.txt" "$rules/.direct-domains.txt.prev"
 printf 'one.example\ntwo.example\n' >"$rules/.direct-domains.txt.111"
 printf '1.0.1.0/24\n1.0.2.0/24\n' >"$rules/.direct-cidrs.txt.111"
 printf 'existed .direct-domains.txt.111 .direct-cidrs.txt.111\n' >"$rules/.qiankui-pair-commit"
-check "crash point 1 (before 1st mv) recovers and installs cleanly" update --rules-dir "$rules" \
+check "crash point 1 (same-inode hard-link backup before 1st mv) recovers cleanly" update \
+    --rules-dir "$rules" \
     --domains-file "$work/good-domains" --min-domains 2 \
     --cidrs-file "$work/good-cidrs" --min-cidrs 2
 check "crash point 1 leaves new domains" same "$rules/direct-domains.txt" one.example two.example
 check "crash point 1 leaves new cidrs" same "$rules/direct-cidrs.txt" 1.0.1.0/24 1.0.2.0/24
 check "crash point 1 leaves no leftovers" no_leftovers
 
-# Point 2: crashed BETWEEN 1st and 2nd mv (new domains in place, staged cidrs STILL present).
-# Updating ONLY cidrs to an invalid/short list must still roll back domains to old.example BEFORE failing?
-# Test valid recovery with identical good-domains to prove recovery happens BEFORE cmp -s!
+# Point 2: crashed BETWEEN 1st and 2nd mv, AND recovery itself interrupted right after
+# restoring direct-domains.txt (before cleanup) -> backup still present, re-run idempotent!
 reset_rules
-printf 'old.example\n' >"$rules/.direct-domains.txt.prev"
-printf 'one.example\ntwo.example\n' >"$rules/direct-domains.txt"
+ln "$rules/direct-domains.txt" "$rules/.direct-domains.txt.prev"
+printf 'one.example\ntwo.example\n' >"$rules/direct-domains.txt.new"
+mv -f "$rules/direct-domains.txt.new" "$rules/direct-domains.txt"
 printf '1.0.1.0/24\n1.0.2.0/24\n' >"$rules/.direct-cidrs.txt.222"
 printf 'existed .direct-domains.txt.222 .direct-cidrs.txt.222\n' >"$rules/.qiankui-pair-commit"
-printf 'keep.example\n' >"$work/keep-domains"
-check "crash point 2 (between 1st and 2nd mv) rolls back before cmp and installs cleanly" update \
+# First recovery fails ONLY on removing staged cidrs (simulate crash right after restore mv).
+cat >"$work/qiankui.conf" <<STUB
+rm() {
+    for _arg in "\$@"; do
+        case "\$_arg" in
+            */.direct-cidrs.txt.222)
+                if [ -e "$work/abort-after-restore" ]; then
+                    rm -f "$work/abort-after-restore"
+                    exit 99
+                fi
+                ;;
+        esac
+    done
+    command rm "\$@"
+}
+STUB
+: >"$work/abort-after-restore"
+check "interrupted recovery after restore exits non-zero" refused \
     --rules-dir "$rules" --cidrs-file "$work/good-cidrs" --min-cidrs 2
-check "crash point 2 restored old.example before single-file cidr install" \
+rm -f "$work/qiankui.conf"
+check "backup is still preserved after mid-recovery crash" sh -c \
+    '[ -f "$1/.direct-domains.txt.prev" ] && [ -f "$1/.qiankui-pair-commit" ] && [ -f "$1/.direct-cidrs.txt.222" ]' \
+    _ "$rules"
+check "idempotent rerun of interrupted recovery succeeds cleanly" update \
+    --rules-dir "$rules" --cidrs-file "$work/good-cidrs" --min-cidrs 2
+check "idempotent recovery kept restored old.example" \
     same "$rules/direct-domains.txt" old.example
-check "crash point 2 leaves no leftovers" no_leftovers
+check "idempotent recovery left no leftovers" no_leftovers
 
 # Point 3: crashed AFTER BOTH mvs (new domains & new cidrs in place, staged cidrs GONE, marker remains).
 reset_rules
@@ -533,7 +663,80 @@ check "timeout never deletes another live holder lock" sh -c \
     '[ -d "$1/run/update-rules.lock.d" ] && [ "$(cat "$1/run/update-rules.lock.d/pid")" = "$2" ]' \
     _ "$work" "$$"
 rm -rf "$work/run/update-rules.lock.d"
+
+# P1-4: two concurrent waiters racing to reclaim a dead-PID lock and an empty-PID lock
+# under mkdir fallback must maintain strict mutual exclusion.
+reset_rules
+cat >"$work/qiankui.conf" <<STUB
+cmp() {
+    if ! mkdir "$work/in-cs" 2>/dev/null; then
+        echo OVERLAP >>"$work/cs-overlap"
+    fi
+    echo "enter \$\$" >>"$work/cs-trace"
+    sleep 1
+    rmdir "$work/in-cs" 2>/dev/null || true
+    command cmp "\$@"
+}
+STUB
+for stale_kind in dead-pid empty-pid; do
+    rm -rf "$work/run/update-rules.lock.d" "$work/in-cs" "$work/cs-overlap" "$work/cs-trace"
+    mkdir -p "$work/run/update-rules.lock.d"
+    [ "$stale_kind" != dead-pid ] || echo 999999 >"$work/run/update-rules.lock.d/pid"
+    (
+        QK_RULES_DIR='' QK_CONF="$work/qiankui.conf" QK_RUN="$work/run" \
+            QK_DISABLE_FLOCK=1 TMPDIR="$work/tmp" \
+            PATH="$work/bin:${QK_TEST_BIN_DIR:+$QK_TEST_BIN_DIR:}$PATH" \
+            "$TEST_SH" "$UPDATE" --rules-dir "$rules" --domains-file "$work/good-domains" --min-domains 2
+    ) >"$work/log.a" 2>&1 &
+    pid_a=$!
+    (
+        QK_RULES_DIR='' QK_CONF="$work/qiankui.conf" QK_RUN="$work/run" \
+            QK_DISABLE_FLOCK=1 TMPDIR="$work/tmp" \
+            PATH="$work/bin:${QK_TEST_BIN_DIR:+$QK_TEST_BIN_DIR:}$PATH" \
+            "$TEST_SH" "$UPDATE" --rules-dir "$rules" --domains-file "$work/good-domains" --min-domains 2
+    ) >"$work/log.b" 2>&1 &
+    pid_b=$!
+    rc_a=0; wait "$pid_a" || rc_a=$?
+    rc_b=0; wait "$pid_b" || rc_b=$?
+    cat "$work/log.a" "$work/log.b" >"$work/log"
+    check "two waiters reclaim $stale_kind lock cleanly" sh -c \
+        '[ "$1" -eq 0 ] && [ "$2" -eq 0 ]' _ "$rc_a" "$rc_b"
+    check "two waiters on $stale_kind lock both ran critical section without overlap" sh -c \
+        '[ ! -e "$1/cs-overlap" ] && [ "$(grep -c "^enter " "$1/cs-trace")" -eq 2 ]' _ "$work"
+done
+rm -f "$work/qiankui.conf" "$work/log.a" "$work/log.b" "$work/cs-overlap" "$work/cs-trace"
 unset disable_flock
+
+# P2-1: conflicting env QK_RUN vs qiankui.conf QK_RUN -> qiankui.conf wins (matches qiankui-merlin.sh).
+mkdir -p "$work/run-env" "$work/run-conf"
+echo "QK_RUN='$work/run-conf'" >"$work/qiankui.conf"
+disable_flock=1
+mkdir -p "$work/run-conf/update-rules.lock.d"
+echo "$$" >"$work/run-conf/update-rules.lock.d/pid"
+run_dir="$work/run-env"
+check "qiankui.conf QK_RUN overrides env QK_RUN so both scripts share one lock" refused \
+    --rules-dir "$rules" --domains-file "$work/good-domains" --min-domains 2
+check "conflict test blocked on qiankui.conf lock" logged "already in progress"
+rm -rf "$work/run-conf" "$work/run-env" "$work/qiankui.conf"
+unset run_dir disable_flock
+
+# P2-2: releasing flock must not swallow stderr from a subsequent failed SIGHUP notify.
+reset_rules
+check "seed lists for flock-stderr notify check" update --rules-dir "$rules" \
+    --domains-file "$work/good-domains" --min-domains 2
+echo "$$" >"$work/pid-self"
+cat >"$work/qiankui.conf" <<'STUB'
+kill() {
+    if [ "${1:-}" = -HUP ]; then
+        return 1
+    fi
+    command kill "$@"
+}
+STUB
+check "failed notify after flock release fails cleanly" refused --rules-dir "$rules" \
+    --pid-file "$work/pid-self" --domains-file "$work/good-domains" --min-domains 2
+check "stderr diagnostic survives flock unlock" logged "was not notified"
+rm -f "$work/qiankui.conf" "$work/pid-self"
 
 echo
 echo "$passed passed, $failed failed"

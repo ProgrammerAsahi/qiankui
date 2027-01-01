@@ -58,9 +58,10 @@ is_number() {
 
 # ----- Options -----
 
-# The environment beats qiankui.conf, and --rules-dir beats both.
+# The environment beats qiankui.conf for QK_RULES_DIR, and --rules-dir beats both.
+# QK_RUN follows qiankui-merlin.sh (qiankui.conf overrides the environment) so both
+# scripts always share the same lock directory under the same configuration.
 env_rules_dir=${QK_RULES_DIR:-}
-env_run_dir=${QK_RUN:-}
 : "${QK_DIR:=/jffs/addons/qiankui}"
 : "${QK_CONF:=$QK_DIR/qiankui.conf}"
 if [ -r "$QK_CONF" ]; then
@@ -68,7 +69,7 @@ if [ -r "$QK_CONF" ]; then
     . "$QK_CONF"
 fi
 rules_dir=${env_rules_dir:-${QK_RULES_DIR:-$QK_DIR/rules}}
-run_dir=${env_run_dir:-${QK_RUN:-/tmp/qiankui}}
+run_dir=${QK_RUN:-/tmp/qiankui}
 
 domains_url='' domains_file='' cidrs_url='' cidrs_file='' pid_file=''
 min_domains=1000
@@ -134,7 +135,10 @@ update_lock=$run_dir/update-rules.lock
 merlin_lock=$run_dir/lock
 update_lock_held=0
 merlin_lock_held=0
+update_fd_open=0
+merlin_fd_open=0
 commit_state=idle
+pair_owned=0
 pair_prior_state=
 
 dir_owned_by_me() {
@@ -147,6 +151,14 @@ dir_owned_by_me() {
         *) return 1 ;;
     esac
     [ "${3:-}" = "$dom_me" ]
+}
+
+file_inode() {
+    fi_info=$(ls -idn "$1" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    set -- $fi_info
+    is_number "${1:-}" || return 1
+    echo "$1"
 }
 
 make_run_dir() {
@@ -164,48 +176,132 @@ resolve_flock() {
     (PATH=/sbin:/usr/sbin:/bin:/usr/bin:/opt/bin; command -v flock) 2>/dev/null
 }
 
+# claim_stale_pid_file <lock_dir> <pid_tmp> <expected_inode> <dead|empty>
+# Serializes stale-lock takeover using atomic link(2) EEXIST per-inode claim slots and
+# atomic rename of pid, avoiding any rm -rf on a shared lock directory path.
+claim_stale_pid_file() {
+    csp_dir=$1
+    csp_tmp=$2
+    csp_ino=$3
+    csp_mode=$4
+    csp_k=0
+    while [ "$csp_k" -lt 64 ]; do
+        csp_slot=$csp_dir/claim.$csp_ino.$csp_k
+        if ln "$csp_tmp" "$csp_slot" 2>/dev/null; then
+            csp_cur_ino=$(file_inode "$csp_dir/pid") || return 1
+            [ "$csp_cur_ino" = "$csp_ino" ] || return 1
+            csp_cur_owner=$(cat "$csp_dir/pid" 2>/dev/null)
+            if [ "$csp_mode" = dead ]; then
+                is_number "$csp_cur_owner" && [ "$csp_cur_owner" -ge 1 ] &&
+                    ! kill -0 "$csp_cur_owner" 2>/dev/null || return 1
+            else
+                if is_number "$csp_cur_owner" && [ "$csp_cur_owner" -ge 1 ]; then
+                    return 1
+                fi
+            fi
+            csp_next=$csp_dir/pid.next.$$
+            rm -f "$csp_next"
+            if ln "$csp_tmp" "$csp_next" 2>/dev/null && mv -f "$csp_next" "$csp_dir/pid"; then
+                return 0
+            fi
+            rm -f "$csp_next"
+            return 1
+        fi
+        [ -f "$csp_slot" ] || return 1
+        csp_claimer=$(cat "$csp_slot" 2>/dev/null)
+        if is_number "$csp_claimer" && [ "$csp_claimer" -ge 1 ] &&
+            ! kill -0 "$csp_claimer" 2>/dev/null; then
+            csp_k=$((csp_k + 1))
+            continue
+        fi
+        return 1
+    done
+    return 1
+}
+
 # acquire_dir_lock <lock_base> <timeout_secs>
 acquire_dir_lock() {
     adl_dir=$1.d
+    adl_tmp=$1.pid.$$
     adl_timeout=$2
     adl_tries=0
     adl_empty=0
-    until mkdir "$adl_dir" 2>/dev/null; do
-        [ -d "$adl_dir" ] || die "cannot create lock $adl_dir"
+    rm -f "$adl_tmp"
+    printf '%s\n' "$$" >"$adl_tmp" || die "cannot write lock pid temp file $adl_tmp"
+    while :; do
+        if mkdir "$adl_dir" 2>/dev/null; then
+            if ln "$adl_tmp" "$adl_dir/pid" 2>/dev/null; then
+                rm -f "$adl_tmp"
+                return 0
+            fi
+            # Another waiter raced on our empty directory before pid was linked; retry.
+        fi
+        if [ ! -e "$adl_dir" ]; then
+            continue
+        fi
+        [ -d "$adl_dir" ] || {
+            rm -f "$adl_tmp"
+            die "cannot create lock $adl_dir"
+        }
         adl_owner=$(cat "$adl_dir/pid" 2>/dev/null)
         adl_tries=$((adl_tries + 1))
         if is_number "$adl_owner" && [ "$adl_owner" -ge 1 ]; then
             adl_empty=0
             if ! kill -0 "$adl_owner" 2>/dev/null; then
-                rm -rf "$adl_dir"
-                continue
+                adl_ino=$(file_inode "$adl_dir/pid") || adl_ino=
+                if [ -n "$adl_ino" ] &&
+                    claim_stale_pid_file "$adl_dir" "$adl_tmp" "$adl_ino" dead; then
+                    rm -f "$adl_tmp"
+                    return 0
+                fi
             fi
         else
             adl_empty=$((adl_empty + 1))
             if [ "$adl_empty" -ge 3 ]; then
                 adl_owner=$(cat "$adl_dir/pid" 2>/dev/null)
                 if ! is_number "$adl_owner" || [ "$adl_owner" -lt 1 ]; then
-                    rm -rf "$adl_dir"
-                    adl_empty=0
-                    continue
+                    if [ ! -e "$adl_dir/pid" ]; then
+                        if ln "$adl_tmp" "$adl_dir/pid" 2>/dev/null; then
+                            rm -f "$adl_tmp"
+                            return 0
+                        fi
+                    else
+                        adl_ino=$(file_inode "$adl_dir/pid") || adl_ino=
+                        if [ -n "$adl_ino" ] &&
+                            claim_stale_pid_file "$adl_dir" "$adl_tmp" "$adl_ino" empty; then
+                            rm -f "$adl_tmp"
+                            return 0
+                        fi
+                    fi
                 fi
                 adl_empty=0
             fi
         fi
-        [ "$adl_tries" -lt "$adl_timeout" ] || return 1
+        if [ "$adl_tries" -ge "$adl_timeout" ]; then
+            rm -f "$adl_tmp"
+            return 1
+        fi
         sleep 1
     done
-    if ! printf '%s\n' "$$" >"$adl_dir/pid"; then
-        rm -rf "$adl_dir"
-        die "cannot write lock pid in $adl_dir"
+}
+
+release_dir_lock() {
+    rdl_dir=$1.d
+    [ "$(cat "$rdl_dir/pid" 2>/dev/null)" = "$$" ] || return 0
+    rdl_rel=$1.rel.$$
+    rm -rf "$rdl_rel"
+    if mv "$rdl_dir" "$rdl_rel" 2>/dev/null; then
+        rm -rf "$rdl_rel"
+    else
+        rm -rf "$rdl_dir"
     fi
-    return 0
 }
 
 lock_update() {
     make_run_dir
     if flock_bin=$(resolve_flock); then
         exec 8>"$update_lock" || die "cannot open $update_lock"
+        update_fd_open=1
         lu_tries=0
         until "$flock_bin" -n 8; do
             lu_tries=$((lu_tries + 1))
@@ -223,6 +319,7 @@ lock_merlin() {
     make_run_dir
     if flock_bin=$(resolve_flock); then
         exec 9>"$merlin_lock" || die "cannot open $merlin_lock"
+        merlin_fd_open=1
         lm_tries=0
         until "$flock_bin" -n 9; do
             lm_tries=$((lm_tries + 1))
@@ -238,25 +335,56 @@ lock_merlin() {
 
 unlock_merlin() {
     if [ "$merlin_lock_held" = 1 ]; then
-        rm -rf "$merlin_lock.d"
+        release_dir_lock "$merlin_lock"
         merlin_lock_held=0
-    else
-        exec 9>&- 2>/dev/null || true
+    elif [ "$merlin_fd_open" = 1 ]; then
+        exec 9>&-
+        merlin_fd_open=0
     fi
 }
 
 unlock_update() {
     if [ "$update_lock_held" = 1 ]; then
-        rm -rf "$update_lock.d"
+        release_dir_lock "$update_lock"
         update_lock_held=0
-    else
-        exec 8>&- 2>/dev/null || true
+    elif [ "$update_fd_open" = 1 ]; then
+        exec 8>&-
+        update_fd_open=0
     fi
+}
+
+# Restores <backup> onto <target> atomically without consuming <backup>, so recovery can
+# be re-run idempotently after any crash and handles same-inode hard links on GNU mv.
+restore_backup_idempotent() {
+    rbi_backup=$1
+    rbi_target=$2
+    rbi_tmp=$2.restore.$$
+    [ -f "$rbi_backup" ] || return 1
+    if [ -f "$rbi_target" ]; then
+        rbi_bi=$(file_inode "$rbi_backup") || rbi_bi=
+        rbi_ti=$(file_inode "$rbi_target") || rbi_ti=
+        if [ -n "$rbi_bi" ] && [ "$rbi_bi" = "$rbi_ti" ]; then
+            return 0
+        fi
+    fi
+    rm -f "$rbi_tmp"
+    if ! ln -f "$rbi_backup" "$rbi_tmp" 2>/dev/null; then
+        { cat "$rbi_backup" >"$rbi_tmp" && chmod 644 "$rbi_tmp" && sync; } || {
+            rm -f "$rbi_tmp"
+            return 1
+        }
+    fi
+    if ! mv -f "$rbi_tmp" "$rbi_target"; then
+        rm -f "$rbi_tmp"
+        return 1
+    fi
+    sync
+    return 0
 }
 
 restore_pair_domains() {
     if [ "$pair_prior_state" = existed ]; then
-        [ -f "$pair_backup" ] && mv -f "$pair_backup" "$rules_dir/direct-domains.txt" || return 1
+        restore_backup_idempotent "$pair_backup" "$rules_dir/direct-domains.txt" || return 1
     else
         rm -f "$rules_dir/direct-domains.txt" || return 1
     fi
@@ -264,21 +392,33 @@ restore_pair_domains() {
 }
 
 cleanup() {
-    if [ "$commit_state" = domains_moved ]; then
+    if [ "$pair_owned" = 1 ] && [ "$commit_state" = domains_moved ]; then
         if restore_pair_domains; then
-            rm -f "$pair_backup" "$pair_marker"
+            rm -f "$staged_cidrs" "$staged_domains" "$pair_backup" "$pair_marker"
             sync
+            commit_state=rolled_back
+            pair_owned=0
         else
+            commit_state=rollback_failed
             say "error: could not restore $rules_dir/direct-domains.txt during cleanup; backup kept" >&2
         fi
     fi
     [ -z "$work_dir" ] || rm -rf "$work_dir"
     if [ "$dry_run" != 1 ]; then
-        rm -f "$staged_domains" "$staged_cidrs"
-        if [ "$commit_state" != domains_moved ] && [ "$commit_state" != rollback_failed ]; then
+        rm -f "$rules_dir/direct-domains.txt.restore.$$"
+        if [ "$commit_state" = rollback_failed ]; then
+            # Preserve staged_cidrs alongside backup and marker so the next recovery sees
+            # that the second mv never completed and restores direct-domains.txt.
+            rm -f "$staged_domains"
+        else
+            rm -f "$staged_domains" "$staged_cidrs"
+        fi
+        if [ "$pair_owned" = 1 ] && [ "$commit_state" != domains_moved ] &&
+            [ "$commit_state" != rollback_failed ]; then
             rm -f "$pair_backup" "$pair_marker"
         fi
     fi
+    rm -f "$update_lock.pid.$$" "$merlin_lock.pid.$$"
     unlock_merlin
     unlock_update
 }
@@ -371,7 +511,7 @@ fetch() {
 
 # Accepts exactly the names that qiankui accepts, so the result always loads.
 parse_domains() {
-    awk -v max_bytes="$MAX_PARSED_BYTES" -v max_lines="$MAX_PARSED_LINES" '
+    awk -v max_bytes="$MAX_PARSED_BYTES" -v max_lines="$MAX_PARSED_LINES" -v stats_file="$2" '
         function reject() {
             text = substr($0, 1, 60)
             gsub(/[^ -~]/, "?", text)
@@ -414,12 +554,16 @@ parse_domains() {
         /^domain:/ { emit("", substr($0, 8)); next }
         /^full:/ { emit("full:", substr($0, 6)); next }
         { emit("", $0) }
-        END { if (bad) exit 1 }
+        END {
+            if (bad) exit 1
+            printf "%d %d\n", out_lines + 0, out_bytes + 0 > stats_file
+            if (close(stats_file) != 0) exit 1
+        }
     ' "$1"
 }
 
 parse_cidrs() {
-    awk -v max_bytes="$MAX_PARSED_BYTES" -v max_lines="$MAX_PARSED_LINES" '
+    awk -v max_bytes="$MAX_PARSED_BYTES" -v max_lines="$MAX_PARSED_LINES" -v stats_file="$2" '
         function reject() {
             text = substr($0, 1, 60)
             gsub(/[^ -~]/, "?", text)
@@ -503,6 +647,8 @@ parse_cidrs() {
         END {
             if (bad) exit 1
             if (ignored) print "ignored " ignored " IPv6 networks" > "/dev/stderr"
+            printf "%d %d\n", out_lines + 0, out_bytes + 0 > stats_file
+            if (close(stats_file) != 0) exit 1
         }
     ' "$1"
 }
@@ -511,7 +657,8 @@ parse_cidrs() {
 build() {
     list=$work_dir/$1
     fetch "$1" "$3" "$4" "$list.source"
-    if ! "$2" "$list.source" >"$list.parsed" 2>"$list.parse.err"; then
+    rm -f "$list.parsed" "$list.parse.err" "$list.parse.stats"
+    if ! "$2" "$list.source" "$list.parse.stats" >"$list.parsed" 2>"$list.parse.err"; then
         parse_err=$(cat "$list.parse.err" 2>/dev/null)
         [ -z "$parse_err" ] || printf '%s\n' "$parse_err" >&2
         die "$1 list: the source is invalid; nothing was changed"
@@ -519,7 +666,19 @@ build() {
     if [ -s "$list.parse.err" ]; then
         cat "$list.parse.err" >&2
     fi
-    rm -f "$list.source" "$list.parse.err"
+    # BusyBox awk ignores stdout fflush() ENOSPC errors; verify exact line and byte counts
+    # against the parser's recorded totals before deleting the source or sorting.
+    exp_lines='' exp_bytes='' exp_extra=''
+    read -r exp_lines exp_bytes exp_extra <"$list.parse.stats" 2>/dev/null || true
+    if ! is_number "$exp_lines" || ! is_number "$exp_bytes" || [ -n "$exp_extra" ]; then
+        die "$1 list: parser did not record output size; nothing was changed"
+    fi
+    got_lines=$(($(wc -l <"$list.parsed" 2>/dev/null || echo -1)))
+    got_bytes=$(file_size "$list.parsed" 2>/dev/null || echo -1)
+    if [ "$got_lines" -ne "$exp_lines" ] || [ "$got_bytes" -ne "$exp_bytes" ]; then
+        die "$1 list: parsed output was truncated ($got_lines/$exp_lines lines, $got_bytes/$exp_bytes bytes); nothing was changed"
+    fi
+    rm -f "$list.source" "$list.parse.err" "$list.parse.stats"
     if sort -T "$work_dir" </dev/null >/dev/null 2>&1; then
         sort -u -T "$work_dir" "$list.parsed" >"$list" || die "$1 list: could not sort the entries"
     else
@@ -537,7 +696,9 @@ build() {
 
 # stage <what> <staged file>: copies a list next to its destination.
 stage() {
-    cat "$work_dir/$1" >"$2" && chmod 644 "$2" ||
+    stage_expected=$(file_size "$work_dir/$1") || die "could not read staged $1 list"
+    cat "$work_dir/$1" >"$2" && chmod 644 "$2" &&
+        [ "$(file_size "$2")" -eq "$stage_expected" ] ||
         die "could not write to $rules_dir; nothing was changed"
 }
 
@@ -575,13 +736,17 @@ recover_interrupted_pair() {
     fi
     if [ -e "$rules_dir/$rp_cid" ]; then
         if [ "$rp_state" = existed ]; then
-            [ -f "$pair_backup" ] && mv -f "$pair_backup" "$rules_dir/direct-domains.txt" ||
+            restore_backup_idempotent "$pair_backup" "$rules_dir/direct-domains.txt" ||
                 die "could not restore $rules_dir/direct-domains.txt from interrupted update"
         else
             rm -f "$rules_dir/direct-domains.txt" ||
                 die "could not remove partial $rules_dir/direct-domains.txt from interrupted update"
+            sync
         fi
-        rm -f "$rules_dir/$rp_dom" "$rules_dir/$rp_cid" "$pair_backup" "$pair_marker"
+        # Remove staged CIDRs before backup/marker so a crash mid-cleanup still sees the
+        # already-restored pair as finished rather than missing a backup.
+        rm -f "$rules_dir/$rp_cid" "$rules_dir/$rp_dom"
+        rm -f "$pair_backup" "$pair_marker"
         sync
         say "recovered interrupted rule update in $rules_dir"
     else
@@ -591,9 +756,10 @@ recover_interrupted_pair() {
     fi
 }
 
-# Cleans stray .direct-*.txt.<pid> files from crashes before marker creation (under inner lock).
+# Cleans stray .direct-*.txt.<pid> and .restore.<pid> files from crashes under inner lock.
 clean_stray_staged() {
-    for stray in "$rules_dir"/.direct-domains.txt.[0-9]* "$rules_dir"/.direct-cidrs.txt.[0-9]*; do
+    for stray in "$rules_dir"/.direct-domains.txt.[0-9]* "$rules_dir"/.direct-cidrs.txt.[0-9]* \
+        "$rules_dir"/direct-domains.txt.restore.[0-9]*; do
         [ -e "$stray" ] || continue
         stray_base=$(basename "$stray")
         case $stray_base in
@@ -605,6 +771,11 @@ clean_stray_staged() {
                 ;;
             .direct-cidrs.txt.*)
                 case ${stray_base#.direct-cidrs.txt.} in
+                    '' | *[!0-9]*) continue ;;
+                esac
+                ;;
+            direct-domains.txt.restore.*)
+                case ${stray_base#direct-domains.txt.restore.} in
                     '' | *[!0-9]*) continue ;;
                 esac
                 ;;
@@ -672,6 +843,8 @@ fi
 [ "$cidrs_changed" = 0 ] || stage cidrs "$staged_cidrs"
 
 if [ "$domains_changed" = 1 ] && [ "$cidrs_changed" = 1 ]; then
+    pair_owned=1
+    commit_state=preparing
     if [ -f "$rules_dir/direct-domains.txt" ]; then
         pair_prior_state=existed
         ln -f "$rules_dir/direct-domains.txt" "$pair_backup" 2>/dev/null ||
@@ -687,6 +860,7 @@ if [ "$domains_changed" = 1 ] && [ "$cidrs_changed" = 1 ]; then
     trap '' HUP INT TERM
     if ! mv -f "$staged_domains" "$rules_dir/direct-domains.txt"; then
         rm -f "$pair_backup" "$pair_marker"
+        pair_owned=0
         trap 'exit 1' HUP INT TERM
         die "could not replace $rules_dir/direct-domains.txt; nothing was changed"
     fi
@@ -694,8 +868,9 @@ if [ "$domains_changed" = 1 ] && [ "$cidrs_changed" = 1 ]; then
     if ! mv -f "$staged_cidrs" "$rules_dir/direct-cidrs.txt"; then
         if restore_pair_domains; then
             commit_state=rolled_back
-            rm -f "$pair_backup" "$pair_marker" "$staged_cidrs"
+            rm -f "$staged_cidrs" "$pair_backup" "$pair_marker"
             sync
+            pair_owned=0
             trap 'exit 1' HUP INT TERM
             die "could not replace $rules_dir/direct-cidrs.txt; restored previous $rules_dir/direct-domains.txt"
         fi
@@ -706,6 +881,7 @@ if [ "$domains_changed" = 1 ] && [ "$cidrs_changed" = 1 ]; then
     commit_state=committed
     rm -f "$pair_backup" "$pair_marker"
     sync
+    pair_owned=0
     trap 'exit 1' HUP INT TERM
 else
     # The data has to be on the disk before the name points to it.

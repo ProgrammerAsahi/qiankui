@@ -164,6 +164,14 @@ ipset() {
             mv "$work/sets/\$2" "$work/sets/.swap.tmp"
             mv "$work/sets/\$3" "$work/sets/\$2"
             mv "$work/sets/.swap.tmp" "$work/sets/\$3"
+            if [ -e "$work/cs-overlap-check" ] && [ "\$2" = qiankui_cn_new ] && [ "\$3" = qiankui_cn ]; then
+                if ! mkdir "$work/in-cs" 2>/dev/null; then
+                    echo OVERLAP >>"$work/cs-overlap"
+                fi
+                echo "enter \$\$" >>"$work/cs-trace"
+                sleep 1
+                rmdir "$work/in-cs" 2>/dev/null || true
+            fi
             if [ -e "$work/signal-during-rollback" ] && [ "\$2" = qiankui_cn_old ] && [ "\$3" = qiankui_cn ]; then
                 echo signal-during-rollback-stub >>"$work/stub-hits"
                 command kill -TERM "\$\$" 2>/dev/null || true
@@ -191,12 +199,30 @@ if [ -e "$work/fail-sed-restore" ]; then
         echo sed-stub >>"$work/stub-hits"
         case "\$*" in
             *'add qiankui_cn_new '*)
+                # Emit a truncated prefix and exit 0 (like BusyBox sed on silent ENOSPC) so
+                # the post-write line-count verification is genuinely exercised.
                 printf 'add qiankui_cn_new 114.114.0.0/16\n'
-                return 1
+                return 0
                 ;;
             *) command sed "\$@" ;;
         esac
     }
+fi
+if [ -e "$work/fail-write-rejected" ]; then
+    mv() {
+        for _mv_arg in "\$@"; do
+            case "\$_mv_arg" in
+                */reload-rejected)
+                    echo fail-write-rejected-stub >>"$work/stub-hits"
+                    return 1
+                    ;;
+            esac
+        done
+        command mv "\$@"
+    }
+fi
+if [ -e "$work/conf-run-dir" ]; then
+    QK_RUN=\$(cat "$work/conf-run-dir")
 fi
 if [ -e "$work/fail-kill-hup" ]; then
     kill() {
@@ -212,7 +238,13 @@ logger() { :; }
 ip() {
     case "\$*" in
         '-6 addr show'*) [ ! -e "$work/lan-ipv6" ] || echo 'inet6 2001:db8::1/64' ;;
-        '-4 -o addr show'*) echo '1: br0 inet 192.168.50.1/24 scope global br0' ;;
+        '-4 -o addr show'*)
+            if [ -e "$work/fail-ip-addr" ]; then
+                echo fail-ip-addr-stub >>"$work/stub-hits"
+                return 1
+            fi
+            echo '1: br0 inet 192.168.50.1/24 scope global br0'
+            ;;
         'rule del'*) return 1 ;;
     esac
 }
@@ -467,6 +499,9 @@ case "\$*" in
             echo "Error: corrupt rule file"
             exit 1
         fi
+        if [ -r "$work/disk-digest" ]; then
+            printf 'Rules digest: %s\n' "\$(cat "$work/disk-digest")"
+        fi
         ;;
     *"config show")
         echo "config show \$*" >>"$work/calls"
@@ -480,6 +515,13 @@ work, status = sys.argv[1], sys.argv[2]
 gen, attempts, no_files = [1], [0], [0]
 def write_status(ok):
     tmp = status + ".tmp"
+    digest_path = os.path.join(work, "loaded-digest")
+    digest_line = ""
+    if os.path.exists(digest_path):
+        with open(digest_path) as dfh:
+            dval = dfh.read().strip()
+        if dval:
+            digest_line = f"rules_digest = \\"{dval}\\"\n"
     with open(tmp, "w") as fh:
         fh.write(
             f"pid = {os.getpid()}\n"
@@ -487,6 +529,7 @@ def write_status(ok):
             f"rules_generation = {gen[0]}\n"
             f"rules_reload_attempts = {attempts[0]}\n"
             f"rules_reload_ok = {str(ok).lower()}\n"
+            f"{digest_line}"
         )
         fh.write(
             ("\n[[recent_events]]\nat_unix = 1\n"
@@ -512,6 +555,12 @@ def on_hup(_signum, _frame):
     if os.path.exists(os.path.join(work, "reject-reload")):
         write_status(False)
     else:
+        disk_digest = os.path.join(work, "disk-digest")
+        if os.path.exists(disk_digest):
+            with open(disk_digest) as dfh:
+                dval = dfh.read().strip()
+            with open(os.path.join(work, "loaded-digest"), "w") as lfh:
+                lfh.write(dval + "\n")
         gen[0] += 1
         write_status(True)
 signal.signal(signal.SIGHUP, on_hup)
@@ -700,7 +749,8 @@ check "apply after late rejection rollback still keeps old kernel set" 0 \
     "$(grep -c '1.0.3.0/24' "$work/sets/qiankui_cn")"
 rm -f "$work/ignore-reload" "$work/run/reload-rejected"
 
-# Signal failure with SAME PID alive -> rolls back kernel set.
+# Signal failure with SAME PID alive -> rolls back kernel set; if immediate rollback ALSO
+# fails (busy swap), watchdog rolls back directly on next tick (P1-5: need-rollback phase).
 rm -f "$work/run/reload-rejected" "$work/stub-hits"
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 expect_success apply
@@ -712,7 +762,22 @@ check "signal failure on live PID rolls back kernel set" 1 \
     "$(grep -c 'could not signal the running client; the kernel set was restored' "$work/output")"
 check "signal failure rollback removed 1.0.4.0/24" 0 \
     "$(grep -c '1.0.4.0/24' "$work/sets/qiankui_cn")"
-rm -f "$work/fail-kill-hup" "$work/run/reload-rejected"
+rm -f "$work/run/reload-rejected"
+
+: >"$work/busy-rollback-swap"
+printf '114.114.0.0/16\n1.0.4.0/24\n' >"$work/jffs/domestic-cidrs.txt"
+expect_failure reload
+check "signal failure + busy rollback preserves _old and pending" 1 \
+    "$([ -f "$work/sets/qiankui_cn_old" ] && [ -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
+rm -f "$work/fail-kill-hup" "$work/busy-rollback-swap"
+expect_success watchdog
+check "watchdog rolls back undelivered HUP immediately on next tick" 1 \
+    "$(grep -c 'reconciled undelivered rule reload; restored previous kernel set' "$work/output")"
+check "undelivered HUP watchdog rollback removed 1.0.4.0/24" 0 \
+    "$(grep -c '1.0.4.0/24' "$work/sets/qiankui_cn")"
+check "undelivered HUP watchdog rollback cleared pending and wrote rejected" 1 \
+    "$([ ! -f "$work/run/reload-pending" ] && [ -f "$work/run/reload-rejected" ] && echo 1 || echo 0)"
+rm -f "$work/run/reload-rejected"
 
 # Signal failure Branch B: client dies right before kill -HUP -> commits NEW set.
 rm -f "$work/stub-hits"
@@ -721,7 +786,7 @@ printf '114.114.0.0/16\n1.0.12.0/24\n' >"$work/jffs/domestic-cidrs.txt"
 expect_failure reload
 check "kill-before-hup stub was invoked" 1 "$(grep -c '^kill-before-hup-stub$' "$work/stub-hits")"
 check "client exit before HUP commits updated kernel set" 1 \
-    "$(grep -c 'client exited or restarted during reload; kept the updated kernel set' "$work/output")"
+    "$(grep -c 'client exited during reload; kept the updated kernel set' "$work/output")"
 check "client exit before HUP kept 1.0.12.0/24 in kernel set" 1 \
     "$(grep -c '1.0.12.0/24' "$work/sets/qiankui_cn")"
 check "client exit before HUP cleaned snapshot and pending" 0 \
@@ -736,26 +801,112 @@ for delay in 0 1 1; do
     [ ! -r "$work/run/status.toml" ] || break
 done
 
-# Case 4 retry: delayed rejection during retry poll waits out 5s and keeps earliest snapshot.
+# P1-6: Case 4 retry refuses to load DIFFERENT rules C while B is pending (preventing a
+# late B generation from confirming C), while same-content B retry defers rejection and
+# preserves earliest snapshot A.
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 expect_success apply
 : >"$work/ignore-reload"
 printf '114.114.0.0/16\n1.0.10.0/24\n' >"$work/jffs/domestic-cidrs.txt"
 expect_failure reload
 rm -f "$work/ignore-reload"
-: >"$work/reject-reload"
 printf '114.114.0.0/16\n1.0.11.0/24\n' >"$work/jffs/domestic-cidrs.txt"
 expect_failure reload
-check "Case 4 retry defers rejection instead of prematurely rolling back" 1 \
+check "Case 4 refuses overwriting pending B with different rules C" 1 \
+    "$(grep -c 'pending for different rules' "$work/output")"
+check "Case 4 refusal kept B (1.0.10.0/24) and did not swap C (1.0.11.0/24)" 1 \
+    "$([ "$(grep -c '1.0.10.0/24' "$work/sets/qiankui_cn")" -eq 1 ] && [ "$(grep -c '1.0.11.0/24' "$work/sets/qiankui_cn")" -eq 0 ] && echo 1 || echo 0)"
+# Same-content retry for B while B is pending: delayed rejection waits 5s & keeps snapshot A.
+: >"$work/reject-reload"
+printf '114.114.0.0/16\n1.0.10.0/24\n' >"$work/jffs/domestic-cidrs.txt"
+expect_failure reload
+check "Case 4 same-content retry defers rejection instead of prematurely rolling back" 1 \
     "$(grep -c 'reported a rejection during retry reload.*preserved for reconciliation' "$work/output")"
-check "Case 4 retry preserves earliest qiankui_cn_old (without 1.0.10.0/24)" 0 \
+check "Case 4 same-content retry preserves earliest qiankui_cn_old (without 1.0.10.0/24)" 0 \
     "$(grep -c '1.0.10.0/24' "$work/sets/qiankui_cn_old")"
 expect_success watchdog
 check "watchdog restores earliest pre-retry set after deferred retry rejection" 0 \
-    "$(grep -c '1.0.11.0/24' "$work/sets/qiankui_cn")"
+    "$(grep -c '1.0.10.0/24' "$work/sets/qiankui_cn")"
 rm -f "$work/reject-reload" "$work/run/reload-rejected"
 
-# ipset rename failure -> clean swap-back; rename + swap-back failure -> rescued by watchdog.
+# P1-6 digest verification on late confirmation & PID change while pending.
+dig_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+dig_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+dig_c=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+printf '%s\n' "$dig_a" >"$work/loaded-digest"
+printf '%s\n' "$dig_a" >"$work/disk-digest"
+kill -9 "$(daemon_pid)" 2>/dev/null || true
+rm -f "$work/run/status.toml"
+"$work/jffs/slot-a/qiankui" run >/dev/null 2>&1 &
+echo $! >"$work/run/qiankui.pid"
+for delay in 0 1 1; do
+    [ "$delay" -eq 0 ] || sleep "$delay"
+    [ ! -r "$work/run/status.toml" ] || break
+done
+echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
+expect_success apply
+: >"$work/ignore-reload"
+printf '114.114.0.0/16\n1.0.13.0/24\n' >"$work/jffs/domestic-cidrs.txt"
+printf '%s\n' "$dig_b" >"$work/disk-digest"
+expect_failure reload
+# Restart client with a NEW PID that loaded OLD digest A -> watchdog must restore A, not commit B!
+kill -9 "$(daemon_pid)" 2>/dev/null || true
+rm -f "$work/run/status.toml"
+printf '%s\n' "$dig_a" >"$work/loaded-digest"
+"$work/jffs/slot-a/qiankui" run >/dev/null 2>&1 &
+echo $! >"$work/run/qiankui.pid"
+for delay in 0 1 1; do
+    [ "$delay" -eq 0 ] || sleep "$delay"
+    [ ! -r "$work/run/status.toml" ] || break
+done
+expect_success watchdog
+check "watchdog restores previous kernel set when restarted PID loaded old digest A" 0 \
+    "$(grep -c '1.0.13.0/24' "$work/sets/qiankui_cn")"
+rm -f "$work/run/reload-rejected"
+# Now pending B, restarted PID loads NEW on-disk digest C -> watchdog resyncs kernel set to C!
+printf '114.114.0.0/16\n1.0.13.0/24\n' >"$work/jffs/domestic-cidrs.txt"
+printf '%s\n' "$dig_b" >"$work/disk-digest"
+expect_failure reload
+kill -9 "$(daemon_pid)" 2>/dev/null || true
+rm -f "$work/run/status.toml"
+printf '114.114.0.0/16\n1.0.14.0/24\n' >"$work/jffs/domestic-cidrs.txt"
+printf '%s\n' "$dig_c" >"$work/disk-digest"
+printf '%s\n' "$dig_c" >"$work/loaded-digest"
+"$work/jffs/slot-a/qiankui" run >/dev/null 2>&1 &
+echo $! >"$work/run/qiankui.pid"
+for delay in 0 1 1; do
+    [ "$delay" -eq 0 ] || sleep "$delay"
+    [ ! -r "$work/run/status.toml" ] || break
+done
+expect_success watchdog
+check "watchdog resyncs kernel set to C when restarted PID loaded current digest C" 1 \
+    "$(grep -c '1.0.14.0/24' "$work/sets/qiankui_cn")"
+check "restarted PID resync removed stale B entry and cleaned pending" 1 \
+    "$([ "$(grep -c '1.0.13.0/24' "$work/sets/qiankui_cn")" -eq 0 ] && [ ! -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
+rm -f "$work/ignore-reload" "$work/disk-digest" "$work/loaded-digest"
+
+# P1-7: if writing reload-rejected fails (e.g. /tmp full), rollback does NOT destroy
+# snapshot/pending; once space recovers, apply reconciles rollback AND keeps old set!
+echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
+expect_success apply
+rm -f "$work/stub-hits"
+: >"$work/reject-reload"
+: >"$work/fail-write-rejected"
+printf '114.114.0.0/16\n1.0.15.0/24\n' >"$work/jffs/domestic-cidrs.txt"
+expect_failure reload
+check "fail-write-rejected stub was invoked" 1 "$(grep -c '^fail-write-rejected-stub$' "$work/stub-hits")"
+check "failed reload-rejected write preserves _old and pending" 1 \
+    "$([ -f "$work/sets/qiankui_cn_old" ] && [ -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
+rm -f "$work/fail-write-rejected"
+expect_success apply
+check "apply after /tmp recovery reconciles rollback and does not load rejected 1.0.15.0/24" 0 \
+    "$(grep -c '1.0.15.0/24' "$work/sets/qiankui_cn")"
+check "apply after /tmp recovery persisted reload-rejected latch and cleaned pending" 1 \
+    "$([ -f "$work/run/reload-rejected" ] && [ ! -f "$work/run/reload-pending" ] && [ ! -f "$work/sets/qiankui_cn_old" ] && echo 1 || echo 0)"
+rm -f "$work/reject-reload" "$work/run/reload-rejected"
+
+# P1-5: ipset rename failure -> clean swap-back; rename + swap-back failure -> rescued AND
+# immediately rolled back by a single watchdog tick (not stuck waiting for unsent HUP).
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 expect_success apply
 : >"$work/fail-rename"
@@ -774,8 +925,12 @@ check "double rename+swapback failure preserves _new and pending" 1 \
     "$([ -f "$work/sets/qiankui_cn_new" ] && [ -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
 rm -f "$work/fail-rename-and-swapback" "$work/rename-failed-once"
 expect_success watchdog
-check "watchdog rescues _new into _old when rename succeeds later" 1 \
-    "$([ -f "$work/sets/qiankui_cn_old" ] && [ ! -f "$work/sets/qiankui_cn_new" ] && echo 1 || echo 0)"
+check "watchdog rescues _new and rolls back undelivered reload in one tick" 1 \
+    "$(grep -c 'reconciled undelivered rule reload; restored previous kernel set' "$work/output")"
+check "undelivered rename+swapback rollback restored old set without 1.0.6.0/24" 0 \
+    "$(grep -c '1.0.6.0/24' "$work/sets/qiankui_cn")"
+check "undelivered rename+swapback rollback cleaned _new, _old, and pending" 0 \
+    "$([ -f "$work/sets/qiankui_cn_new" ] || [ -f "$work/sets/qiankui_cn_old" ] || [ -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
 expect_success remove
 check "remove cleans _old, pending, and rejected state" 0 \
     "$([ -f "$work/sets/qiankui_cn_old" ] || [ -f "$work/run/reload-pending" ] || [ -f "$work/run/reload-rejected" ] && echo 1 || echo 0)"
@@ -796,7 +951,7 @@ check "pending cleared after stop reconciliation" 0 \
     "$([ -f "$work/run/reload-pending" ] || [ -f "$work/sets/qiankui_cn_old" ] && echo 1 || echo 0)"
 rm -f "$work/ignore-reload"
 
-# P1-02: truncated .restore and dropped ipset entry abort before swap.
+# P1-02 & P2-6: truncated .restore (sed exits 0!) and dropped ipset entry abort before swap.
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 expect_success apply
 rm -f "$work/stub-hits"
@@ -804,7 +959,8 @@ rm -f "$work/stub-hits"
 printf '114.114.0.0/16\n1.0.8.0/24\n' >"$work/jffs/domestic-cidrs.txt"
 expect_failure reload
 check "fail-sed-restore stub was invoked" 1 "$(grep -c '^sed-stub$' "$work/stub-hits")"
-check "truncated .restore never runs ipset swap" "" "$(grep '^ipset swap' "$work/calls")"
+check "truncated .restore (exit 0) never runs ipset restore" "" "$(grep '^ipset -exist restore' "$work/calls")"
+check "truncated .restore (exit 0) never runs ipset swap" "" "$(grep '^ipset swap' "$work/calls")"
 check "truncated .restore leaves existing qiankui_cn intact" 0 \
     "$(grep -c '1.0.8.0/24' "$work/sets/qiankui_cn")"
 rm -f "$work/fail-sed-restore"
@@ -817,7 +973,25 @@ check "cardinality mismatch leaves existing qiankui_cn intact" 0 \
     "$(grep -c '1.0.8.0/24' "$work/sets/qiankui_cn")"
 rm -f "$work/drop-restore-entry"
 
-# Interrupted pair-commit marker recovered before reload pre-check.
+# P2-3: ip -4 -o addr show failure must abort load_bypass_set instead of installing partial set.
+rm -f "$work/stub-hits"
+: >"$work/fail-ip-addr"
+expect_failure apply
+check "fail-ip-addr stub was invoked" 1 "$(grep -c '^fail-ip-addr-stub$' "$work/stub-hits")"
+check "failed ip addr show never swaps qiankui_bypass" "" \
+    "$(grep '^ipset swap qiankui_bypass_new qiankui_bypass$' "$work/calls")"
+rm -f "$work/fail-ip-addr"
+
+# Interrupted pair-commit marker (including P1-3 same-inode hard-link backup) recovered before reload.
+printf 'old.example\n' >"$work/jffs/direct-domains.txt"
+ln "$work/jffs/direct-domains.txt" "$work/jffs/.direct-domains.txt.prev"
+printf '114.114.0.0/16\n' >"$work/jffs/.direct-cidrs.txt.776"
+printf 'existed .direct-domains.txt.776 .direct-cidrs.txt.776\n' >"$work/jffs/.qiankui-pair-commit"
+echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
+expect_success reload
+check "reload recovers same-inode hard-link pair backup (crash point 1)" "old.example" \
+    "$(cat "$work/jffs/direct-domains.txt")"
+
 printf 'old.example\n' >"$work/jffs/.direct-domains.txt.prev"
 printf 'new.example\n' >"$work/jffs/direct-domains.txt"
 printf '114.114.0.0/16\n' >"$work/jffs/.direct-cidrs.txt.777"
@@ -829,18 +1003,25 @@ check "reload recovers interrupted update-rules pair commit" "old.example" \
 check "reload cleans pair-commit marker and staged files" 0 \
     "$([ -e "$work/jffs/.qiankui-pair-commit" ] || [ -e "$work/jffs/.direct-cidrs.txt.777" ] && echo 1 || echo 0)"
 
-# R3 P2-2b: start_daemon clears old-PID reload-rejected and resyncs qiankui_cn.
+# P1-7 & R3 P2-2b: start_daemon keeps reload-rejected if resync fails, and clears it once
+# resync succeeds.
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"
 expect_success apply
-printf '114.114.0.0/16\n1.0.9.0/24\n' >"$work/jffs/domestic-cidrs.txt"
 printf '999999 2\n' >"$work/run/reload-rejected"
+printf 'not-a-cidr\n' >"$work/jffs/domestic-cidrs.txt"
+expect_success start
+check "start keeps reload-rejected when kernel resync fails" 1 \
+    "$([ -f "$work/run/reload-rejected" ] && echo 1 || echo 0)"
+expect_success stop
+printf '114.114.0.0/16\n1.0.9.0/24\n' >"$work/jffs/domestic-cidrs.txt"
 expect_success start
 check "start clears stale reload-rejected and resyncs qiankui_cn" 1 \
     "$(grep -c '1.0.9.0/24' "$work/sets/qiankui_cn")"
 check "start removed stale reload-rejected" 0 \
     "$([ -f "$work/run/reload-rejected" ] && echo 1 || echo 0)"
 
-# P3-01 & R3 P2-7: mkdir fallback empty-PID recovery, symlink/unwritable QK_RUN, timeout lock safety.
+# P3-01, P1-4, P2-1 & P2-6: QK_RUN validation, mkdir fallback mutual exclusion, and real
+# watchdog lock timeout with pending reconciliation.
 expect_success stop
 ln -s "$work/run" "$work/run-link"
 run_dir="$work/run-link"
@@ -858,18 +1039,61 @@ chmod 700 "$work/run-ro"
 rm -rf "$work/run-ro"
 unset run_dir
 
+# P2-1: qiankui.conf QK_RUN overrides env QK_RUN (same precedence as update-rules.sh).
+mkdir -p "$work/run-env" "$work/run-conf"
+echo "$work/run-conf" >"$work/conf-run-dir"
+run_dir="$work/run-env"
+expect_success apply
+check "qiankui.conf QK_RUN overrides env QK_RUN" 1 \
+    "$([ -e "$work/run-conf/lock" ] && [ ! -e "$work/run-env/lock" ] && echo 1 || echo 0)"
+rm -rf "$work/run-conf" "$work/run-env" "$work/conf-run-dir"
+unset run_dir
+
 disable_flock=1
 mkdir -p "$work/run/lock.d"
 expect_success apply
 check "mkdir fallback reclaims stale empty-PID lock after 3 checks" 1 \
     "$(grep -c 'rules applied' "$work/output")"
-# Live holder lock must NOT be deleted on watchdog timeout.
+
+# P2-6: watchdog lock timeout actually enters lock_within (real pending reload present!).
+cp "$work/sets/qiankui_cn" "$work/sets/qiankui_cn_old"
+printf '999999 1 0 0 0 await-reply 0000 - -\n' >"$work/run/reload-pending"
 mkdir -p "$work/run/lock.d"
 echo "$$" >"$work/run/lock.d/pid"
 expect_success watchdog
-check "watchdog lock timeout does not delete another live holder lock" 1 \
+check "watchdog lock timeout does not delete live holder lock" 1 \
     "$([ -d "$work/run/lock.d" ] && [ "$(cat "$work/run/lock.d/pid")" = "$$" ] && echo 1 || echo 0)"
+check "watchdog lock timeout leaves pending reload untouched while locked" 1 \
+    "$([ -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
 rm -rf "$work/run/lock.d"
+expect_success watchdog
+check "watchdog reconciles pending reload once lock is released" 0 \
+    "$([ -f "$work/run/reload-pending" ] && echo 1 || echo 0)"
+
+# P1-4: two concurrent waiters racing on dead-PID and empty-PID locks under mkdir fallback
+# must never enter the critical section simultaneously.
+: >"$work/cs-overlap-check"
+for stale_kind in dead-pid empty-pid; do
+    rm -rf "$work/run/lock.d" "$work/in-cs" "$work/cs-overlap" "$work/cs-trace"
+    mkdir -p "$work/run/lock.d"
+    [ "$stale_kind" != dead-pid ] || echo 999999 >"$work/run/lock.d/pid"
+    (
+        env QK_CONF="$work/conf" QK_DIR="$work/jffs" QK_RUN="$work/run" QK_RELAY_IPS="20.40.60.80" \
+            QK_COMMIT_SECS="300" QK_DISABLE_FLOCK="1" "$TEST_SH" "$gateway" apply
+    ) >"$work/out.a" 2>&1 &
+    pid_a=$!
+    (
+        env QK_CONF="$work/conf" QK_DIR="$work/jffs" QK_RUN="$work/run" QK_RELAY_IPS="20.40.60.80" \
+            QK_COMMIT_SECS="300" QK_DISABLE_FLOCK="1" "$TEST_SH" "$gateway" apply
+    ) >"$work/out.b" 2>&1 &
+    pid_b=$!
+    rc_a=0; wait "$pid_a" || rc_a=$?
+    rc_b=0; wait "$pid_b" || rc_b=$?
+    check "two gateway waiters reclaim $stale_kind lock cleanly" "0 0" "$rc_a $rc_b"
+    check "two gateway waiters on $stale_kind lock have zero overlap" "0 2" \
+        "$([ -e "$work/cs-overlap" ] && echo 1 || echo 0) $(grep -c '^enter ' "$work/cs-trace" 2>/dev/null || echo 0)"
+done
+rm -f "$work/cs-overlap-check" "$work/out.a" "$work/out.b" "$work/cs-overlap" "$work/cs-trace"
 unset disable_flock
 
 echo 114.114.0.0/16 >"$work/jffs/domestic-cidrs.txt"

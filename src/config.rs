@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Deserializer, Serialize, de, forward_to_deserialize_any};
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use toml::de::{DeTable, DeValue};
 use url::{Host, Url};
@@ -627,21 +628,26 @@ impl RoutingSpec {
         Ok(())
     }
 
-    fn load_domains(&self) -> anyhow::Result<DomainRuleSet> {
+    fn load_domains_with_bytes(&self) -> anyhow::Result<(DomainRuleSet, Option<String>)> {
         let mut builder = self.inline_domains()?;
+        let mut raw = None;
         if let Some(path) = &self.direct_domain_file {
             let max_bytes = DomainRuleSet::DEFAULT_MAX_BYTES;
-            read_rule_file(path, max_bytes)
+            let text = read_rule_file(path, max_bytes)
                 .map_err(anyhow::Error::from)
-                .and_then(|text| Ok(builder.add_text(&text, max_bytes, &RouteAction::Direct)?))
+                .and_then(|text| {
+                    builder.add_text(&text, max_bytes, &RouteAction::Direct)?;
+                    Ok(text)
+                })
                 .with_context(|| format!("direct_domain_file {}", path.display()))?;
+            raw = Some(text);
         }
-        Ok(builder.build())
+        Ok((builder.build(), raw))
     }
 
-    fn load_direct_cidrs(&self) -> anyhow::Result<CidrTable> {
+    fn load_direct_cidrs_with_bytes(&self) -> anyhow::Result<(CidrTable, Option<String>)> {
         let Some(path) = &self.direct_cidr_file else {
-            return Ok(CidrTable::default());
+            return Ok((CidrTable::default(), None));
         };
         let max_bytes = CidrTable::DEFAULT_MAX_BYTES;
         read_rule_file(path, max_bytes)
@@ -650,10 +656,36 @@ impl RoutingSpec {
                 let table = CidrTable::parse_text(&text, max_bytes)?;
                 // A truncated download must not pass as "nothing is domestic".
                 table.validate_sentinels(&[], &[], 1)?;
-                Ok(table)
+                Ok((table, Some(text)))
             })
             .with_context(|| format!("direct_cidr_file {}", path.display()))
     }
+}
+
+/// Computes a deterministic SHA-256 hex digest over the raw rule file contents loaded into
+/// a [`RoutingTable`], or `None` when no rule files are configured.
+fn compute_rules_digest(domains: Option<&str>, cidrs: Option<&str>) -> Option<String> {
+    if domains.is_none() && cidrs.is_none() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for (tag, contents) in [(&b"domains\0"[..], domains), (&b"cidrs\0"[..], cidrs)] {
+        hasher.update(tag);
+        if let Some(text) = contents {
+            hasher.update([1u8]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        } else {
+            hasher.update([0u8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(hex)
 }
 
 /// The `[dns]` section.
@@ -1500,7 +1532,14 @@ impl ResolvedConfig {
 
     /// Loads the rule files and builds the router shared by every routed inbound.
     pub fn build_router(&self) -> anyhow::Result<Router> {
-        self.build_table().map(Router::new)
+        self.build_router_with_digest().map(|(router, _)| router)
+    }
+
+    /// Like [`Self::build_router`], also returning the SHA-256 hex digest of the loaded
+    /// rule files (or `None` when no rule files are configured).
+    pub fn build_router_with_digest(&self) -> anyhow::Result<(Router, Option<String>)> {
+        let (table, digest) = self.build_table_with_digest()?;
+        Ok((Router::new(table), digest))
     }
 
     /// Reads the rule files again and replaces the table in `router`, all or nothing.
@@ -1510,10 +1549,15 @@ impl ResolvedConfig {
     /// far are kept, so this must not run concurrently with a change to them, such as
     /// [`Self::track_relay_addresses`] on another thread.
     pub fn reload_router(&self, router: &Router) -> anyhow::Result<()> {
+        self.reload_router_with_digest(router).map(|_| ())
+    }
+
+    /// Like [`Self::reload_router`], returning the SHA-256 hex digest of the newly loaded
+    /// rule files on success.
+    pub fn reload_router_with_digest(&self, router: &Router) -> anyhow::Result<Option<String>> {
         let current = router.snapshot();
-        let table = self
-            .build_table()?
-            .with_relay_ips(current.relay_ips().iter().copied());
+        let (table, digest) = self.build_table_with_digest()?;
+        let table = table.with_relay_ips(current.relay_ips().iter().copied());
         if let Some(routing) = &self.routing {
             if let Some(path) = &routing.direct_cidr_file {
                 let (inside, outside): (Vec<_>, Vec<_>) = RELOAD_SENTINELS
@@ -1539,7 +1583,7 @@ impl ResolvedConfig {
             }
         }
         router.reload(table);
-        Ok(())
+        Ok(digest)
     }
 
     /// Judges the direct address list of `table` by well-known resolvers, without a running
@@ -1557,12 +1601,13 @@ impl ResolvedConfig {
             .with_context(|| format!("direct_cidr_file {}", path.display()))
     }
 
-    fn build_table(&self) -> anyhow::Result<RoutingTable> {
+    fn build_table_with_digest(&self) -> anyhow::Result<(RoutingTable, Option<String>)> {
         let mut table = RoutingTable::new(DEFAULT_NAME)
             .with_relay_ips(self.relays.iter().flat_map(RelaySpec::fixed_ips));
         for inbound in &self.inbounds {
             table = table.with_default_group(&inbound.name, &inbound.group);
         }
+        let mut digest = None;
         if let Some(routing) = &self.routing {
             let source_rules = routing
                 .rules
@@ -1575,12 +1620,17 @@ impl ResolvedConfig {
                     RuleMatch::Domain(_) => None,
                 })
                 .collect();
+            let (domains, domains_raw) = routing.load_domains_with_bytes().context("[routing]")?;
+            let (cidrs, cidrs_raw) = routing
+                .load_direct_cidrs_with_bytes()
+                .context("[routing]")?;
+            digest = compute_rules_digest(domains_raw.as_deref(), cidrs_raw.as_deref());
             table = table
                 .with_source_rules(source_rules)
-                .with_domains(routing.load_domains().context("[routing]")?)
-                .with_direct_cidrs(routing.load_direct_cidrs().context("[routing]")?);
+                .with_domains(domains)
+                .with_direct_cidrs(cidrs);
         }
-        Ok(table)
+        Ok((table, digest))
     }
 
     /// Keeps the relay addresses in `router` current for relays configured by host
@@ -3679,6 +3729,67 @@ name = "not looked into"
             ["socks5 127.0.0.1:1080 auto", "socks5 127.0.0.1:1081 us"]
         );
         assert!(!desktop.uses_routing());
+        Ok(())
+    }
+
+    #[test]
+    fn rules_digest_tracks_loaded_rule_files_across_reload() -> anyhow::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let cidrs = temporary.path().join("direct-cidrs.txt");
+        let domains = temporary.path().join("direct-domains.txt");
+        fs::write(&cidrs, "114.114.114.114/32\n223.5.5.5/32\n")?;
+        fs::write(&domains, "cn.example\n")?;
+
+        let config_text = format!(
+            r#"
+[[relays]]
+name = "r"
+endpoint = "https://192.0.2.1:8443"
+token = "a-rules-digest-test-token-012345"
+
+[[groups]]
+name = "auto"
+members = ["r"]
+
+[[inbounds]]
+name = "lan"
+kind = "socks5"
+listen = "127.0.0.1:1080"
+group = "auto"
+
+[routing]
+direct_cidr_file = "{}"
+direct_domain_file = "{}"
+"#,
+            cidrs.display(),
+            domains.display(),
+        );
+        let config = ResolvedConfig::from_toml_str(
+            &config_text,
+            Some(temporary.path()),
+            &Overrides::default(),
+        )?;
+        let (router, initial_digest) = config.build_router_with_digest()?;
+        let initial_digest = initial_digest.expect("rule files produce a digest");
+        assert_eq!(initial_digest.len(), 64);
+        assert!(initial_digest.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        fs::write(&cidrs, "114.114.114.114/32\n223.5.5.5/32\n1.0.1.0/24\n")?;
+        let updated_digest = config
+            .reload_router_with_digest(&router)?
+            .expect("updated rule files produce a digest");
+        assert_ne!(updated_digest, initial_digest);
+        assert_eq!(updated_digest.len(), 64);
+
+        // A corrupt reload fails without changing the router table.
+        fs::write(&cidrs, "not-a-cidr\n")?;
+        assert!(config.reload_router_with_digest(&router).is_err());
+        assert!(
+            router
+                .snapshot()
+                .direct_cidrs()
+                .contains("1.0.1.5".parse()?)
+        );
         Ok(())
     }
 }
