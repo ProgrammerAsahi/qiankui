@@ -49,6 +49,24 @@ jobs:
           sh deploy/merlin/test-gateway.sh
           sh deploy/merlin/test-probe-m0.sh
           sh deploy/macos/test-macos.sh
+      - name: Test Merlin scripts under BusyBox ash and BusyBox applets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y busybox-static
+          bb="$(command -v busybox)"
+          shim="$RUNNER_TEMP/busybox-shims"
+          rm -rf "$shim"
+          mkdir -p "$shim"
+          for applet in sh ash awk sed head sort wc cmp ln mktemp tr grep rm mv cat mkdir chmod sleep cut tail diff cp ls id dd basename dirname sync; do
+            ln -s "$bb" "$shim/$applet"
+          done
+          # Prove the shim really invokes BusyBox ash and BusyBox awk.
+          "$shim/ash" --help 2>&1 | grep -qi 'BusyBox'
+          "$shim/awk" --help 2>&1 | grep -qi 'BusyBox'
+          QK_TEST_SH="$shim/ash" QK_TEST_BIN_DIR="$shim" "$shim/ash" deploy/merlin/test-update-rules.sh
+          QK_TEST_SH="$shim/ash" QK_TEST_BIN_DIR="$shim" "$shim/ash" deploy/merlin/test-gateway.sh
       - name: Test Azure token rotation without Azure access
         run: python3 deploy/azure/test_rotate_token.py
       - name: Test CI deployment ordering and release eligibility logic
@@ -234,6 +252,14 @@ jobs:
             --relay target/debug/qiankui-relay \
             --xray "$RUNNER_TEMP/xray" \
             --caddy "$RUNNER_TEMP/caddy"
+      - name: Verify Caddy reload negative control (stripped stream_close_delay drops active WSS)
+        run: |
+          python3 tests/xray_caddy_interop.py \
+            --client target/debug/qiankui \
+            --relay target/debug/qiankui-relay \
+            --xray "$RUNNER_TEMP/xray" \
+            --caddy "$RUNNER_TEMP/caddy" \
+            --reload-negative-control
       - name: Run Rust E2E Xray interoperability test
         env:
           XRAY_BIN: ${{ runner.temp }}/xray

@@ -32,6 +32,8 @@ LC_ALL=C
 export PATH LC_ALL
 
 MAX_SOURCE_BYTES=33554432 # 32 MiB
+MAX_PARSED_BYTES=8388608  # 8 MiB pre-dedup cap before sort -u
+MAX_PARSED_LINES=500000   # 500k pre-dedup lines cap before sort -u
 MAX_RULE_BYTES=4194304    # 4 MiB, the limit of qiankui for a rule file
 
 say() {
@@ -48,10 +50,17 @@ usage() {
     sed -n 's/^#   /  /p' "$0"
 }
 
+is_number() {
+    case $1 in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+}
+
 # ----- Options -----
 
 # The environment beats qiankui.conf, and --rules-dir beats both.
 env_rules_dir=${QK_RULES_DIR:-}
+env_run_dir=${QK_RUN:-}
 : "${QK_DIR:=/jffs/addons/qiankui}"
 : "${QK_CONF:=$QK_DIR/qiankui.conf}"
 if [ -r "$QK_CONF" ]; then
@@ -59,6 +68,7 @@ if [ -r "$QK_CONF" ]; then
     . "$QK_CONF"
 fi
 rules_dir=${env_rules_dir:-${QK_RULES_DIR:-$QK_DIR/rules}}
+run_dir=${env_run_dir:-${QK_RUN:-/tmp/qiankui}}
 
 domains_url='' domains_file='' cidrs_url='' cidrs_file='' pid_file=''
 min_domains=1000
@@ -109,19 +119,173 @@ check_minimum --min-cidrs "$min_cidrs"
 [ -n "$domains_url$domains_file$cidrs_url$cidrs_file" ] ||
     die "no source given; see --help"
 
-# ----- Temporary files -----
+# ----- Locking and temporary files -----
 
 # Downloads stay out of the rules directory, which usually is a small flash partition.
 work_dir=
-staged_domains=$rules_dir/.direct-domains.txt.$$
-staged_cidrs=$rules_dir/.direct-cidrs.txt.$$
+staged_domains_name=.direct-domains.txt.$$
+staged_cidrs_name=.direct-cidrs.txt.$$
+staged_domains=$rules_dir/$staged_domains_name
+staged_cidrs=$rules_dir/$staged_cidrs_name
+pair_backup=$rules_dir/.direct-domains.txt.prev
+pair_marker=$rules_dir/.qiankui-pair-commit
+
+update_lock=$run_dir/update-rules.lock
+merlin_lock=$run_dir/lock
+update_lock_held=0
+merlin_lock_held=0
+commit_state=idle
+pair_prior_state=
+
+dir_owned_by_me() {
+    dom_me=$(id -u 2>/dev/null) || return 1
+    dom_info=$(ls -ldn "$1" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    set -- $dom_info
+    case ${1:-} in
+        d*) ;;
+        *) return 1 ;;
+    esac
+    [ "${3:-}" = "$dom_me" ]
+}
+
+make_run_dir() {
+    [ ! -L "$run_dir" ] || die "$run_dir must not be a symbolic link"
+    if [ ! -e "$run_dir" ]; then
+        (umask 077 && mkdir -p "$run_dir") || die "cannot create $run_dir"
+    fi
+    [ ! -L "$run_dir" ] && [ -d "$run_dir" ] || die "$run_dir is not a directory"
+    dir_owned_by_me "$run_dir" || die "$run_dir is not owned by the current user"
+    [ -w "$run_dir" ] || die "$run_dir is not writable"
+}
+
+resolve_flock() {
+    [ "${QK_DISABLE_FLOCK:-0}" != 1 ] || return 1
+    (PATH=/sbin:/usr/sbin:/bin:/usr/bin:/opt/bin; command -v flock) 2>/dev/null
+}
+
+# acquire_dir_lock <lock_base> <timeout_secs>
+acquire_dir_lock() {
+    adl_dir=$1.d
+    adl_timeout=$2
+    adl_tries=0
+    adl_empty=0
+    until mkdir "$adl_dir" 2>/dev/null; do
+        [ -d "$adl_dir" ] || die "cannot create lock $adl_dir"
+        adl_owner=$(cat "$adl_dir/pid" 2>/dev/null)
+        adl_tries=$((adl_tries + 1))
+        if is_number "$adl_owner" && [ "$adl_owner" -ge 1 ]; then
+            adl_empty=0
+            if ! kill -0 "$adl_owner" 2>/dev/null; then
+                rm -rf "$adl_dir"
+                continue
+            fi
+        else
+            adl_empty=$((adl_empty + 1))
+            if [ "$adl_empty" -ge 3 ]; then
+                adl_owner=$(cat "$adl_dir/pid" 2>/dev/null)
+                if ! is_number "$adl_owner" || [ "$adl_owner" -lt 1 ]; then
+                    rm -rf "$adl_dir"
+                    adl_empty=0
+                    continue
+                fi
+                adl_empty=0
+            fi
+        fi
+        [ "$adl_tries" -lt "$adl_timeout" ] || return 1
+        sleep 1
+    done
+    if ! printf '%s\n' "$$" >"$adl_dir/pid"; then
+        rm -rf "$adl_dir"
+        die "cannot write lock pid in $adl_dir"
+    fi
+    return 0
+}
+
+lock_update() {
+    make_run_dir
+    if flock_bin=$(resolve_flock); then
+        exec 8>"$update_lock" || die "cannot open $update_lock"
+        lu_tries=0
+        until "$flock_bin" -n 8; do
+            lu_tries=$((lu_tries + 1))
+            [ "$lu_tries" -lt 5 ] || die "another update-rules run is already in progress"
+            sleep 1
+        done
+        return 0
+    fi
+    acquire_dir_lock "$update_lock" 5 ||
+        die "another update-rules run is already in progress"
+    update_lock_held=1
+}
+
+lock_merlin() {
+    make_run_dir
+    if flock_bin=$(resolve_flock); then
+        exec 9>"$merlin_lock" || die "cannot open $merlin_lock"
+        lm_tries=0
+        until "$flock_bin" -n 9; do
+            lm_tries=$((lm_tries + 1))
+            [ "$lm_tries" -lt 60 ] || die "another qiankui command is still holding $merlin_lock"
+            sleep 1
+        done
+        return 0
+    fi
+    acquire_dir_lock "$merlin_lock" 60 ||
+        die "another qiankui command is still holding $merlin_lock"
+    merlin_lock_held=1
+}
+
+unlock_merlin() {
+    if [ "$merlin_lock_held" = 1 ]; then
+        rm -rf "$merlin_lock.d"
+        merlin_lock_held=0
+    else
+        exec 9>&- 2>/dev/null || true
+    fi
+}
+
+unlock_update() {
+    if [ "$update_lock_held" = 1 ]; then
+        rm -rf "$update_lock.d"
+        update_lock_held=0
+    else
+        exec 8>&- 2>/dev/null || true
+    fi
+}
+
+restore_pair_domains() {
+    if [ "$pair_prior_state" = existed ]; then
+        [ -f "$pair_backup" ] && mv -f "$pair_backup" "$rules_dir/direct-domains.txt" || return 1
+    else
+        rm -f "$rules_dir/direct-domains.txt" || return 1
+    fi
+    return 0
+}
 
 cleanup() {
+    if [ "$commit_state" = domains_moved ]; then
+        if restore_pair_domains; then
+            rm -f "$pair_backup" "$pair_marker"
+            sync
+        else
+            say "error: could not restore $rules_dir/direct-domains.txt during cleanup; backup kept" >&2
+        fi
+    fi
     [ -z "$work_dir" ] || rm -rf "$work_dir"
-    [ "$dry_run" = 1 ] || rm -f "$staged_domains" "$staged_cidrs"
+    if [ "$dry_run" != 1 ]; then
+        rm -f "$staged_domains" "$staged_cidrs"
+        if [ "$commit_state" != domains_moved ] && [ "$commit_state" != rollback_failed ]; then
+            rm -f "$pair_backup" "$pair_marker"
+        fi
+    fi
+    unlock_merlin
+    unlock_update
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+[ "$dry_run" = 1 ] || lock_update
 
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/qiankui-rules.XXXXXX") ||
     die "cannot create a temporary directory"
@@ -132,33 +296,70 @@ file_size() {
     echo $(($(wc -c <"$1")))
 }
 
+require_head_bytes() {
+    head -c 1 </dev/null >/dev/null 2>&1 ||
+        die "head -c is required to enforce streaming download size limits"
+}
+
+# cap_stream <max_bytes> <output_file>: writes at most max_bytes + 1 bytes so an
+# oversize source stops early without filling /tmp.
+cap_stream() {
+    head -c $(($1 + 1)) >"$2"
+}
+
 # download <url> <output file>
 download() {
-    if command -v curl >/dev/null 2>&1; then
+    dl_rc_file=$work_dir/dl.rc
+    rm -f "$dl_rc_file" "$2"
+    if [ "${QK_DISABLE_CURL:-0}" != 1 ] && command -v curl >/dev/null 2>&1; then
         # A redirect must not turn an encrypted download into a plain one.
         case $1 in
             https://*) redirects='=https' ;;
             *) redirects='=http,https' ;;
         esac
-        curl -fsSL --proto '=http,https' --proto-redir "$redirects" --connect-timeout 20 \
-            --max-time 300 --max-filesize "$MAX_SOURCE_BYTES" -o "$2" "$1"
+        (
+            dl_rc=0
+            curl -fsSL --proto '=http,https' --proto-redir "$redirects" --connect-timeout 20 \
+                --max-time 300 --max-filesize "$MAX_SOURCE_BYTES" "$1" || dl_rc=$?
+            printf '%d\n' "$dl_rc" >"$dl_rc_file"
+        ) | cap_stream "$MAX_SOURCE_BYTES" "$2"
+        cap_rc=$?
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 30 -O "$2" "$1"
+        (
+            dl_rc=0
+            wget -q -T 30 -O - "$1" || dl_rc=$?
+            printf '%d\n' "$dl_rc" >"$dl_rc_file"
+        ) | cap_stream "$MAX_SOURCE_BYTES" "$2"
+        cap_rc=$?
     else
         die "neither curl nor wget was found"
     fi
+    if [ -f "$2" ] && [ "$(file_size "$2")" -gt "$MAX_SOURCE_BYTES" ]; then
+        return 2
+    fi
+    [ "$cap_rc" -eq 0 ] || return 1
+    [ -s "$dl_rc_file" ] || return 1
+    dl_rc=$(cat "$dl_rc_file" 2>/dev/null)
+    [ "$dl_rc" = 0 ] && [ -f "$2" ]
 }
 
 # fetch <what> <url or empty> <file or empty> <output file>
 fetch() {
+    require_head_bytes
     if [ -n "$2" ]; then
         case $2 in
             http://* | https://*) ;;
             *) die "$1 list: the URL must start with https:// or http://" ;;
         esac
-        download "$2" "$4" && [ -f "$4" ] || die "$1 list: could not download $2"
+        download "$2" "$4"
+        fetch_rc=$?
+        [ "$fetch_rc" -ne 2 ] || die "$1 list: the source is too large"
+        [ "$fetch_rc" -eq 0 ] || die "$1 list: could not download $2"
     else
-        [ -f "$3" ] && cat "$3" >"$4" || die "$1 list: could not read $3"
+        [ -f "$3" ] && [ -r "$3" ] || die "$1 list: could not read $3"
+        [ "$(file_size "$3")" -le "$MAX_SOURCE_BYTES" ] ||
+            die "$1 list: the source is too large"
+        cap_stream "$MAX_SOURCE_BYTES" "$4" <"$3" || die "$1 list: could not read $3"
     fi
     [ "$(file_size "$4")" -le "$MAX_SOURCE_BYTES" ] || die "$1 list: the source is too large"
     case $(awk 'NF { print substr($1, 1, 1); exit }' "$4") in
@@ -170,7 +371,7 @@ fetch() {
 
 # Accepts exactly the names that qiankui accepts, so the result always loads.
 parse_domains() {
-    awk '
+    awk -v max_bytes="$MAX_PARSED_BYTES" -v max_lines="$MAX_PARSED_LINES" '
         function reject() {
             text = substr($0, 1, 60)
             gsub(/[^ -~]/, "?", text)
@@ -178,7 +379,7 @@ parse_domains() {
             bad = 1
             exit 1
         }
-        function emit(prefix, name,    labels, count, i) {
+        function emit(prefix, name,    labels, count, i, line) {
             sub(/[.]$/, "", name)
             count = split(name, labels, ".")
             if (count < 1 || length(name) > 253) reject()
@@ -187,7 +388,15 @@ parse_domains() {
                     labels[i] ~ /^-/ || labels[i] ~ /-$/) reject()
             # Resolvers may read a numeric last label as part of an IPv4 address.
             if (labels[count] ~ /^[0-9]+$/ || labels[count] ~ /^0x[0-9a-f]*$/) reject()
-            print prefix name
+            line = prefix name
+            out_lines++
+            out_bytes += length(line) + 1
+            if (out_lines > max_lines || out_bytes > max_bytes) {
+                print "parsed domain entries exceed the limit before sorting" > "/dev/stderr"
+                bad = 1
+                exit 1
+            }
+            print line
         }
         {
             sub(/#.*/, "")
@@ -210,7 +419,7 @@ parse_domains() {
 }
 
 parse_cidrs() {
-    awk '
+    awk -v max_bytes="$MAX_PARSED_BYTES" -v max_lines="$MAX_PARSED_LINES" '
         function reject() {
             text = substr($0, 1, 60)
             gsub(/[^ -~]/, "?", text)
@@ -228,10 +437,18 @@ parse_cidrs() {
             }
             return value
         }
-        function emit(ip, prefix) {
+        function emit(ip, prefix,    line) {
             # Single octets, because some versions of awk only print 31-bit integers.
-            print int(ip / 16777216) "." int(ip / 65536) % 256 "." int(ip / 256) % 256 \
+            line = int(ip / 16777216) "." int(ip / 65536) % 256 "." int(ip / 256) % 256 \
                 "." ip % 256 "/" prefix
+            out_lines++
+            out_bytes += length(line) + 1
+            if (out_lines > max_lines || out_bytes > max_bytes) {
+                print "parsed IPv4 entries exceed the limit before sorting" > "/dev/stderr"
+                bad = 1
+                exit 1
+            }
+            print line
         }
         # Splits any range into the largest aligned blocks.
         function emit_range(ip, count,    size, prefix) {
@@ -246,6 +463,10 @@ parse_cidrs() {
                 ip += size
                 count -= size
             }
+        }
+        BEGIN {
+            pow2[0] = 1
+            for (p = 1; p <= 31; p++) pow2[p] = pow2[p - 1] * 2
         }
         {
             sub(/#.*/, "")
@@ -276,7 +497,7 @@ parse_cidrs() {
                 prefix = part[2] + 0
             }
             start = parse_ip(part[1])
-            if (parts > 2 || start < 0 || start % (2 ^ (32 - prefix)) != 0) reject()
+            if (parts > 2 || start < 0 || start % pow2[32 - prefix] != 0) reject()
             emit(start, prefix)
         }
         END {
@@ -290,10 +511,20 @@ parse_cidrs() {
 build() {
     list=$work_dir/$1
     fetch "$1" "$3" "$4" "$list.source"
-    "$2" "$list.source" >"$list.parsed" ||
+    if ! "$2" "$list.source" >"$list.parsed" 2>"$list.parse.err"; then
+        parse_err=$(cat "$list.parse.err" 2>/dev/null)
+        [ -z "$parse_err" ] || printf '%s\n' "$parse_err" >&2
         die "$1 list: the source is invalid; nothing was changed"
-    rm -f "$list.source"
-    sort -u "$list.parsed" >"$list" || die "$1 list: could not sort the entries"
+    fi
+    if [ -s "$list.parse.err" ]; then
+        cat "$list.parse.err" >&2
+    fi
+    rm -f "$list.source" "$list.parse.err"
+    if sort -T "$work_dir" </dev/null >/dev/null 2>&1; then
+        sort -u -T "$work_dir" "$list.parsed" >"$list" || die "$1 list: could not sort the entries"
+    else
+        sort -u "$list.parsed" >"$list" || die "$1 list: could not sort the entries"
+    fi
     rm -f "$list.parsed"
     count=$(($(wc -l <"$list")))
     [ "$count" -ge "$5" ] ||
@@ -308,6 +539,79 @@ build() {
 stage() {
     cat "$work_dir/$1" >"$2" && chmod 644 "$2" ||
         die "could not write to $rules_dir; nothing was changed"
+}
+
+# Recovers an interrupted paired commit under the shared install lock before cmp -s.
+recover_interrupted_pair() {
+    [ -f "$pair_marker" ] || return 0
+    rp_state= rp_dom= rp_cid= rp_extra=
+    read -r rp_state rp_dom rp_cid rp_extra <"$pair_marker" 2>/dev/null || true
+    rp_valid=1
+    case $rp_state in
+        existed | absent) ;;
+        *) rp_valid=0 ;;
+    esac
+    case $rp_dom in
+        .direct-domains.txt.[0-9]*)
+            case ${rp_dom#.direct-domains.txt.} in
+                '' | *[!0-9]*) rp_valid=0 ;;
+            esac
+            ;;
+        *) rp_valid=0 ;;
+    esac
+    case $rp_cid in
+        .direct-cidrs.txt.[0-9]*)
+            case ${rp_cid#.direct-cidrs.txt.} in
+                '' | *[!0-9]*) rp_valid=0 ;;
+            esac
+            ;;
+        *) rp_valid=0 ;;
+    esac
+    [ -z "$rp_extra" ] || rp_valid=0
+    if [ "$rp_valid" != 1 ]; then
+        rm -f "$pair_backup" "$pair_marker"
+        say "warning: removed malformed pair-commit marker" >&2
+        return 0
+    fi
+    if [ -e "$rules_dir/$rp_cid" ]; then
+        if [ "$rp_state" = existed ]; then
+            [ -f "$pair_backup" ] && mv -f "$pair_backup" "$rules_dir/direct-domains.txt" ||
+                die "could not restore $rules_dir/direct-domains.txt from interrupted update"
+        else
+            rm -f "$rules_dir/direct-domains.txt" ||
+                die "could not remove partial $rules_dir/direct-domains.txt from interrupted update"
+        fi
+        rm -f "$rules_dir/$rp_dom" "$rules_dir/$rp_cid" "$pair_backup" "$pair_marker"
+        sync
+        say "recovered interrupted rule update in $rules_dir"
+    else
+        rm -f "$rules_dir/$rp_dom" "$pair_backup" "$pair_marker"
+        sync
+        say "cleaned completed rule update marker in $rules_dir"
+    fi
+}
+
+# Cleans stray .direct-*.txt.<pid> files from crashes before marker creation (under inner lock).
+clean_stray_staged() {
+    for stray in "$rules_dir"/.direct-domains.txt.[0-9]* "$rules_dir"/.direct-cidrs.txt.[0-9]*; do
+        [ -e "$stray" ] || continue
+        stray_base=$(basename "$stray")
+        case $stray_base in
+            "$staged_domains_name" | "$staged_cidrs_name") continue ;;
+            .direct-domains.txt.*)
+                case ${stray_base#.direct-domains.txt.} in
+                    '' | *[!0-9]*) continue ;;
+                esac
+                ;;
+            .direct-cidrs.txt.*)
+                case ${stray_base#.direct-cidrs.txt.} in
+                    '' | *[!0-9]*) continue ;;
+                esac
+                ;;
+            *) continue ;;
+        esac
+        rm -f "$stray"
+    done
 }
 
 notify() {
@@ -338,13 +642,81 @@ if [ "$dry_run" = 1 ]; then
 fi
 
 mkdir -p "$rules_dir" || die "cannot create $rules_dir"
-[ -z "$with_domains" ] || stage domains "$staged_domains"
-[ -z "$with_cidrs" ] || stage cidrs "$staged_cidrs"
-# The data has to be on the disk before the names point to it.
-sync
-[ -z "$with_domains" ] || mv -f "$staged_domains" "$rules_dir/direct-domains.txt" ||
-    die "could not replace $rules_dir/direct-domains.txt; nothing was changed"
-[ -z "$with_cidrs" ] || mv -f "$staged_cidrs" "$rules_dir/direct-cidrs.txt" ||
-    die "could not replace $rules_dir/direct-cidrs.txt"
+lock_merlin
+recover_interrupted_pair
+clean_stray_staged
+
+domains_changed=0
+cidrs_changed=0
+if [ -n "$with_domains" ]; then
+    if [ ! -f "$rules_dir/direct-domains.txt" ] ||
+        ! cmp -s "$work_dir/domains" "$rules_dir/direct-domains.txt"; then
+        domains_changed=1
+    fi
+fi
+if [ -n "$with_cidrs" ]; then
+    if [ ! -f "$rules_dir/direct-cidrs.txt" ] ||
+        ! cmp -s "$work_dir/cidrs" "$rules_dir/direct-cidrs.txt"; then
+        cidrs_changed=1
+    fi
+fi
+
+if [ "$domains_changed" = 0 ] && [ "$cidrs_changed" = 0 ]; then
+    unlock_merlin
+    say "lists are already up to date in $rules_dir"
+    [ -z "$pid_file" ] || notify
+    exit 0
+fi
+
+[ "$domains_changed" = 0 ] || stage domains "$staged_domains"
+[ "$cidrs_changed" = 0 ] || stage cidrs "$staged_cidrs"
+
+if [ "$domains_changed" = 1 ] && [ "$cidrs_changed" = 1 ]; then
+    if [ -f "$rules_dir/direct-domains.txt" ]; then
+        pair_prior_state=existed
+        ln -f "$rules_dir/direct-domains.txt" "$pair_backup" 2>/dev/null ||
+            { cat "$rules_dir/direct-domains.txt" >"$pair_backup" && chmod 644 "$pair_backup"; } ||
+            die "could not create rollback backup in $rules_dir; nothing was changed"
+    else
+        pair_prior_state=absent
+    fi
+    printf '%s %s %s\n' "$pair_prior_state" "$staged_domains_name" "$staged_cidrs_name" \
+        >"$pair_marker" || die "could not write commit marker in $rules_dir; nothing was changed"
+    # The data, backup, and marker have to be on disk before either rename happens.
+    sync
+    trap '' HUP INT TERM
+    if ! mv -f "$staged_domains" "$rules_dir/direct-domains.txt"; then
+        rm -f "$pair_backup" "$pair_marker"
+        trap 'exit 1' HUP INT TERM
+        die "could not replace $rules_dir/direct-domains.txt; nothing was changed"
+    fi
+    commit_state=domains_moved
+    if ! mv -f "$staged_cidrs" "$rules_dir/direct-cidrs.txt"; then
+        if restore_pair_domains; then
+            commit_state=rolled_back
+            rm -f "$pair_backup" "$pair_marker" "$staged_cidrs"
+            sync
+            trap 'exit 1' HUP INT TERM
+            die "could not replace $rules_dir/direct-cidrs.txt; restored previous $rules_dir/direct-domains.txt"
+        fi
+        commit_state=rollback_failed
+        trap 'exit 1' HUP INT TERM
+        die "could not replace $rules_dir/direct-cidrs.txt and could not restore $rules_dir/direct-domains.txt; backup kept for recovery"
+    fi
+    commit_state=done
+    rm -f "$pair_backup" "$pair_marker"
+    sync
+    trap 'exit 1' HUP INT TERM
+else
+    # The data has to be on the disk before the name points to it.
+    sync
+    [ "$domains_changed" = 0 ] || mv -f "$staged_domains" "$rules_dir/direct-domains.txt" ||
+        die "could not replace $rules_dir/direct-domains.txt; nothing was changed"
+    [ "$cidrs_changed" = 0 ] || mv -f "$staged_cidrs" "$rules_dir/direct-cidrs.txt" ||
+        die "could not replace $rules_dir/direct-cidrs.txt; nothing was changed"
+    sync
+fi
+
+unlock_merlin
 say "installed in $rules_dir"
 [ -z "$pid_file" ] || notify

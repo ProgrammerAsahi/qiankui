@@ -1067,15 +1067,41 @@ async fn c20b_saturated_primary_keeps_heartbeat_alive_across_breaker_open_and_de
     )
     .unwrap();
     let mut held = heartbeat(&mut beats, &monitor).await;
+    timeout(WAIT, async {
+        while stalled_probe_accepts.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        stalled_probe_accepts.load(Ordering::SeqCst),
+        2,
+        "initial monitor heartbeat must have dialed silent backup once"
+    );
+    assert_eq!(monitor.phase(), HealthPhase::Healthy);
     for round in 1..=FAIL_THRESHOLD * 2 {
         drop(held);
         held = heartbeat(&mut beats, &monitor).await;
+        let expected = 2 + round as usize;
+        timeout(WAIT, async {
+            while stalled_probe_accepts.load(Ordering::SeqCst) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            stalled_probe_accepts.load(Ordering::SeqCst),
+            expected,
+            "round {round}: silent backup must participate in every monitor round"
+        );
         assert_eq!(monitor.phase(), HealthPhase::Healthy, "round {round}");
     }
-    assert!(
-        stalled_probe_accepts.load(Ordering::SeqCst) > (FAIL_THRESHOLD * 2) as usize,
-        "silent backup must participate in every monitor round, observed {}",
-        stalled_probe_accepts.load(Ordering::SeqCst)
+    assert_eq!(
+        stalled_probe_accepts.load(Ordering::SeqCst),
+        2 + (FAIL_THRESHOLD * 2) as usize,
+        "silent backup must participate in every monitor round"
     );
     assert_eq!(group.health("primary"), Some(HealthState::Open));
     assert_eq!(group.health("backup"), Some(HealthState::Healthy));

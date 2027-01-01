@@ -274,7 +274,7 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
    /jffs/addons/qiankui/qiankui-merlin.sh start
    cru a qiankui_wd "* * * * * /jffs/addons/qiankui/qiankui-merlin.sh watchdog"
    ```
-   看门狗每分钟运行一次。如果进程已经不在（例如崩溃或内存耗尽），它会写一条系统日志并重新启动进程。客户端正常运行时，以及主动 `stop` 之后，它都保持安静：`stop` 会留下标记 `/tmp/qiankui/stopped`，执行 `start`、`upgrade`、`rollback` 或重启路由器后清除。它不会重启卡死的进程；那种情况由 15 秒开关恢复直连。
+   看门狗每分钟运行一次。如果进程已经不在（例如崩溃或内存耗尽），它会写一条系统日志并重新启动进程；即使客户端正常运行，它也会自动对账超时的规则重载（客户端迟到确认则清理快照，迟到拒绝则换回旧内核集合）。其余情况下在客户端运行时及主动 `stop` 后都保持安静：`stop` 会留下标记 `/tmp/qiankui/stopped`，执行 `start`、`upgrade`、`rollback` 或重启路由器后清除。它不会重启卡死的进程；那种情况由 15 秒开关恢复直连。
 3. **查看运行健康与节点状态**：
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh status
@@ -283,8 +283,8 @@ QK_STRICT_SRC="192.168.50.200"   # IPv4 地址或 CIDR，用空格分隔
    ```sh
    /jffs/addons/qiankui/qiankui-merlin.sh reload
    ```
-   客户端运行时，Merlin 会在更新内核集合前执行可用的 `qiankui check`，并要求状态文件中有规则版本号。发送 `SIGHUP` 后，脚本最多等待五秒，确认版本号递增。客户端拒绝重载时会保留上一份分流规则表。若内核集合已更新，但客户端拒绝重载或确认超时，脚本会返回错误，提示尚未确认两层同步。可用 `status` 查看规则版本号和重载错误。客户端停止时，`reload` 仅更新内核集合。
-5. **更新规则列表**：`update-rules.sh` 可从 dnsmasq 格式或纯文本的域名列表，以及 APNIC 格式或纯文本的 IPv4 列表，在 `/jffs/addons/qiankui/rules` 中生成 `direct-domains.txt` 与 `direct-cidrs.txt`。下载失败、存在无效行或条目过少时，现有文件保持不变。
+   客户端运行时，Merlin 会先恢复可能因断电中断的双规则文件提交，并在更新内核集合前执行可用的 `qiankui check`，同时要求状态文件中有规则版本号。切换内核集合时旧集保留在 `qiankui_cn_old`，发送 `SIGHUP` 后最多等待五秒确认版本号递增。若客户端拒绝重载，脚本会立即将 `qiankui_cn_old` 换回 `qiankui_cn` 并写入拒绝锁存标记，防止后续 `nat-start`/`wan-event` 自动 `apply` 把被拒文件重新载入内核，直至更新版本确认成功或客户端重启。若五秒内尚未确认，脚本会保留 `qiankui_cn_old` 与 `/tmp/qiankui/reload-pending`，由下一分钟的 `watchdog` 或再次 `reload` 依据客户端最终结果自动提交或回滚。可用 `status` 查看规则版本号、重载错误以及待对账/已拒绝状态。客户端停止时，`reload` 仅更新内核集合。
+5. **更新规则列表**：`update-rules.sh` 可从 dnsmasq 格式或纯文本的域名列表，以及 APNIC 格式或纯文本的 IPv4 列表，在 `/jffs/addons/qiankui/rules` 中生成 `direct-domains.txt` 与 `direct-cidrs.txt`。脚本串行化并发更新，在写入 `/tmp` 与排序前即实施流式上限拦截（源 32 MiB、解析中间结果 8 MiB / 50 万行、最终列表 4 MiB），内容无变化时跳过闪存重写，并与 `qiankui-merlin.sh` 共用 `/tmp/qiankui/lock` 安装锁及双文件成对提交回滚与崩溃恢复（下次运行 `update-rules.sh`、`start` 或 `reload` 自动恢复）。下载失败、存在无效行或条目过少时，现有文件保持不变。
    ```sh
    /jffs/addons/qiankui/update-rules.sh \
      --domains-url https://lists.example.com/domestic-domains.conf \

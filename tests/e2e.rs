@@ -636,7 +636,7 @@ async fn serve_config(
 fn h2_options(relay_port: u16, ca: &Path) -> anyhow::Result<H2StreamOptions> {
     Ok(H2StreamOptions {
         ca_path: Some(ca.to_path_buf()),
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: STEP,
         ..H2StreamOptions::new(
             format!("https://127.0.0.1:{relay_port}"),
             Token::parse(TOKEN)?,

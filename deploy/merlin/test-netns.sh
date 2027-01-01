@@ -590,18 +590,21 @@ test_strict_first_apply() {
         unset relay_ips
     done
 
-    # Astra P1-3: an existing guard covering only one source (or missing its non-TCP reject)
-    # must still be rebuilt before load_sets dies when a new strict source is added or a
-    # rule is missing.
+    # Astra P1-3 + P2-2: an existing guard covering only one source (or missing its non-TCP
+    # reject) must still be rebuilt before load_sets dies when a new strict source is added
+    # or a rule is missing. Probe the listening UDP/3478 responder with positive controls
+    # before each negative assertion.
     strict_src=$STRICT
     expect_success apply
+    check "P2-2: ordinary source reaches UDP/3478 directly before strict applies" direct-udp \
+        "$(ask udp "$OVERSEAS" 3478 "$ORDINARY")"
     strict_src="$STRICT $ORDINARY"
     relay_ips="$RELAY invalid"
     expect_failure apply
     check "P1-3: newly added strict source TCP is refused after failed apply" refused \
         "$(ask tcp "$OVERSEAS" 22 "$ORDINARY")"
-    check "P1-3: newly added strict source UDP is refused after failed apply" refused \
-        "$(ask udp "$OVERSEAS" 1234 "$ORDINARY")"
+    check "P1-3: newly added strict source UDP/3478 is refused after failed apply" refused \
+        "$(ask udp "$OVERSEAS" 3478 "$ORDINARY")"
     check "P1-3: original strict source stays refused" refused \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
     unset relay_ips
@@ -612,10 +615,12 @@ test_strict_first_apply() {
     expect_success apply
     in_router iptables -t filter -D QIANKUI_STRICT -s "$STRICT" \
         -j REJECT --reject-with icmp-port-unreachable || exit 1
+    check "P2-2: removing non-TCP REJECT lets strict reach UDP/3478 directly" direct-udp \
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     relay_ips="$RELAY invalid"
     expect_failure apply
     check "P1-3: partial chain missing UDP REJECT is rebuilt before failing" refused \
-        "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     unset relay_ips
 
     # Prepend a firmware LAN ACCEPT rule ahead of an otherwise complete QIANKUI_STRICT
@@ -624,14 +629,16 @@ test_strict_first_apply() {
     strict_src=$STRICT
     expect_success apply
     in_router iptables -t filter -I FORWARD 1 -i br0 -m comment --comment 'firmware shadow' -j ACCEPT || exit 1
-    check "P1-3: firmware rule ahead of QIANKUI_STRICT shadows strict guard" direct \
+    check "P1-3: firmware rule ahead of QIANKUI_STRICT shadows strict guard (TCP)" direct \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
+    check "P2-2: firmware rule ahead of QIANKUI_STRICT shadows strict guard (UDP/3478)" direct-udp \
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     relay_ips="$RELAY invalid"
     expect_failure apply
     check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (TCP)" refused \
         "$(ask tcp "$OVERSEAS" 22 "$STRICT")"
-    check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (UDP)" refused \
-        "$(ask udp "$OVERSEAS" 1234 "$STRICT")"
+    check "P1-3: shadowed strict guard is restored ahead of firmware ACCEPT (UDP/3478)" refused \
+        "$(ask udp "$OVERSEAS" 3478 "$STRICT")"
     in_router iptables -t filter -D FORWARD -i br0 -m comment --comment 'firmware shadow' -j ACCEPT || exit 1
     unset relay_ips
 

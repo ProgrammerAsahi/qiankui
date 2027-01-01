@@ -676,6 +676,7 @@ def check_xray_mode(
     dns_server: MockDnsServer,
     mode: str,
     strip_stream_close_delay: bool = False,
+    expect_reload_drop: bool = False,
 ) -> None:
     config_file = work / f"xray-{mode}.json"
     log = work / f"xray-{mode}.log"
@@ -710,17 +711,18 @@ def check_xray_mode(
 
         # Full WSS checks: 8 MiB upload+download (Opus #10), UDP/53 DNS (Opus #11 / Astra E2),
         # and real `caddy reload` active-stream continuity (Astra N7).
-        socks5_bulk_echo(socks_port, echo_port, BULK_BYTES, "xray-wss-8mib")
-        print("ok    Xray Caddy WSS relays 8 MiB upload + 8 MiB download with exact SHA-256")
+        if not expect_reload_drop:
+            socks5_bulk_echo(socks_port, echo_port, BULK_BYTES, "xray-wss-8mib")
+            print("ok    Xray Caddy WSS relays 8 MiB upload + 8 MiB download with exact SHA-256")
 
-        before_dns = dns_server.count()
-        socks5_udp_dns(socks_port, "interop-xray.test", dns_server.answer_ip)
-        after_dns = dns_server.count()
-        if after_dns != before_dns + 1:
-            raise RuntimeError(
-                f"Xray UDP/53 DNS expected exactly +1 upstream query, got {before_dns} -> {after_dns}"
-            )
-        print(f"ok    Xray Caddy WSS relays UDP/53 DNS byte-for-byte (upstream queries {before_dns} -> {after_dns})")
+            before_dns = dns_server.count()
+            socks5_udp_dns(socks_port, "interop-xray.test", dns_server.answer_ip)
+            after_dns = dns_server.count()
+            if after_dns != before_dns + 1:
+                raise RuntimeError(
+                    f"Xray UDP/53 DNS expected exactly +1 upstream query, got {before_dns} -> {after_dns}"
+                )
+            print(f"ok    Xray Caddy WSS relays UDP/53 DNS byte-for-byte (upstream queries {before_dns} -> {after_dns})")
 
         # Astra N7 + Opus P1: Hold an active WSS transfer across an effective `caddy reload`
         # with an observable semantic route change and confirm the new config actually loaded.
@@ -770,19 +772,44 @@ def check_xray_mode(
             if "load complete" not in reload_log:
                 raise RuntimeError(f"Caddy log did not confirm config load complete: {reload_log[-400:]!r}")
 
-            chunk2 = os.urandom(64 * 1024)
-            sock.sendall(chunk2)
-            if recv_exact(sock, len(chunk2)) != chunk2:
-                raise RuntimeError("post-reload active WSS chunk mismatch")
-            sock.shutdown(socket.SHUT_WR)
-            if sock.recv(1) != b"":
-                raise RuntimeError("post-reload active WSS stream did not end cleanly after half-close")
+            if expect_reload_drop:
+                # Negative control (Opus P2-2): with stream_close_delay stripped, Caddy
+                # must drop the active WSS stream promptly on reload (loop up to 5s to
+                # absorb async shutdown propagation without racing a single write).
+                dropped = False
+                deadline = time.monotonic() + 5.0
+                sock.settimeout(1.0)
+                while time.monotonic() < deadline:
+                    try:
+                        chunk2 = os.urandom(64 * 1024)
+                        sock.sendall(chunk2)
+                        if recv_exact(sock, len(chunk2)) != chunk2:
+                            raise RuntimeError("negative-control active WSS stream returned corrupted bytes")
+                    except (EOFError, ConnectionResetError, BrokenPipeError):
+                        dropped = True
+                        break
+                    time.sleep(0.1)
+                if not dropped:
+                    raise RuntimeError(
+                        "negative-control failed: active Xray WSS stream survived 5s after reload without stream_close_delay"
+                    )
+            else:
+                chunk2 = os.urandom(64 * 1024)
+                sock.sendall(chunk2)
+                if recv_exact(sock, len(chunk2)) != chunk2:
+                    raise RuntimeError("post-reload active WSS chunk mismatch")
+                sock.shutdown(socket.SHUT_WR)
+                if sock.recv(1) != b"":
+                    raise RuntimeError("post-reload active WSS stream did not end cleanly after half-close")
         finally:
             sock.close()
 
         # Fresh connection AFTER reload must also succeed.
         socks5_bulk_echo(socks_port, echo_port, 64 * 1024, "xray-wss-post-reload")
-        print("ok    Active Xray WSS transfer survives effective `caddy reload` (rev-1 -> rev-2) and new connections succeed")
+        if expect_reload_drop:
+            print("ok    Negative control: stripping stream_close_delay drops active Xray WSS on `caddy reload` (rev-1 -> rev-2) while new connections succeed")
+        else:
+            print("ok    Active Xray WSS transfer survives effective `caddy reload` (rev-1 -> rev-2) and new connections succeed")
 
 
 def test_interop(
@@ -792,7 +819,10 @@ def test_interop(
     caddy: Path,
     *,
     strip_stream_close_delay: bool = False,
+    reload_negative_control: bool = False,
 ) -> None:
+    if reload_negative_control:
+        strip_stream_close_delay = True
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="qiankui-interop-")))
         client_id = str(uuid.uuid4())
@@ -877,58 +907,59 @@ def test_interop(
         print("ok    Caddy static site root serves site_dir/index.html with zero Server/Via")
 
         # --- P0 (Opus #9): Native qiankui client -> real Caddy @tunnel -> --h2c relay ---
-        client_toml = work / "client.toml"
-        client_toml.write_text(
-            f'[[relays]]\nname = "caddy"\ntransport = "h2-stream"\n'
-            f'endpoint = "https://{PUBLIC_NAME}:{https_port}"\n'
-            f'ca = "ca.pem"\nca_mode = "custom_only"\n'
-            f'token = "{native_token}"\npath = "{NATIVE_PATH}"\n\n'
-            f'[[groups]]\nname = "auto"\nmembers = ["caddy"]\non_failure = "reject"\n\n'
-            f'[[inbounds]]\nname = "auto"\nlisten = "{LOOPBACK}:0"\ngroup = "auto"\n\n'
-            f'[dns]\nlisten = "{LOOPBACK}:0"\nrelay_group = "auto"\n'
-            f'domestic_upstreams = ["{LOOPBACK}:{domestic_dns.port}"]\n',
-            encoding="utf-8",
-        )
-        client_log = work / "client.log"
-        client_child = stack.enter_context(
-            process([str(client), "--config", str(client_toml)], client_log, env, redact)
-        )
-        native_socks_port, native_dns_port = wait_ready(
-            client_child, "qiankui", lambda: client_ports(client_log)
-        )
-
-        socks5_bulk_echo(native_socks_port, echo.port, BULK_BYTES, "native-caddy-8mib")
-        print("ok    Native qiankui -> real Caddy @tunnel -> h2c relays 8 MiB upload+download with exact SHA-256")
-
-        conc_barrier = threading.Barrier(4)
-        conc_state = (threading.Lock(), [0, 0])
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = [
-                pool.submit(
-                    socks5_bulk_echo,
-                    native_socks_port,
-                    echo.port,
-                    512 * 1024,
-                    f"native-concurrent-{i}",
-                    sync_barrier=conc_barrier,
-                    concurrency_state=conc_state,
-                )
-                for i in range(4)
-            ]
-            for f in futs:
-                f.result()
-        if conc_state[1][1] != 4:
-            raise RuntimeError(f"expected 4 simultaneously active streams, observed peak={conc_state[1][1]}")
-        print("ok    Native qiankui -> real Caddy handles 4 simultaneously overlapping streams cleanly")
-
-        before_native_dns = dns_server.count()
-        direct_udp_dns(native_dns_port, "interop-native.test", dns_server.answer_ip)
-        after_native_dns = dns_server.count()
-        if after_native_dns != before_native_dns + 1:
-            raise RuntimeError(
-                f"Native encrypted DNS expected exactly +1 upstream query, got {before_native_dns} -> {after_native_dns}"
+        if not reload_negative_control:
+            client_toml = work / "client.toml"
+            client_toml.write_text(
+                f'[[relays]]\nname = "caddy"\ntransport = "h2-stream"\n'
+                f'endpoint = "https://{PUBLIC_NAME}:{https_port}"\n'
+                f'ca = "ca.pem"\nca_mode = "custom_only"\n'
+                f'token = "{native_token}"\npath = "{NATIVE_PATH}"\n\n'
+                f'[[groups]]\nname = "auto"\nmembers = ["caddy"]\non_failure = "reject"\n\n'
+                f'[[inbounds]]\nname = "auto"\nlisten = "{LOOPBACK}:0"\ngroup = "auto"\n\n'
+                f'[dns]\nlisten = "{LOOPBACK}:0"\nrelay_group = "auto"\n'
+                f'domestic_upstreams = ["{LOOPBACK}:{domestic_dns.port}"]\n',
+                encoding="utf-8",
             )
-        print(f"ok    Native qiankui -> real Caddy relays encrypted DNS byte-for-byte (upstream queries {before_native_dns} -> {after_native_dns})")
+            client_log = work / "client.log"
+            client_child = stack.enter_context(
+                process([str(client), "--config", str(client_toml)], client_log, env, redact)
+            )
+            native_socks_port, native_dns_port = wait_ready(
+                client_child, "qiankui", lambda: client_ports(client_log)
+            )
+
+            socks5_bulk_echo(native_socks_port, echo.port, BULK_BYTES, "native-caddy-8mib")
+            print("ok    Native qiankui -> real Caddy @tunnel -> h2c relays 8 MiB upload+download with exact SHA-256")
+
+            conc_barrier = threading.Barrier(4)
+            conc_state = (threading.Lock(), [0, 0])
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(
+                        socks5_bulk_echo,
+                        native_socks_port,
+                        echo.port,
+                        512 * 1024,
+                        f"native-concurrent-{i}",
+                        sync_barrier=conc_barrier,
+                        concurrency_state=conc_state,
+                    )
+                    for i in range(4)
+                ]
+                for f in futs:
+                    f.result()
+            if conc_state[1][1] != 4:
+                raise RuntimeError(f"expected 4 simultaneously active streams, observed peak={conc_state[1][1]}")
+            print("ok    Native qiankui -> real Caddy handles 4 simultaneously overlapping streams cleanly")
+
+            before_native_dns = dns_server.count()
+            direct_udp_dns(native_dns_port, "interop-native.test", dns_server.answer_ip)
+            after_native_dns = dns_server.count()
+            if after_native_dns != before_native_dns + 1:
+                raise RuntimeError(
+                    f"Native encrypted DNS expected exactly +1 upstream query, got {before_native_dns} -> {after_native_dns}"
+                )
+            print(f"ok    Native qiankui -> real Caddy relays encrypted DNS byte-for-byte (upstream queries {before_native_dns} -> {after_native_dns})")
 
         # --- Exported URI validation ---
         exported = subprocess.run(
@@ -959,6 +990,15 @@ def test_interop(
             raise RuntimeError("export-vless emitted unexpected connection options")
         options = {name: values[0] for name, values in query.items()}
 
+        if reload_negative_control:
+            check_xray_mode(
+                xray, caddy, caddy_config, caddy_log, admin_port, https_port, native_port, compat_port,
+                site_dir, work, env, redact, share, options, echo.port, dns_server, "wss",
+                strip_stream_close_delay=True,
+                expect_reload_drop=True,
+            )
+            return
+
         # --- Active probe 404 & wrong-token parity (Opus #9, #12) ---
         verify_active_probe_404_matrix(https_port, work / "ca.pem")
 
@@ -985,6 +1025,11 @@ def main() -> None:
         action="store_true",
         help="Negative-control mode: strip stream_close_delay from @compat to prove reload drops active WSS.",
     )
+    parser.add_argument(
+        "--reload-negative-control",
+        action="store_true",
+        help="Run only the reload negative-control assertion: prove stripping stream_close_delay drops active WSS while new connections succeed.",
+    )
     args = parser.parse_args()
     test_interop(
         args.client.resolve(),
@@ -992,6 +1037,7 @@ def main() -> None:
         args.xray.resolve(),
         args.caddy.resolve(),
         strip_stream_close_delay=args.strip_stream_close_delay,
+        reload_negative_control=args.reload_negative_control,
     )
 
 
