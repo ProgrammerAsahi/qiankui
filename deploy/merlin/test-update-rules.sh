@@ -345,20 +345,22 @@ check "no temporary files remain after streaming curl oversize" no_leftovers
 rm -f "$work/curl-oversize"
 
 # Streaming oversize wget (when curl is absent) aborts cleanly.
-mkdir -p "$work/bin-wget"
-cat >"$work/bin-wget/wget" <<'STUB'
-#!/bin/sh
-echo wget-stub >>"$(dirname "$0")/../stub-hits"
-dd if=/dev/zero bs=65536 count=520 2>/dev/null | tr '\0' 'b'
+# Inject via $QK_CONF shell function so BusyBox ash (CONFIG_FEATURE_SH_STANDALONE)
+# invokes the stub instead of its built-in wget applet.
+cat >"$work/qiankui.conf" <<STUB
+wget() {
+    echo wget-stub >>"$work/stub-hits"
+    dd if=/dev/zero bs=65536 count=520 2>/dev/null | tr '\0' 'b'
+}
 STUB
-chmod +x "$work/bin-wget/wget"
 rm -f "$work/stub-hits"
 check "streaming oversize wget is refused" sh -c '
     ! QK_RULES_DIR="" QK_CONF="$1/qiankui.conf" QK_RUN="$1/run" QK_DISABLE_CURL=1 TMPDIR="$1/tmp" \
-        PATH="$1/bin-wget:${QK_TEST_BIN_DIR:+$QK_TEST_BIN_DIR:}$PATH" "$2" "$3" \
+        PATH="$1/bin:${QK_TEST_BIN_DIR:+$QK_TEST_BIN_DIR:}$PATH" "$2" "$3" \
         --rules-dir "$4" --min-domains 1 \
         --domains-url https://lists.example/huge >"$1/log" 2>&1
 ' _ "$work" "$TEST_SH" "$UPDATE" "$rules"
+rm -f "$work/qiankui.conf"
 check "wget stub was actually called" grep -q '^wget-stub$' "$work/stub-hits"
 check "streaming oversize wget names too large" logged "source is too large"
 check "no temporary files remain after streaming wget oversize" no_leftovers
@@ -408,29 +410,29 @@ check "unchanged rerun logs already up to date" logged "already up to date"
 check "no leftovers after unchanged rerun" no_leftovers
 
 # Paired commit rollback when 2nd mv (direct-cidrs.txt) fails.
+# Inject via $QK_CONF shell function so BusyBox standalone ash cannot bypass the stub.
 reset_rules
 rm -f "$work/stub-hits"
-real_mv=$(command -v mv)
-cat >"$work/bin/mv" <<STUB
-#!/bin/sh
-echo mv-stub >>"$work/stub-hits"
-for arg in "\$@"; do
-    case "\$arg" in
-        */direct-cidrs.txt)
-            if [ -e "$work/fail-mv-cidrs" ]; then
-                exit 1
-            fi
-            ;;
-        */direct-domains.txt)
-            if [ -e "$work/fail-mv-restore" ] && [ "\$2" = "$rules/.direct-domains.txt.prev" ]; then
-                exit 1
-            fi
-            ;;
-    esac
-done
-exec "$real_mv" "\$@"
+cat >"$work/qiankui.conf" <<STUB
+mv() {
+    echo mv-stub >>"$work/stub-hits"
+    for arg in "\$@"; do
+        case "\$arg" in
+            */direct-cidrs.txt)
+                if [ -e "$work/fail-mv-cidrs" ]; then
+                    return 1
+                fi
+                ;;
+            */direct-domains.txt)
+                if [ -e "$work/fail-mv-restore" ] && [ "\${2:-}" = "$rules/.direct-domains.txt.prev" ]; then
+                    return 1
+                fi
+                ;;
+        esac
+    done
+    command mv "\$@"
+}
 STUB
-chmod +x "$work/bin/mv"
 : >"$work/fail-mv-cidrs"
 check "paired commit fails cleanly when 2nd mv fails" refused --rules-dir "$rules" \
     --domains-file "$work/good-domains" --min-domains 2 \
@@ -446,7 +448,7 @@ check "double mv failure refuses and keeps backup+marker" refused --rules-dir "$
     --cidrs-file "$work/good-cidrs" --min-cidrs 2
 check "backup and marker preserved when restore mv fails" sh -c \
     '[ -f "$1/.direct-domains.txt.prev" ] && [ -f "$1/.qiankui-pair-commit" ]' _ "$rules"
-rm -f "$work/fail-mv-cidrs" "$work/fail-mv-restore" "$work/bin/mv"
+rm -f "$work/fail-mv-cidrs" "$work/fail-mv-restore" "$work/qiankui.conf"
 
 # Crash recovery at all 3 crash points:
 # Point 1: crashed BEFORE 1st mv (old files still in place, staged + marker + backup present).
