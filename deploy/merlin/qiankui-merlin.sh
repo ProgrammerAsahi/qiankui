@@ -1111,7 +1111,7 @@ recover_interrupted_rules_pair() {
     rp_marker=$rp_dir/.qiankui-pair-commit
     rp_backup=$rp_dir/.direct-domains.txt.prev
     [ -f "$rp_marker" ] || return 0
-    rp_state= rp_dom= rp_cid= rp_extra=
+    rp_state='' rp_dom='' rp_cid='' rp_extra=''
     read -r rp_state rp_dom rp_cid rp_extra <"$rp_marker" 2>/dev/null || true
     rp_valid=1
     case $rp_state in
@@ -1369,7 +1369,7 @@ classify_reload_reply() {
 # populates PEND_* baseline variables for Case 4 retry).
 reconcile_pending_reload() {
     RELOAD_STILL_PENDING=0
-    PEND_PID= PEND_GEN= PEND_ATT= PEND_NF_TIME= PEND_NF_COUNT=
+    PEND_PID='' PEND_GEN='' PEND_ATT='' PEND_NF_TIME='' PEND_NF_COUNT=''
     [ -f "$RELOAD_PENDING_FILE" ] || return 0
     if [ "$1" = cleanup ]; then
         commit_reload_pending

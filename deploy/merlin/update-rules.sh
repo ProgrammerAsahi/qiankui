@@ -544,7 +544,7 @@ stage() {
 # Recovers an interrupted paired commit under the shared install lock before cmp -s.
 recover_interrupted_pair() {
     [ -f "$pair_marker" ] || return 0
-    rp_state= rp_dom= rp_cid= rp_extra=
+    rp_state='' rp_dom='' rp_cid='' rp_extra=''
     read -r rp_state rp_dom rp_cid rp_extra <"$pair_marker" 2>/dev/null || true
     rp_valid=1
     case $rp_state in
@@ -703,7 +703,7 @@ if [ "$domains_changed" = 1 ] && [ "$cidrs_changed" = 1 ]; then
         trap 'exit 1' HUP INT TERM
         die "could not replace $rules_dir/direct-cidrs.txt and could not restore $rules_dir/direct-domains.txt; backup kept for recovery"
     fi
-    commit_state=done
+    commit_state=committed
     rm -f "$pair_backup" "$pair_marker"
     sync
     trap 'exit 1' HUP INT TERM
